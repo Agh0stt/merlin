@@ -1,0 +1,801 @@
+# Ring-3 MerlinOS shell. Kernel services are reached only through int 0x80.
+
+extern func user_sys_write_char(ch: int) -> int
+extern func user_sys_exit(code: int) -> void
+extern func user_sys_write(buf: int, len: int) -> int
+extern func user_sys_read_line(buf: [int], cap: int) -> int
+extern func user_sys_clear() -> int
+extern func user_sys_list(path: [int], path_len: int) -> int
+extern func user_sys_format() -> int
+extern func user_sys_file_write(name: [int], name_len: int, data: [int], data_len: int) -> int
+extern func user_sys_file_read(name: [int], name_len: int, data: int, cap: int) -> int
+extern func user_sys_uptime() -> int
+extern func user_sys_mem() -> int
+extern func user_sys_pci() -> int
+extern func user_sys_reboot() -> int
+extern func user_sys_spawn(argv: [int], words: int, argc: int, foreground: int) -> int
+extern func user_sys_waitpid(pid: int, status: [int]) -> int
+extern func user_sys_getpid() -> int
+extern func user_sys_getppid() -> int
+extern func user_sys_yield() -> int
+extern func user_sys_sleep(ms: int) -> int
+extern func user_sys_kill(pid: int) -> int
+extern func user_sys_process_info(index: int, info: [int]) -> int
+extern func user_sys_getcwd(buf: [int], cap: int) -> int
+extern func user_sys_chdir(path: [int], path_len: int) -> int
+extern func user_sys_mkdir(path: [int], path_len: int) -> int
+extern func user_sys_rm(path: [int], path_len: int) -> int
+extern func user_sys_rmdir(path: [int], path_len: int) -> int
+extern func user_sys_touch(path: [int], path_len: int) -> int
+extern func user_sys_cp(source: [int], source_len: int, destination: [int], destination_len: int) -> int
+extern func user_sys_mv(source: [int], source_len: int, destination: [int], destination_len: int) -> int
+extern func user_sys_fs_stats(stats: [int]) -> int
+extern func user_sys_fs_du(path: [int], path_len: int) -> int
+extern func user_sys_fs_type(path: [int], path_len: int) -> int
+extern func user_sys_net_info(info: [int]) -> int
+extern func user_sys_net_dhcp() -> int
+extern func user_sys_net_ping(ip: [int], ip_len: int, result: [int]) -> int
+
+func user_strlen(s: int) -> int {
+    n: int = 0
+    while (n < 4096 and __peekb(s + n) != 0) {
+        n += 1
+    }
+    return n
+}
+
+func user_puts(s: int) -> void {
+    user_sys_write(s, user_strlen(s))
+}
+
+func user_putc(ch: int) -> void {
+    user_sys_write_char(ch)
+}
+
+func user_put_slice(buf: [int], count: int) -> void {
+    i: int = 0
+    while (i < count) {
+        user_putc(buf[i])
+        i += 1
+    }
+}
+
+func user_equals(line: [int], start: int, n: int, expected: int) -> bool {
+    expected_len: int = user_strlen(expected)
+    if (n != expected_len) {
+        return false
+    }
+    i: int = 0
+    while (i < n) {
+        if (line[start + i] != __peekb(expected + i)) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+func user_skip_spaces(line: [int], line_len: int, pos: int) -> int {
+    while (pos < line_len and line[pos] == 32) {
+        pos += 1
+    }
+    return pos
+}
+
+func user_rest_is(line: [int], line_len: int, pos: int, expected: int) -> bool {
+    pos = user_skip_spaces(line, line_len, pos)
+    expected_len: int = user_strlen(expected)
+    if (line_len - pos != expected_len) {
+        return false
+    }
+    i: int = 0
+    while (i < expected_len) {
+        if (line[pos + i] != __peekb(expected + i)) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+func user_copy_filename(line: [int], line_len: int, pos: int, dest: [int]) -> int {
+    pos = user_skip_spaces(line, line_len, pos)
+    start: int = pos
+    while (pos < line_len and line[pos] != 32) {
+        pos += 1
+    }
+    name_len: int = pos - start
+    if (name_len < 1 or name_len > 31) {
+        return -1
+    }
+    i: int = 0
+    while (i < name_len) {
+        dest[i] = line[start + i]
+        i += 1
+    }
+    dest[name_len] = 0
+    return name_len
+}
+
+func user_print_dec(value: int) -> void {
+    if (value == 0) {
+        user_putc(48)
+        return
+    }
+    if (value < 0) {
+        user_putc(45)
+        value = 0 - value
+    }
+    divisor: int = 1000000000
+    while (divisor > 1 and value / divisor == 0) {
+        divisor = divisor / 10
+    }
+    while (divisor > 0) {
+        digit: int = value / divisor
+        user_putc(48 + digit)
+        value = value % divisor
+        divisor = divisor / 10
+    }
+}
+
+func user_print_hex_byte(value: int) -> void {
+    high: int = (value >> 4) & 15
+    low: int = value & 15
+    if (high < 10) { user_putc(48 + high) } else { user_putc(87 + high) }
+    if (low < 10) { user_putc(48 + low) } else { user_putc(87 + low) }
+}
+
+func user_print_ipv4(info: [int], first: int) -> void {
+    i: int = 0
+    while (i < 4) {
+        if (i > 0) { user_putc(46) }
+        user_print_dec(info[first + i])
+        i += 1
+    }
+}
+
+func user_parse_int(line: [int], line_len: int, pos: int) -> int {
+    pos = user_skip_spaces(line, line_len, pos)
+    if (pos >= line_len) { return -1 }
+    value: int = 0
+    digits: int = 0
+    while (pos < line_len and line[pos] >= 48 and line[pos] <= 57) {
+        if (value > 214748364) { return -1 }
+        value = value * 10 + line[pos] - 48
+        if (value < 0) { return -1 }
+        digits += 1
+        pos += 1
+    }
+    if (digits == 0 or user_skip_spaces(line, line_len, pos) != line_len) { return -1 }
+    return value
+}
+
+func main() -> void {
+    line: [int] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    name: [int] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    dest: [int] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    cwd: [int] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    file_buf: [int] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    last_retcode: int = 0
+    argv_flat: [int] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    wait_status: [int] = [0]
+    proc_info: [int] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    user_puts("Shell process running in ring 3.\nType help for commands.\n")
+    read_buf: int = _flr_alloc(4096)
+    if (read_buf == 0) {
+        user_puts("shell: out of user heap memory\n")
+        user_sys_exit(0)
+    }
+
+    while (true) {
+        cwd_len: int = user_sys_getcwd(cwd, 32)
+        if (cwd_len < 0) {
+            user_puts("ring3> ")
+        } else {
+            i: int = 0
+            while (i < cwd_len) {
+                user_putc(cwd[i])
+                i += 1
+            }
+            user_puts("> ")
+        }
+        line_len: int = user_sys_read_line(line, 128)
+        if (line_len < 0) {
+            user_puts("\ninput error\n")
+            continue
+        }
+
+        cmd_start: int = user_skip_spaces(line, line_len, 0)
+        cmd_end: int = cmd_start
+        while (cmd_end < line_len and line[cmd_end] != 32) {
+            cmd_end += 1
+        }
+        cmd_len: int = cmd_end - cmd_start
+        args: int = cmd_end
+
+        if (cmd_len == 0) {
+            continue
+        }
+        if (user_equals(line, cmd_start, cmd_len, "help")) {
+            user_puts("commands: help, clear, echo, uptime, free, mem, df, du, pci, ps, kill, wait\n")
+            user_puts("          ls [path], pwd, cd, mkdir, rmdir, rm, touch, cp, mv\n")
+            user_puts("          write, cat, file, format CONFIRM, program.xf [args] [&]\n")
+            user_puts("          net, dhcp, ping <IPv4>, retcode, reboot, exit\n")
+            continue
+        }
+        if (user_equals(line, cmd_start, cmd_len, "clear")) {
+            user_sys_clear()
+            continue
+        }
+        if (user_equals(line, cmd_start, cmd_len, "echo")) {
+            args = user_skip_spaces(line, line_len, args)
+            i: int = args
+            while (i < line_len) {
+                user_putc(line[i])
+                i += 1
+            }
+            user_putc(10)
+            continue
+        }
+        if (user_equals(line, cmd_start, cmd_len, "uptime")) {
+            user_print_dec(user_sys_uptime())
+            user_puts(" seconds\n")
+            continue
+        }
+        if (user_equals(line, cmd_start, cmd_len, "retcode")) {
+            user_print_dec(last_retcode)
+            user_putc(10)
+            continue
+        }
+        if (user_equals(line, cmd_start, cmd_len, "ps")) {
+            user_puts("PID PPID STATE NAME\n")
+            process_index: int = 0
+            while (process_index < 32) {
+                info_result: int = user_sys_process_info(process_index, proc_info)
+                if (info_result == 1) {
+                    user_print_dec(proc_info[0])
+                    user_putc(32)
+                    user_print_dec(proc_info[1])
+                    user_putc(32)
+                    if (proc_info[2] == 1) { user_puts("READY ") }
+                    elif (proc_info[2] == 2) { user_puts("RUNNING ") }
+                    elif (proc_info[2] == 3) { user_puts("BLOCKED_READ ") }
+                    elif (proc_info[2] == 4) { user_puts("BLOCKED_WAIT ") }
+                    elif (proc_info[2] == 5) { user_puts("BLOCKED_SLEEP ") }
+                    elif (proc_info[2] == 6) { user_puts("ZOMBIE ") }
+                    i: int = 0
+                    while (i < 32 and proc_info[5 + i] != 0) {
+                        user_putc(proc_info[5 + i])
+                        i += 1
+                    }
+                    user_putc(10)
+                }
+                process_index += 1
+            }
+            continue
+        }
+        if (user_equals(line, cmd_start, cmd_len, "kill")) {
+            kill_pid: int = user_parse_int(line, line_len, args)
+            if (kill_pid < 0) {
+                user_puts("usage: kill <pid>\n")
+            } elif (user_sys_kill(kill_pid) == 0) {
+                user_puts("process killed\n")
+            } else {
+                user_puts("kill: process not found or cannot be killed\n")
+            }
+            continue
+        }
+        if (user_equals(line, cmd_start, cmd_len, "wait")) {
+            wait_pid: int = user_parse_int(line, line_len, args)
+            if (wait_pid < 1) {
+                user_puts("usage: wait <pid>\n")
+            } else {
+                wait_result: int = user_sys_waitpid(wait_pid, wait_status)
+                if (wait_result < 0) {
+                    user_puts("wait: no matching child process\n")
+                } else {
+                    last_retcode = wait_status[0]
+                    user_puts("process exited with return code ")
+                    user_print_dec(last_retcode)
+                    user_putc(10)
+                }
+            }
+            continue
+        }
+        if (user_equals(line, cmd_start, cmd_len, "mem")) {
+            user_sys_mem()
+            continue
+        }
+        if (user_equals(line, cmd_start, cmd_len, "free")) {
+            user_sys_mem()
+            continue
+        }
+        if (user_equals(line, cmd_start, cmd_len, "df")) {
+            disk_info: [int] = [0,0,0]
+            if (user_sys_fs_stats(disk_info) != 0) {
+                user_puts("df: filesystem unavailable\n")
+            } else {
+                total_bytes: int = disk_info[0] * 512
+                used_bytes: int = disk_info[1] * 512
+                avail_bytes: int = total_bytes - used_bytes
+                use_percent: int = 0
+                if (disk_info[0] > 0) { use_percent = disk_info[1] * 100 / disk_info[0] }
+                user_puts("Filesystem  Size(bytes)  Used(bytes)  Avail(bytes)  Use%  Files\nMerlinFS    ")
+                user_print_dec(total_bytes)
+                user_putc(32)
+                user_print_dec(used_bytes)
+                user_putc(32)
+                user_print_dec(avail_bytes)
+                user_putc(32)
+                user_print_dec(use_percent)
+                user_puts("%  ")
+                user_print_dec(disk_info[2])
+                user_putc(10)
+            }
+            continue
+        }
+        if (user_equals(line, cmd_start, cmd_len, "du")) {
+            du_pos: int = user_skip_spaces(line, line_len, args)
+            du_path: [int] = cwd
+            du_path_len: int = user_sys_getcwd(cwd, 32)
+            if (du_path_len < 0) {
+                user_puts("du: could not read current directory\n")
+                continue
+            }
+            if (du_pos < line_len) {
+                du_path_len = user_copy_filename(line, line_len, du_pos, name)
+                if (du_path_len < 0 or user_skip_spaces(line, line_len, du_pos + du_path_len) != line_len) {
+                    user_puts("usage: du [path]\n")
+                    continue
+                }
+                du_path = name
+            }
+            du_bytes: int = user_sys_fs_du(du_path, du_path_len)
+            if (du_bytes < 0) {
+                user_puts("du: path not found or filesystem unavailable\n")
+            } else {
+                user_print_dec(du_bytes)
+                user_puts(" bytes  ")
+                du_i: int = 0
+                while (du_i < du_path_len) {
+                    user_putc(du_path[du_i])
+                    du_i += 1
+                }
+                user_putc(10)
+            }
+            continue
+        }
+        if (user_equals(line, cmd_start, cmd_len, "pci")) {
+            user_sys_pci()
+            continue
+        }
+        if (user_equals(line, cmd_start, cmd_len, "net")) {
+            net_info: [int] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+            if (user_sys_net_info(net_info) != 0) {
+                user_puts("net: could not read interface status\n")
+                continue
+            }
+            if (net_info[0] == 0) {
+                user_puts("RTL8139: unavailable (run MerlinOS with QEMU network enabled)\n")
+                continue
+            }
+            user_puts("RTL8139: up\nMAC: ")
+            mac_i: int = 0
+            while (mac_i < 6) {
+                if (mac_i > 0) { user_putc(58) }
+                user_print_hex_byte(net_info[2 + mac_i])
+                mac_i += 1
+            }
+            user_putc(10)
+            if (net_info[1] == 0) {
+                user_puts("IPv4: not configured; run dhcp\n")
+            } else {
+                user_puts("IPv4: ")
+                user_print_ipv4(net_info, 8)
+                user_puts("\nMask: ")
+                user_print_ipv4(net_info, 12)
+                user_puts("\nGateway: ")
+                user_print_ipv4(net_info, 16)
+                user_putc(10)
+            }
+            continue
+        }
+        if (user_equals(line, cmd_start, cmd_len, "dhcp")) {
+            if (user_sys_net_dhcp() == 1) {
+                user_puts("DHCP lease acquired. Run net to see the address.\n")
+            } else {
+                user_puts("dhcp: no adapter or no DHCP response\n")
+            }
+            continue
+        }
+        if (user_equals(line, cmd_start, cmd_len, "ping")) {
+            ping_pos: int = user_skip_spaces(line, line_len, args)
+            ping_len: int = user_copy_filename(line, line_len, ping_pos, name)
+            if (ping_len < 0 or user_skip_spaces(line, line_len, ping_pos + ping_len) != line_len) {
+                user_puts("usage: ping <IPv4-address>\n")
+                continue
+            }
+            user_puts("PING ")
+            user_put_slice(name, ping_len)
+            user_puts(": 21 data bytes\n")
+            ping_info: [int] = [0,0,0,0]
+            ping_attempt: int = 0
+            ping_transmitted: int = 0
+            ping_received: int = 0
+            while (ping_attempt < 4) {
+                ping_result: int = user_sys_net_ping(name, ping_len, ping_info)
+                if (ping_result == 1) {
+                    ping_transmitted += 1
+                    ping_received += 1
+                    user_print_dec(ping_info[0])
+                    user_puts(" bytes from ")
+                    user_put_slice(name, ping_len)
+                    user_puts(": seq=")
+                    user_print_dec(ping_info[1])
+                    user_puts(" ttl=")
+                    user_print_dec(ping_info[2])
+                    user_puts(" time=")
+                    if (ping_info[3] == 0) {
+                        user_puts("<10")
+                    } else {
+                        user_print_dec(ping_info[3])
+                    }
+                    user_puts(" ms\n")
+                } elif (ping_result == 0) {
+                    ping_transmitted += 1
+                    user_puts("Request timeout for icmp_seq ")
+                    user_print_dec(ping_info[1])
+                    user_putc(10)
+                } elif (ping_result == -2) {
+                    user_puts("ping: invalid IPv4 address\n")
+                    break
+                } elif (ping_result == -1) {
+                    user_puts("ping: configure the interface first with dhcp\n")
+                    break
+                } else {
+                    user_puts("ping: failed to send request\n")
+                    break
+                }
+                ping_attempt += 1
+                if (ping_attempt < 4) { user_sys_sleep(1000) }
+            }
+            if (ping_transmitted > 0) {
+                lost: int = ping_transmitted - ping_received
+                loss_percent: int = (lost * 100) / ping_transmitted
+                user_puts("--- ")
+                user_put_slice(name, ping_len)
+                user_puts(" ping statistics ---\n")
+                user_print_dec(ping_transmitted)
+                user_puts(" packets transmitted, ")
+                user_print_dec(ping_received)
+                user_puts(" received, ")
+                user_print_dec(loss_percent)
+                user_puts("% packet loss\n")
+            }
+            continue
+        }
+        if (user_equals(line, cmd_start, cmd_len, "ls")) {
+            list_pos: int = user_skip_spaces(line, line_len, args)
+            if (list_pos >= line_len) {
+                user_sys_list(name, 0)
+            } else {
+                list_len: int = user_copy_filename(line, line_len, list_pos, name)
+                if (list_len < 0) {
+                    user_puts("usage: ls [path]\n")
+                } else {
+                    user_sys_list(name, list_len)
+                }
+            }
+            continue
+        }
+        if (user_equals(line, cmd_start, cmd_len, "pwd")) {
+            pwd_len: int = user_sys_getcwd(cwd, 32)
+            if (pwd_len < 0) {
+                user_puts("pwd failed\n")
+            } else {
+                pwd_i: int = 0
+                while (pwd_i < pwd_len) {
+                    user_putc(cwd[pwd_i])
+                    pwd_i += 1
+                }
+                user_putc(10)
+            }
+            continue
+        }
+        if (user_equals(line, cmd_start, cmd_len, "cd")) {
+            path_len: int = user_copy_filename(line, line_len, args, name)
+            if (path_len < 0) {
+                user_puts("usage: cd <directory>\n")
+            } elif (user_sys_chdir(name, path_len) != 1) {
+                user_puts("cd: directory not found\n")
+            }
+            continue
+        }
+        if (user_equals(line, cmd_start, cmd_len, "mkdir")) {
+            mkdir_len: int = user_copy_filename(line, line_len, args, name)
+            if (mkdir_len < 0) {
+                user_puts("usage: mkdir <directory>\n")
+            } elif (user_sys_mkdir(name, mkdir_len) != 1) {
+                user_puts("mkdir: could not create directory\n")
+            }
+            continue
+        }
+        if (user_equals(line, cmd_start, cmd_len, "rmdir")) {
+            rmdir_len: int = user_copy_filename(line, line_len, args, name)
+            if (rmdir_len < 0) {
+                user_puts("usage: rmdir <directory>\n")
+            } elif (user_sys_rmdir(name, rmdir_len) != 1) {
+                user_puts("rmdir: directory is missing, current, or not empty\n")
+            }
+            continue
+        }
+        if (user_equals(line, cmd_start, cmd_len, "rm")) {
+            rm_len: int = user_copy_filename(line, line_len, args, name)
+            if (rm_len < 0) {
+                user_puts("usage: rm <file>\n")
+            } elif (user_sys_rm(name, rm_len) != 1) {
+                user_puts("rm: file not found or is a directory\n")
+            }
+            continue
+        }
+        if (user_equals(line, cmd_start, cmd_len, "touch")) {
+            touch_len: int = user_copy_filename(line, line_len, args, name)
+            if (touch_len < 0) {
+                user_puts("usage: touch <file>\n")
+            } elif (user_sys_touch(name, touch_len) != 1) {
+                user_puts("touch: could not create file\n")
+            }
+            continue
+        }
+        if (user_equals(line, cmd_start, cmd_len, "cp")) {
+            source_pos: int = user_skip_spaces(line, line_len, args)
+            source_len: int = user_copy_filename(line, line_len, source_pos, name)
+            if (source_len < 0) {
+                user_puts("usage: cp <source-file> <destination>\n")
+            } else {
+                dest_pos: int = user_skip_spaces(line, line_len, source_pos + source_len)
+                dest_len: int = user_copy_filename(line, line_len, dest_pos, dest)
+                if (dest_len < 0 or user_skip_spaces(line, line_len, dest_pos + dest_len) != line_len) {
+                    user_puts("usage: cp <source-file> <destination>\n")
+                } elif (user_sys_cp(name, source_len, dest, dest_len) != 1) {
+                    user_puts("cp: copy failed (source, destination, or disk space)\n")
+                }
+            }
+            continue
+        }
+        if (user_equals(line, cmd_start, cmd_len, "mv")) {
+            mv_source_pos: int = user_skip_spaces(line, line_len, args)
+            mv_source_len: int = user_copy_filename(line, line_len, mv_source_pos, name)
+            if (mv_source_len < 0) {
+                user_puts("usage: mv <source-file> <destination>\n")
+            } else {
+                mv_dest_pos: int = user_skip_spaces(line, line_len, mv_source_pos + mv_source_len)
+                mv_dest_len: int = user_copy_filename(line, line_len, mv_dest_pos, dest)
+                if (mv_dest_len < 0 or user_skip_spaces(line, line_len, mv_dest_pos + mv_dest_len) != line_len) {
+                    user_puts("usage: mv <source-file> <destination>\n")
+                } else {
+                    mv_result: int = user_sys_mv(name, mv_source_len, dest, mv_dest_len)
+                    if (mv_result == -2) {
+                        user_puts("mv: source file not found\n")
+                    } elif (mv_result == -3) {
+                        user_puts("mv: only files can be moved currently\n")
+                    } elif (mv_result == -4) {
+                        user_puts("mv: invalid destination or destination is a file\n")
+                    } elif (mv_result == -5) {
+                        user_puts("mv: destination already exists\n")
+                    } elif (mv_result == -6) {
+                        user_puts("mv: destination directory not found\n")
+                    } elif (mv_result != 1) {
+                        user_puts("mv: filesystem I/O failed\n")
+                    }
+                }
+            }
+            continue
+        }
+        if (user_equals(line, cmd_start, cmd_len, "format")) {
+            if (not user_rest_is(line, line_len, args, "CONFIRM")) {
+                user_puts("format erases MerlinFS files. Type format CONFIRM to continue.\n")
+                continue
+            }
+            if (user_sys_format() == 1) {
+                user_puts("MerlinFS formatted.\n")
+            } else {
+                user_puts("format failed: disk unavailable or I/O error\n")
+            }
+            continue
+        }
+        if (user_equals(line, cmd_start, cmd_len, "write")) {
+            name_start: int = user_skip_spaces(line, line_len, args)
+            name_len: int = user_copy_filename(line, line_len, args, name)
+            if (name_len < 0) {
+                user_puts("usage: write <name> <text>\n")
+                continue
+            }
+            data_start: int = user_skip_spaces(line, line_len, name_start + name_len)
+            data_len: int = line_len - data_start
+            i: int = 0
+            while (i < data_len) {
+                file_buf[i] = line[data_start + i]
+                i += 1
+            }
+            result: int = user_sys_file_write(name, name_len, file_buf, data_len)
+            if (result == 1) {
+                user_puts("file saved\n")
+            } elif (result == -1) {
+                user_puts("write failed: disk I/O error\n")
+            } else {
+                user_puts("write failed: disk full or file table full\n")
+            }
+            continue
+        }
+        if (user_equals(line, cmd_start, cmd_len, "cat")) {
+            cat_name_len: int = user_copy_filename(line, line_len, args, name)
+            if (cat_name_len < 0) {
+                user_puts("usage: cat <name>\n")
+                continue
+            }
+            read_len: int = user_sys_file_read(name, cat_name_len, read_buf, 4096)
+            if (read_len == -2) {
+                user_puts("cat: file not found\n")
+            } elif (read_len < 0) {
+                user_puts("cat: disk I/O error\n")
+            } else {
+                i: int = 0
+                while (i < read_len) {
+                    user_putc(__peekb(read_buf + i))
+                    i += 1
+                }
+                user_putc(10)
+            }
+            continue
+        }
+        if (user_equals(line, cmd_start, cmd_len, "file")) {
+            file_arg_pos: int = user_skip_spaces(line, line_len, args)
+            file_name_len: int = user_copy_filename(line, line_len, file_arg_pos, name)
+            if (file_name_len < 0 or
+                user_skip_spaces(line, line_len, file_arg_pos + file_name_len) != line_len) {
+                user_puts("usage: file <path>\n")
+                continue
+            }
+            file_kind: int = user_sys_fs_type(name, file_name_len)
+            if (file_kind < 0) {
+                user_puts("file: path not found or filesystem unavailable\n")
+                continue
+            }
+            file_i: int = 0
+            while (file_i < file_name_len) {
+                user_putc(name[file_i])
+                file_i += 1
+            }
+            user_puts(": ")
+            if (file_kind == 2) {
+                user_puts("directory\n")
+                continue
+            }
+            file_read_len: int = user_sys_file_read(name, file_name_len, read_buf, 4096)
+            if (file_read_len < 0) {
+                user_puts("could not read file\n")
+                continue
+            }
+            if (file_read_len == 0) {
+                user_puts("empty file\n")
+                continue
+            }
+            if (file_read_len >= 4 and
+                __peekb(read_buf) == 77 and __peekb(read_buf + 1) == 82 and
+                __peekb(read_buf + 2) == 76 and __peekb(read_buf + 3) == 78) {
+                user_puts("MerlinOS .xf executable\n")
+                continue
+            }
+            if (file_read_len >= 4 and
+                __peekb(read_buf) == 77 and __peekb(read_buf + 1) == 68 and
+                __peekb(read_buf + 2) == 76 and __peekb(read_buf + 3) == 49) {
+                user_puts("MerlinOS .dl dynamic library\n")
+                continue
+            }
+            if (file_read_len >= 4 and
+                __peekb(read_buf) == 127 and __peekb(read_buf + 1) == 69 and
+                __peekb(read_buf + 2) == 76 and __peekb(read_buf + 3) == 70) {
+                user_puts("ELF executable or object file\n")
+                continue
+            }
+            if (file_read_len >= 8 and
+                __peekb(read_buf) == 33 and __peekb(read_buf + 1) == 60 and
+                __peekb(read_buf + 2) == 97 and __peekb(read_buf + 3) == 114 and
+                __peekb(read_buf + 4) == 99 and __peekb(read_buf + 5) == 104 and
+                __peekb(read_buf + 6) == 62 and __peekb(read_buf + 7) == 10) {
+                user_puts("ar archive\n")
+                continue
+            }
+            text_file: bool = true
+            file_i = 0
+            while (file_i < file_read_len) {
+                file_char: int = __peekb(read_buf + file_i)
+                if (file_char != 9 and file_char != 10 and file_char != 13 and
+                    (file_char < 32 or file_char > 126)) {
+                    text_file = false
+                    break
+                }
+                file_i += 1
+            }
+            if (text_file) {
+                user_puts("ASCII text\n")
+            } else {
+                user_puts("binary data\n")
+            }
+            continue
+        }
+        if (user_equals(line, cmd_start, cmd_len, "reboot")) {
+            user_sys_reboot()
+            while (true) { }
+        }
+        if (user_equals(line, cmd_start, cmd_len, "exit")) {
+            user_sys_exit(0)
+            while (true) { }
+        }
+
+        command_end: int = line_len
+        while (command_end > cmd_start and line[command_end - 1] == 32) { command_end -= 1 }
+        background: bool = false
+        if (command_end > cmd_start and line[command_end - 1] == 38) {
+            background = true
+            command_end -= 1
+            while (command_end > cmd_start and line[command_end - 1] == 32) { command_end -= 1 }
+        }
+        flat_words: int = 0
+        argc: int = 0
+        parse_pos: int = cmd_start
+        args_valid: bool = true
+        while (parse_pos < command_end) {
+            parse_pos = user_skip_spaces(line, command_end, parse_pos)
+            if (parse_pos >= command_end) { break }
+            token_start: int = parse_pos
+            while (parse_pos < command_end and line[parse_pos] != 32) { parse_pos += 1 }
+            token_len: int = parse_pos - token_start
+            if (argc >= 16 or flat_words + token_len + 1 > 192) {
+                args_valid = false
+                break
+            }
+            token_i: int = 0
+            while (token_i < token_len) {
+                argv_flat[flat_words] = line[token_start + token_i]
+                flat_words += 1
+                token_i += 1
+            }
+            argv_flat[flat_words] = 0
+            flat_words += 1
+            argc += 1
+        }
+        if (not args_valid or argc == 0) {
+            user_puts("invalid command or too many arguments\n")
+            continue
+        }
+        foreground: int = 0
+        if (not background) { foreground = 1 }
+        spawn_result: int = user_sys_spawn(argv_flat, flat_words, argc, foreground)
+        if (spawn_result == -2) {
+            user_puts("unknown command; type help\n")
+        } elif (spawn_result == -3) {
+            user_puts("invalid program path or argument list\n")
+        } elif (spawn_result == -4) {
+            user_puts("invalid .xf header or program size\n")
+        } elif (spawn_result == -5) {
+            user_puts("required .dl library or export was not found\n")
+        } elif (spawn_result < 0) {
+            user_puts("could not start program (memory or process table full)\n")
+        } elif (background) {
+            user_puts("started pid ")
+            user_print_dec(spawn_result)
+            user_putc(10)
+        } else {
+            wait_status[0] = 0
+            wait_result: int = user_sys_waitpid(spawn_result, wait_status)
+            if (wait_result < 0) {
+                user_puts("waitpid failed\n")
+            } else {
+                last_retcode = wait_status[0]
+            }
+        }
+        continue
+    }
+}

@@ -5,31 +5,24 @@
 # into a page-frame bitmap: 1 bit per 4 KiB physical page, 1 = used.
 #
 # The bitmap itself is allocated with _flr_alloc, i.e. it lives inside
-# kstd.fl's bump heap (physical 0x400000-0x800000). That heap region,
-# the first 1 MiB (real-mode area / BIOS data / VGA text buffer), and
-# a generous ceiling for the kernel image are all marked permanently
-# used below, independent of what the BIOS memory map claims, so
-# pmm_alloc_frame() can never hand out a frame something else already
-# owns. There's no virtual memory yet -- physical == virtual until
-# paging exists -- so this bitmap is the entire memory-safety story
-# for now.
+# kmalloc.fl's free-list heap (physical 0x400000-0x1000000). That heap region,
+# the first 1 MiB (real-mode area / BIOS data / VGA text buffer), and a
+# conservative ceiling for the loaded kernel are reserved independently of
+# what the BIOS memory map claims. The VMM then allocates the remaining tracked
+# frames for process address spaces and other page-backed mappings.
 
 g_pmm_bitmap: int = 0
 g_pmm_total_pages: int = 0
 g_pmm_free_pages: int = 0
 
-g_pmm_reserved_low: int = 0x00100000    # below this: BIOS/real-mode/VGA, always reserved
-g_pmm_kernel_end: int = 0x00300000      # generous ceiling for the kernel image itself
-g_pmm_heap_start: int = 0x00400000      # must match kstd.fl's KHEAP_START
-g_pmm_heap_end: int = 0x00800000        # must match kstd.fl's KHEAP_END
+g_pmm_reserved_low: int = 0
+g_pmm_kernel_end: int = 0
+g_pmm_heap_start: int = 0
+g_pmm_heap_end: int = 0
 
-# paging.s currently identity-maps only 0-16 MiB (4 page tables). Until
-# there's a real VMM that can map additional frames on demand,
-# pmm_alloc_frame() must never hand out anything above that or the
-# very next write to it page-faults. Detected RAM can be (and here,
-# is) much larger than this -- g_pmm_total_pages/free_pages still
-# reflect the true physical size for the boot banner, only allocation
-# is capped.
+# paging.s starts with a 16 MiB identity map. Boot extends it before
+# raising this allocation limit. Both the identity map and allocatable
+# physical memory are capped at 1 GiB; RAM above that is ignored.
 g_pmm_map_limit_pages: int = 4096       # 16 MiB / 4 KiB
 
 func pmm_bit_mask(bit: int) -> int {
@@ -159,6 +152,18 @@ func pmm_apply_mmap(mb_info: int) -> void {
 # Returns highest usable address found (0 if the fallback path was
 # used), purely for the boot-time diagnostic print.
 func pmm_init(mb_info: int) -> int {
+    const PMM_RESERVED_LOW: int = 0x00100000
+    const PMM_KERNEL_END: int = 0x00300000
+    const PMM_HEAP_START: int = 0x00400000
+    const PMM_HEAP_END: int = 0x01000000
+    # This limit is raised after the initial identity map is extended.
+    # Initialize it here because freestanding globals start at zero.
+    g_pmm_reserved_low = PMM_RESERVED_LOW
+    g_pmm_kernel_end = PMM_KERNEL_END
+    g_pmm_heap_start = PMM_HEAP_START
+    g_pmm_heap_end = PMM_HEAP_END
+    g_pmm_map_limit_pages = 4096
+    const PMM_MAX_PHYS: int = 0x40000000
     highest: int = pmm_scan_highest(mb_info)
     used_fallback: bool = false
 
@@ -176,11 +181,20 @@ func pmm_init(mb_info: int) -> int {
         used_fallback = true
     }
 
+    if (highest > PMM_MAX_PHYS) {
+        highest = PMM_MAX_PHYS
+    }
+    if (highest <= PMM_HEAP_END) {
+        return -1
+    }
     total_pages: int = highest / 4096
     bitmap_bytes: int = (total_pages + 7) / 8
     bitmap_words: int = (bitmap_bytes + 3) / 4
 
     g_pmm_bitmap = _flr_alloc(bitmap_words * 4)
+    if (g_pmm_bitmap == 0) {
+        return -1
+    }
     g_pmm_total_pages = total_pages
     g_pmm_free_pages = 0
 
@@ -201,9 +215,9 @@ func pmm_init(mb_info: int) -> int {
     }
 
     # claw back regions we use regardless of what the mmap says
-    pmm_mark_used_range(0, g_pmm_reserved_low)
-    pmm_mark_used_range(g_pmm_reserved_low, g_pmm_kernel_end - g_pmm_reserved_low)
-    pmm_mark_used_range(g_pmm_heap_start, g_pmm_heap_end - g_pmm_heap_start)
+    pmm_mark_used_range(0, PMM_RESERVED_LOW)
+    pmm_mark_used_range(PMM_RESERVED_LOW, PMM_KERNEL_END - PMM_RESERVED_LOW)
+    pmm_mark_used_range(PMM_HEAP_START, PMM_HEAP_END - PMM_HEAP_START)
 
     if (used_fallback) {
         return 0
@@ -226,6 +240,10 @@ func pmm_alloc_frame() -> int {
         i += 1
     }
     return -1
+}
+
+func pmm_free_count() -> int {
+    return g_pmm_free_pages
 }
 
 func pmm_free_frame(addr: int) -> void {

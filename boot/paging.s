@@ -69,6 +69,7 @@ paging_init:
 
     movl  $page_directory, %eax
     movl  %eax, _gv_g_page_dir  # so Falcon's vmm.fl can walk/extend this
+    movl  %eax, _gv_g_active_page_dir
     movl  %eax, %cr3
 
     movl  %cr0, %eax
@@ -89,4 +90,13 @@ paging_init:
 invlpg:
     movl  4(%esp), %eax
     invlpg (%eax)
+    ret
+
+# load_cr3(pd) -- switch address spaces. Kernel PDEs are copied into every
+# process directory by vmm_create_address_space(), so the current kernel
+# stack and globals remain mapped across this instruction.
+.globl load_cr3
+load_cr3:
+    movl  4(%esp), %eax
+    movl  %eax, %cr3
     ret

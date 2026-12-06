@@ -1,0 +1,116 @@
+# Taskbar, open-window tabs, and taskbar hit testing.
+
+func graphics_taskbar_tabs_start() -> int {
+    # Hide pinned shortcuts at low resolutions to make room for window tabs.
+    if (g_graphics_width < 800) { return 340 }
+    return 520
+}
+
+func graphics_taskbar_tabs_width() -> int {
+    count: int = 0
+    slot: int = 0
+    while (slot < 8) {
+        if (graphics_window_field(slot, 4) != 0) { count += 1 }
+        slot += 1
+    }
+    if (count == 0) { return 0 }
+    start: int = graphics_taskbar_tabs_start()
+    available: int = g_graphics_width - 130 - start
+    if (available <= 0) { return 0 }
+    width: int = (available - (count - 1) * 4) / count
+    if (width < 14) { width = 14 }
+    if (width > 132) { width = 132 }
+    return width
+}
+
+func graphics_taskbar_window_at(x: int) -> int {
+    count: int = 0
+    slot: int = 0
+    while (slot < 8) {
+        if (graphics_window_field(slot, 4) != 0) { count += 1 }
+        slot += 1
+    }
+    if (count == 0) { return -1 }
+    tab_width: int = graphics_taskbar_tabs_width()
+    if (tab_width == 0) { return -1 }
+    tab_x: int = graphics_taskbar_tabs_start()
+    index: int = 0
+    slot = 0
+    while (slot < 8) {
+        if (graphics_window_field(slot, 4) != 0) {
+            if (x >= tab_x and x < tab_x + tab_width) { return slot }
+            tab_x += tab_width + 4
+            index += 1
+            if (index >= count) { break }
+        }
+        slot += 1
+    }
+    return -1
+}
+
+
+func graphics_draw_taskbar() -> void {
+    # Translucent graphite taskbar, light top edge, and compact open-app tabs.
+    bar_y: int = g_graphics_height - g_graphics_taskbar_height
+    graphics_theme_draw_taskbar(0, bar_y, g_graphics_width,
+        g_graphics_taskbar_height)
+    graphics_theme_draw_taskbar_button(12, bar_y + 4, 112, 26,
+        g_graphics_start_open)
+    graphics_draw_logo(22, bar_y + 9)
+    graphics_draw_text_literal(48, bar_y + 5, 0xF2F4F9,
+        -1, "Start")
+    graphics_fill_rect(135, bar_y + 6, 1, 22, 0xC8C3D1)
+
+    terminal_active: bool = (g_graphics_terminal_open and
+        not g_graphics_terminal_minimized)
+    graphics_theme_draw_taskbar_button(148, bar_y + 4, 180, 26,
+        terminal_active)
+    graphics_draw_icon(1, 159, bar_y + 4, 26, 0xB8D5E9)
+    graphics_draw_text_literal(195, bar_y + 5, 0xF1EDF5,
+        -1, "Terminal")
+    if (g_graphics_terminal_open and not g_graphics_terminal_minimized) {
+        graphics_fill_rect(158, bar_y + 30, 156, 2, 0xC9B6F0)
+    }
+    if (g_graphics_width >= 800) {
+        graphics_draw_icon(0, 350, bar_y + 4, 26, 0x73BDE0)
+        graphics_draw_icon(2, 408, bar_y + 4, 26, 0x70BDB3)
+        graphics_draw_icon(3, 466, bar_y + 4, 26, 0xC3B17D)
+    }
+
+    slot: int = 0
+    tab_x: int = graphics_taskbar_tabs_start()
+    tab_width: int = graphics_taskbar_tabs_width()
+    while (slot < 8) {
+        if (graphics_window_field(slot, 4) != 0 and tab_width > 0) {
+            tab_active: bool = false
+            text_color: int = 0xE8EAEE
+            if (g_graphics_window_focus == slot + 1 and
+                graphics_window_field(slot, 40) == 0) { tab_active = true }
+            if (graphics_window_field(slot, 40) != 0) {
+                text_color = 0xA9ADB5
+            }
+            graphics_theme_draw_taskbar_button(tab_x, bar_y + 4,
+                tab_width, 26, tab_active)
+            title_byte: int = __peekb(graphics_window_ptr(slot) + 72)
+            if (tab_width < 38) {
+                graphics_draw_char(tab_x + (tab_width - 10) / 2,
+                    bar_y + 8, title_byte, text_color, 0x26232D)
+            } else {
+                graphics_draw_application_title(slot, tab_x + 8,
+                    bar_y + 4, text_color, -1, tab_x + tab_width - 6)
+            }
+            if (tab_active) {
+                graphics_fill_rect(tab_x + 7, bar_y + 30,
+                    tab_width - 14, 2, 0xC9B6F0)
+            }
+            tab_x += tab_width + 4
+        }
+        slot += 1
+    }
+
+    graphics_fill_rect(g_graphics_width - 132, bar_y + 6, 1, 22, 0xC8C3D1)
+    graphics_draw_icon(2, g_graphics_width - 120, bar_y + 5, 24, 0xDED8E8)
+    graphics_draw_text_literal(g_graphics_width - 78, bar_y + 5,
+        0xF1EDF5, -1, "09:41")
+}
+

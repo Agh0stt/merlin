@@ -1,0 +1,111 @@
+# mouse.fl - PS/2 auxiliary-device driver for a three-byte mouse.
+#
+# IRQ12 packets carry signed relative X/Y deltas and the three primary
+# buttons. Mouse input is passed to the framebuffer desktop; it never
+# touches the ring-3 input buffer directly.
+
+import "graphics"
+import "pic"
+import "keyboard"
+
+g_mouse_ready: bool = false
+g_mouse_packet_index: int = 0
+g_mouse_packet: [int] = [0,0,0]
+
+func mouse_wait_write() -> bool {
+    timeout: int = 100000
+    while (timeout > 0) {
+        status: int = __inb(0x64)
+        if ((status & 2) == 0) { return true }
+        timeout -= 1
+    }
+    return false
+}
+
+func mouse_read_data() -> int {
+    timeout: int = 100000
+    while (timeout > 0) {
+        status: int = __inb(0x64)
+        if ((status & 1) != 0) { return __inb(0x60) }
+        timeout -= 1
+    }
+    return -1
+}
+
+func mouse_send_device(value: int) -> bool {
+    if (not mouse_wait_write()) { return false }
+    __outb(0x64, 0xD4)
+    if (not mouse_wait_write()) { return false }
+    __outb(0x60, value)
+    response: int = mouse_read_data()
+    return response == 0xFA
+}
+
+func mouse_init_hardware() -> bool {
+    g_mouse_ready = false
+    g_mouse_packet_index = 0
+    if (not mouse_wait_write()) { return false }
+    __outb(0x64, 0xA8) # enable the auxiliary PS/2 port
+
+    if (not mouse_wait_write()) { return false }
+    __outb(0x64, 0x20) # read controller command byte
+    command_byte: int = mouse_read_data()
+    if (command_byte < 0) { return false }
+
+    command_byte = (command_byte | 2) & 0xDF # IRQ12 on; auxiliary clock on
+    if (not mouse_wait_write()) { return false }
+    __outb(0x64, 0x60)
+    if (not mouse_wait_write()) { return false }
+    __outb(0x60, command_byte)
+
+    if (not mouse_send_device(0xF6)) { return false } # defaults
+    if (not mouse_send_device(0xF4)) { return false } # stream packets
+
+    pic_clear_mask(2)  # cascade from the slave PIC
+    pic_clear_mask(12) # PS/2 auxiliary IRQ
+    g_mouse_ready = true
+    graphics_mouse_event(0, 0, 0)
+    return true
+}
+
+func mouse_init() -> bool {
+    # The command-byte read shares the controller's output buffer with the
+    # keyboard. Keep IRQ1 from consuming that reply during the short setup.
+    __cli()
+    success: bool = mouse_init_hardware()
+    __sti()
+    return success
+}
+
+func mouse_handle() -> void {
+    if (not g_mouse_ready) {
+        __inb(0x60)
+        return
+    }
+    value: int = __inb(0x60)
+    if (g_mouse_packet_index == 0) {
+        if ((value & 8) == 0) { return } # packet synchronization bit
+        g_mouse_packet[0] = value
+        g_mouse_packet_index = 1
+        return
+    }
+    if (g_mouse_packet_index == 1) {
+        g_mouse_packet[1] = value
+        g_mouse_packet_index = 2
+        return
+    }
+
+    g_mouse_packet[2] = value
+    g_mouse_packet_index = 0
+    status: int = g_mouse_packet[0]
+    if ((status & 0xC0) != 0) { return } # discard overflowed deltas
+
+    dx: int = g_mouse_packet[1]
+    dy: int = g_mouse_packet[2]
+    if ((status & 0x10) != 0) { dx -= 256 }
+    if ((status & 0x20) != 0) { dy -= 256 }
+    # QEMU's PS/2 X delta is reversed here; its Y delta already matches the
+    # framebuffer's downward-growing coordinates in this setup.
+    action: int = graphics_mouse_event(0 - dx, dy, status & 7)
+    if (action >= 2) { keyboard_queue_menu_command(action) }
+}

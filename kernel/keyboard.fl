@@ -8,11 +8,15 @@
 # buffered character and the on-screen glyph. Shift is tracked so
 # letters and the punctuation row work properly, not just lowercase.
 
-KBD_LINEBUF_CAP: int = 128
+import "tasking"
+import "graphics"
 
 g_kbd_us_lower: [int] = [0]
 g_kbd_us_upper: [int] = [0]
 g_kbd_shift: bool = false
+g_kbd_ctrl: bool = false
+g_kbd_alt: bool = false
+g_kbd_extended: bool = false
 
 g_kbd_linebuf: [int] = [0]
 g_kbd_linelen: int = 0
@@ -56,15 +60,76 @@ func keyboard_init() -> void {
     g_kbd_linelen = 0
     g_kbd_line_ready = false
     g_kbd_shift = false
+    g_kbd_ctrl = false
+    g_kbd_alt = false
+    g_kbd_extended = false
 }
 
 func keyboard_handle() -> void {
+    const KBD_LINEBUF_CAP: int = 128
     sc: int = __inb(0x60)
+
+    # Set 1 sends E0 as a prefix for navigation keys and the right-side
+    # Ctrl/Alt keys. Keep the prefix in the public scancode value so app
+    # code can distinguish (for example) keypad Enter from ordinary Enter.
+    if (sc == 0xE0) {
+        g_kbd_extended = true
+        return
+    }
+    extended: bool = g_kbd_extended
+    g_kbd_extended = false
+    key_down: bool = sc < 0x80
+    code: int = sc & 0x7F
+    normalized_scancode: int = code
+    if (extended) { normalized_scancode = 0xE000 | code }
+
+    if (graphics_window_has_focus()) {
+        if (not extended and (code == 0x2A or code == 0x36)) {
+            g_kbd_shift = key_down
+        }
+        if (code == 0x1D) { g_kbd_ctrl = key_down }
+        if (code == 0x38) { g_kbd_alt = key_down }
+        ascii: int = 0
+        if (key_down and not extended and code < 90) {
+            if (g_kbd_shift) { ascii = g_kbd_us_upper[code] }
+            else { ascii = g_kbd_us_lower[code] }
+        }
+        modifiers: int = 0
+        if (g_kbd_shift) { modifiers = modifiers | 1 }
+        if (g_kbd_ctrl) { modifiers = modifiers | 2 }
+        if (g_kbd_alt) { modifiers = modifiers | 4 }
+        graphics_window_keyboard_event(normalized_scancode, ascii,
+            key_down, modifiers)
+        return
+    }
+
+    # Extended keys are only consumed by a focused application. Track
+    # right Ctrl/Alt state, but never feed navigation scancodes to the shell
+    # character table or desktop shortcuts.
+    if (extended) {
+        if (code == 0x1D) { g_kbd_ctrl = key_down }
+        if (code == 0x38) { g_kbd_alt = key_down }
+        return
+    }
 
     if (sc == 0x2A) {
         g_kbd_shift = true
         return
     }
+
+    # The desktop gets first chance to handle navigation keys, even when the
+    # ring-3 shell is asleep waiting for a line.
+    menu_action: int = graphics_keyboard_scancode(sc)
+    if (menu_action < 0) { return }
+    if (menu_action >= 2) {
+        keyboard_queue_menu_command(menu_action)
+        return
+    }
+
+    # One line buffer belongs to the foreground process. Once Enter has
+    # published a complete line, ignore further keys until that reader copies it.
+    if (g_kbd_line_ready) { return }
+    if (g_task_ready and not task_foreground_accepts_input()) { return }
     if (sc == 0x36) {
         g_kbd_shift = true
         return
@@ -75,6 +140,22 @@ func keyboard_handle() -> void {
     }
     if (sc == 0xB6) {
         g_kbd_shift = false
+        return
+    }
+    if (sc == 0x1D) {
+        g_kbd_ctrl = true
+        return
+    }
+    if (sc == 0x9D) {
+        g_kbd_ctrl = false
+        return
+    }
+    if (sc == 0x38) {
+        g_kbd_alt = true
+        return
+    }
+    if (sc == 0xB8) {
+        g_kbd_alt = false
         return
     }
 
@@ -109,6 +190,7 @@ func keyboard_handle() -> void {
         vga_putc(10)
         g_kbd_linebuf[g_kbd_linelen] = 0
         g_kbd_line_ready = true
+        task_wake_foreground_reader()
         return
     }
 
@@ -124,4 +206,46 @@ func keyboard_handle() -> void {
 func keyboard_reset_line() -> void {
     g_kbd_linelen = 0
     g_kbd_line_ready = false
+}
+
+func keyboard_copy_command(text: int) -> int {
+    length: int = 0
+    while (__peekb(text + length) != 0 and length < 127) {
+        g_kbd_linebuf[length] = __peekb(text + length)
+        length += 1
+    }
+    return length
+}
+
+func keyboard_queue_menu_command(kind: int) -> void {
+    if (g_kbd_line_ready or g_kbd_linelen != 0 or
+        (g_task_ready and not task_foreground_accepts_input())) { return }
+    if (kind >= 10 and kind < 18) {
+        g_kbd_linelen = graphics_copy_desktop_icon_command(kind - 10,
+            g_kbd_linebuf)
+        if (g_kbd_linelen <= 0 or g_kbd_linelen >= 127) { return }
+    } else {
+        if (kind == 2) { g_kbd_linelen = keyboard_copy_command("fileman.xf") }
+        elif (kind == 3) { g_kbd_linelen = keyboard_copy_command("net") }
+        elif (kind == 4) { g_kbd_linelen = keyboard_copy_command("processes.xf") }
+        elif (kind == 5) { g_kbd_linelen = keyboard_copy_command("notepad.xf") }
+        elif (kind == 6) {
+            g_kbd_linelen = keyboard_copy_command("fileman.xf --set-wallpaper")
+        } elif (kind == 7) {
+            g_kbd_linelen = keyboard_copy_command("fileman.xf --pick-icon")
+        } else {
+            return
+        }
+        if (g_kbd_linelen == 0 or g_kbd_linelen >= 127) { return }
+    }
+    i: int = 0
+    while (i < g_kbd_linelen) {
+        vga_putc(g_kbd_linebuf[i])
+        i += 1
+    }
+    vga_set_color(0x0F)
+    g_kbd_linebuf[g_kbd_linelen] = 0
+    vga_putc(10)
+    g_kbd_line_ready = true
+    task_wake_foreground_reader()
 }

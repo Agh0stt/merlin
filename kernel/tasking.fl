@@ -1,0 +1,924 @@
+# tasking.fl - fixed PCB table and single-CPU process scheduler.
+#
+# PCBs are flat kernel-memory records so scheduler paths never allocate Falcon
+# arrays. A process has a private user page directory and a two-page ring-0
+# stack with one unmapped guard page immediately below it.
+
+import "kmalloc"
+import "kstd"
+import "pmm"
+import "vmm"
+import "vga"
+
+extern func task_context_switch(out_esp_ptr: int, in_esp: int, in_cr3: int) -> void
+extern func task_first_entry_address() -> int
+extern func tss_set_esp0(stack_top: int) -> void
+extern func enter_user_mode(entry: int, stack: int) -> void
+extern func get_user_shell_blob_info() -> void
+extern func task_idle_halt() -> void
+extern func graphics_window_destroy_for_pid(pid: int) -> void
+
+g_task_table: int = 0
+g_task_current: int = 0
+g_task_ready: bool = false
+g_task_need_resched: bool = false
+g_task_preempt_counter: int = 0
+g_task_reap_slot: int = 0
+g_task_next_pid: int = 0
+g_task_foreground_pid: int = 0
+g_task_shell_blob: int = 0
+g_task_shell_size: int = 0
+
+g_task_off_pid: int = 0
+g_task_off_parent: int = 0
+g_task_off_state: int = 0
+g_task_off_pd: int = 0
+g_task_off_kstack: int = 0
+g_task_off_kframe0: int = 0
+g_task_off_kframe1: int = 0
+g_task_off_esp: int = 0
+g_task_off_exit: int = 0
+g_task_off_wake: int = 0
+g_task_off_wait: int = 0
+g_task_off_brk_start: int = 0
+g_task_off_brk_end: int = 0
+g_task_off_entry: int = 0
+g_task_off_user_sp: int = 0
+g_task_off_code_start: int = 0
+g_task_off_code_end: int = 0
+g_task_off_image_pages: int = 0
+g_task_off_stack_base: int = 0
+g_task_off_stack_pages: int = 0
+g_task_off_dl_loaded: int = 0
+g_task_off_dl_pages: int = 0
+g_task_off_dl_end: int = 0
+g_task_off_dl_exports: int = 0
+g_task_off_dl_count: int = 0
+g_task_off_resources_released: int = 0
+g_task_off_auto_reap: int = 0
+g_task_off_name: int = 0
+g_task_off_cwd: int = 0
+g_task_record_bytes: int = 0
+
+func task_ptr(slot: int) -> int {
+    return g_task_table + slot * g_task_record_bytes
+}
+
+func task_get(slot: int, field: int) -> int {
+    if (slot < 0 or slot >= 32 or g_task_table == 0) { return 0 }
+    return __peek(task_ptr(slot) + field)
+}
+
+func task_set(slot: int, field: int, value: int) -> void {
+    if (slot < 0 or slot >= 32 or g_task_table == 0) { return }
+    __poke(task_ptr(slot) + field, value)
+}
+
+func task_name_ptr(slot: int) -> int {
+    return task_ptr(slot) + g_task_off_name
+}
+
+func task_cwd_ptr(slot: int) -> int {
+    return task_ptr(slot) + g_task_off_cwd
+}
+
+func task_current_slot() -> int {
+    return g_task_current
+}
+
+func task_current_pid() -> int {
+    return task_get(g_task_current, g_task_off_pid)
+}
+
+func task_current_parent_pid() -> int {
+    return task_get(g_task_current, g_task_off_parent)
+}
+
+func task_current_pd() -> int {
+    return task_get(g_task_current, g_task_off_pd)
+}
+
+func task_current_cwd() -> int {
+    return task_cwd_ptr(g_task_current)
+}
+
+func task_foreground_pid() -> int {
+    return g_task_foreground_pid
+}
+
+func task_parent_pid(pid: int) -> int {
+    slot: int = task_pid_slot(pid)
+    if (slot < 0) { return 0 }
+    return task_get(slot, g_task_off_parent)
+}
+
+func task_set_foreground(pid: int) -> bool {
+    slot: int = task_pid_slot(pid)
+    if (slot < 1 or task_get(slot, g_task_off_state) == 6) { return false }
+    g_task_foreground_pid = pid
+    return true
+}
+
+func task_foreground_accepts_input() -> bool {
+    slot: int = task_pid_slot(g_task_foreground_pid)
+    if (slot < 1) { return false }
+    state: int = task_get(slot, g_task_off_state)
+    return state == 1 or state == 2 or state == 3
+}
+
+func task_pid_slot(pid: int) -> int {
+    if (pid < 0) { return -1 }
+    slot: int = 0
+    while (slot < 32) {
+        if (task_get(slot, g_task_off_state) != 0 and
+            task_get(slot, g_task_off_pid) == pid) {
+            return slot
+        }
+        slot += 1
+    }
+    return -1
+}
+
+func task_copy_name(slot: int, name: int) -> void {
+    dst: int = task_name_ptr(slot)
+    i: int = 0
+    while (i < 31) {
+        c: int = __peekb(name + i)
+        __pokeb(dst + i, c)
+        if (c == 0) { return }
+        i += 1
+    }
+    __pokeb(dst + 31, 0)
+}
+
+func task_copy_cwd(slot: int, cwd: int) -> void {
+    dst: int = task_cwd_ptr(slot)
+    i: int = 0
+    while (i < 31) {
+        c: int = __peekb(cwd + i)
+        __pokeb(dst + i, c)
+        if (c == 0) { return }
+        i += 1
+    }
+    __pokeb(dst + 31, 0)
+}
+
+func task_shell_name_ptr() -> int {
+    name: int = kmalloc(6)
+    if (name == 0) { return 0 }
+    __pokeb(name, 115)
+    __pokeb(name + 1, 104)
+    __pokeb(name + 2, 101)
+    __pokeb(name + 3, 108)
+    __pokeb(name + 4, 108)
+    __pokeb(name + 5, 0)
+    return name
+}
+
+func task_clear_slot(slot: int) -> void {
+    p: int = task_ptr(slot)
+    i: int = 0
+    while (i < g_task_record_bytes) {
+        __pokeb(p + i, 0)
+        i += 1
+    }
+}
+
+func task_release_resources(slot: int) -> bool {
+    pd: int = task_get(slot, g_task_off_pd)
+    exports: int = task_get(slot, g_task_off_dl_exports)
+    if (pd != 0 and pd != g_active_page_dir) {
+        if (not vmm_destroy_address_space(pd)) { return false }
+    } elif (pd != 0) {
+        return false
+    }
+    if (exports != 0) {
+        kfree(exports)
+        task_set(slot, g_task_off_dl_exports, 0)
+    }
+    task_set(slot, g_task_off_pd, 0)
+    task_set(slot, g_task_off_kframe0, 0)
+    task_set(slot, g_task_off_kframe1, 0)
+    task_set(slot, g_task_off_kstack, 0)
+    task_set(slot, g_task_off_esp, 0)
+    task_set(slot, g_task_off_resources_released, 1)
+    return true
+}
+
+func task_abort_process(slot: int) -> void {
+    task_release_resources(slot)
+    task_clear_slot(slot)
+}
+
+func task_mark_auto_reap(slot: int) -> void {
+    if (slot > 0 and slot < 32) {
+        task_set(slot, g_task_off_auto_reap, 1)
+    }
+}
+
+func task_prepare_process_at(slot: int, parent_pid: int, pid: int, name: int) -> bool {
+    if (slot < 1 or slot >= 32) { return false }
+    task_clear_slot(slot)
+    task_set(slot, g_task_off_pid, pid)
+    task_set(slot, g_task_off_parent, parent_pid)
+    task_copy_name(slot, name)
+
+    parent_slot: int = task_pid_slot(parent_pid)
+    if (parent_slot >= 0) {
+        task_copy_cwd(slot, task_cwd_ptr(parent_slot))
+    } else {
+        cwd: int = task_cwd_ptr(slot)
+        __pokeb(cwd, 47)
+        __pokeb(cwd + 1, 0)
+    }
+
+    pd: int = vmm_create_address_space()
+    if (pd < 0) {
+        task_clear_slot(slot)
+        return false
+    }
+    task_set(slot, g_task_off_pd, pd)
+
+    frame0: int = pmm_alloc_frame()
+    if (frame0 < 0) {
+        vmm_destroy_address_space(pd)
+        task_clear_slot(slot)
+        return false
+    }
+    frame1: int = pmm_alloc_frame()
+    if (frame1 < 0) {
+        pmm_free_frame(frame0)
+        vmm_destroy_address_space(pd)
+        task_clear_slot(slot)
+        return false
+    }
+    vmm_zero_page(frame0)
+    vmm_zero_page(frame1)
+
+    kstack: int = 0xFFC00000 + slot * 0x3000
+    if (not vmm_map_in(pd, kstack + 4096, frame0, 0x2)) {
+        pmm_free_frame(frame0)
+        pmm_free_frame(frame1)
+        vmm_destroy_address_space(pd)
+        task_clear_slot(slot)
+        return false
+    }
+    if (not vmm_map_in(pd, kstack + 8192, frame1, 0x2)) {
+        pmm_free_frame(frame1)
+        vmm_destroy_address_space(pd)
+        task_clear_slot(slot)
+        return false
+    }
+    task_set(slot, g_task_off_kstack, kstack)
+    task_set(slot, g_task_off_kframe0, frame0)
+    task_set(slot, g_task_off_kframe1, frame1)
+
+    top: int = kstack + 12288
+    saved: int = top - 24
+    task_set(slot, g_task_off_esp, saved)
+    vmm_write_u32_in(pd, saved, 0)                    # edi
+    vmm_write_u32_in(pd, saved + 4, 0)                # esi
+    vmm_write_u32_in(pd, saved + 8, 0)                # ebx
+    vmm_write_u32_in(pd, saved + 12, 0)               # ebp
+    vmm_write_u32_in(pd, saved + 16, 0x202)           # eflags
+    vmm_write_u32_in(pd, saved + 20, task_first_entry_address())
+    return true
+}
+
+func task_prepare_process(parent_pid: int, name: int) -> int {
+    slot: int = 1
+    while (slot < 32 and task_get(slot, g_task_off_state) != 0) { slot += 1 }
+    if (slot >= 32) { return -1 }
+    pid: int = g_task_next_pid
+    g_task_next_pid += 1
+    if (g_task_next_pid <= 0) { g_task_next_pid = 2 }
+    if (not task_prepare_process_at(slot, parent_pid, pid, name)) { return -1 }
+    return slot
+}
+
+# Map an .xf or embedded shell image into a prepared process and build the
+# standard i386 argc/argv stack. argv_flat is a kernel array of int characters
+# with NUL between arguments, not a user pointer.
+func task_load_image(slot: int, image: int, image_size: int, bss_size: int,
+    entry_offset: int, stack_size: int, argc: int, argv_flat: int,
+    argv_words: int) -> bool {
+    const USER_BASE: int = 0x40000000
+    const USER_STACK_TOP: int = 0xC0000000
+    if (image_size <= 0 or bss_size < 0 or image_size + bss_size > 0x00100000 or
+        entry_offset < 0 or entry_offset >= image_size or stack_size < 4096 or
+        stack_size > 262144 or argc < 1 or argc > 16 or argv_flat == 0 or argv_words < argc) {
+        return false
+    }
+    pd: int = task_get(slot, g_task_off_pd)
+    image_mem: int = image_size + bss_size
+    pages: int = (image_mem + 4095) / 4096
+    page_idx: int = 0
+    while (page_idx < pages) {
+        frame: int = pmm_alloc_frame()
+        if (frame < 0) { return false }
+        vaddr: int = USER_BASE + page_idx * 4096
+        if (not vmm_map_in(pd, vaddr, frame, 0x6)) {
+            pmm_free_frame(frame)
+            return false
+        }
+        vmm_zero_page(frame)
+        page_idx += 1
+    }
+    if (not vmm_copy_to_in(pd, USER_BASE, image, image_size)) { return false }
+
+    stack_pages: int = (stack_size + 4095) / 4096
+    stack_base: int = USER_STACK_TOP - stack_pages * 4096
+    page_idx = 0
+    while (page_idx < stack_pages) {
+        frame: int = pmm_alloc_frame()
+        if (frame < 0) { return false }
+        vaddr: int = stack_base + page_idx * 4096
+        if (not vmm_map_in(pd, vaddr, frame, 0x6)) {
+            pmm_free_frame(frame)
+            return false
+        }
+        vmm_zero_page(frame)
+        page_idx += 1
+    }
+    if (not task_build_user_stack(pd, stack_base, USER_STACK_TOP, argc,
+        argv_flat, argv_words)) {
+        return false
+    }
+
+    task_set(slot, g_task_off_entry, USER_BASE + entry_offset)
+    task_set(slot, g_task_off_user_sp, g_task_stack_pointer)
+    task_set(slot, g_task_off_code_start, USER_BASE)
+    task_set(slot, g_task_off_code_end, USER_BASE + image_mem)
+    task_set(slot, g_task_off_image_pages, pages)
+    task_set(slot, g_task_off_stack_base, stack_base)
+    task_set(slot, g_task_off_stack_pages, stack_pages)
+    task_set(slot, g_task_off_brk_start, 0x50000000)
+    task_set(slot, g_task_off_brk_end, 0x50000000)
+    return true
+}
+
+g_task_stack_pointer: int = 0
+
+func task_build_user_stack(pd: int, stack_base: int, stack_top: int, argc: int,
+    argv_flat: int, argv_words: int) -> bool {
+    offsets: int = kmalloc(argc * 4)
+    if (offsets == 0) { return false }
+    pos: int = 0
+    arg: int = 0
+    start: int = 0
+    while (arg < argc) {
+        if (pos >= argv_words) {
+            kfree(offsets)
+            return false
+        }
+        start = pos
+        while (pos < argv_words and __peek(argv_flat + pos * 4) != 0) { pos += 1 }
+        if (pos >= argv_words) {
+            kfree(offsets)
+            return false
+        }
+        if (pos == start) {
+            kfree(offsets)
+            return false
+        }
+        __poke(offsets + arg * 4, start)
+        pos += 1
+        arg += 1
+    }
+    while (pos < argv_words) {
+        if (__peek(argv_flat + pos * 4) != 0) {
+            kfree(offsets)
+            return false
+        }
+        pos += 1
+    }
+
+    sp: int = stack_top
+    arg = 0
+    while (arg < argc) {
+        start = __peek(offsets + arg * 4)
+        length: int = 0
+        while (__peek(argv_flat + (start + length) * 4) != 0) { length += 1 }
+        sp = (sp - length - 1) & ~3
+        if (sp < stack_base + 32) {
+            kfree(offsets)
+            return false
+        }
+        i: int = 0
+        while (i < length) {
+            if (not vmm_write_byte_in(pd, sp + i, __peek(argv_flat + (start + i) * 4))) {
+                kfree(offsets)
+                return false
+            }
+            i += 1
+        }
+        if (not vmm_write_byte_in(pd, sp + length, 0)) {
+            kfree(offsets)
+            return false
+        }
+        __poke(offsets + arg * 4, sp)
+        arg += 1
+    }
+
+    sp = sp & ~3
+    arg = argc - 1
+    while (arg >= 0) {
+        sp -= 4
+        if (not vmm_write_u32_in(pd, sp, __peek(offsets + arg * 4))) {
+            kfree(offsets)
+            return false
+        }
+        arg -= 1
+    }
+    argv_ptr: int = sp
+    sp -= 4
+    if (not vmm_write_u32_in(pd, sp, 0)) {
+        kfree(offsets)
+        return false
+    }
+    sp -= 4
+    if (not vmm_write_u32_in(pd, sp, argv_ptr)) {
+        kfree(offsets)
+        return false
+    }
+    sp -= 4
+    if (not vmm_write_u32_in(pd, sp, argc)) {
+        kfree(offsets)
+        return false
+    }
+    g_task_stack_pointer = sp
+    kfree(offsets)
+    return true
+}
+
+func task_publish_process(slot: int, foreground: bool) -> int {
+    if (slot < 1 or slot >= 32 or task_get(slot, g_task_off_pd) == 0) { return -1 }
+    task_set(slot, g_task_off_state, 1) # READY
+    if (foreground) { g_task_foreground_pid = task_get(slot, g_task_off_pid) }
+    return task_get(slot, g_task_off_pid)
+}
+
+func task_exec_replace_current(old_pd: int, new_pd: int, entry: int, user_sp: int) -> bool {
+    slot: int = g_task_current
+    if (slot <= 0 or old_pd <= 0 or new_pd <= 0 or new_pd == old_pd or
+        task_get(slot, g_task_off_pd) != new_pd) {
+        return false
+    }
+    stack_pde: int = __peek(old_pd + 1023 * 4)
+    if ((stack_pde & 1) == 0) { return false }
+    __poke(new_pd + 1023 * 4, stack_pde)
+
+    task_set(slot, g_task_off_pd, new_pd)
+    task_set(slot, g_task_off_entry, entry)
+    task_set(slot, g_task_off_user_sp, user_sp)
+    task_set(slot, g_task_off_state, 2)
+    if (not vmm_switch(new_pd)) { return false }
+    tss_set_esp0(task_get(slot, g_task_off_kstack) + 12288)
+    return vmm_destroy_user_address_space(old_pd)
+}
+
+func task_brk(new_end: int) -> int {
+    const HEAP_BASE: int = 0x50000000
+    const HEAP_LIMIT: int = 0x6F000000
+    slot: int = g_task_current
+    pd: int = task_get(slot, g_task_off_pd)
+    old_end: int = task_get(slot, g_task_off_brk_end)
+    if (new_end == 0) { return old_end }
+    if (slot <= 0 or pd <= 0 or new_end < HEAP_BASE or new_end > HEAP_LIMIT) {
+        return -1
+    }
+    old_page: int = (old_end + 4095) & 0xFFFFF000
+    new_page: int = (new_end + 4095) & 0xFFFFF000
+    page: int = 0
+    if (new_page > old_page) {
+        page = old_page
+        while (page < new_page) {
+            frame: int = pmm_alloc_frame()
+            if (frame < 0 or not vmm_map_in(pd, page, frame, 0x6)) {
+                if (frame >= 0) { pmm_free_frame(frame) }
+                rollback: int = old_page
+                while (rollback < page) {
+                    phys: int = vmm_get_phys_in(pd, rollback)
+                    if (phys >= 0) {
+                        vmm_unmap_in(pd, rollback)
+                        pmm_free_frame(phys & 0xFFFFF000)
+                    }
+                    rollback += 4096
+                }
+                return -1
+            }
+            vmm_zero_page(frame)
+            page += 4096
+        }
+    } elif (new_page < old_page) {
+        page = new_page
+        while (page < old_page) {
+            phys: int = vmm_get_phys_in(pd, page)
+            if (phys >= 0) {
+                vmm_unmap_in(pd, page)
+                pmm_free_frame(phys & 0xFFFFF000)
+            }
+            page += 4096
+        }
+    }
+    task_set(slot, g_task_off_brk_end, new_end)
+    return new_end
+}
+
+func task_block_for_input() -> void {
+    task_set(g_task_current, g_task_off_state, 3) # BLOCKED_READ
+    task_schedule()
+}
+
+func task_syscall_exit() -> void {
+    if (g_task_need_resched and task_get(g_task_current, g_task_off_state) == 2) {
+        task_set(g_task_current, g_task_off_state, 1)
+        task_schedule()
+    }
+}
+
+func task_create_shell() -> bool {
+    if (g_task_shell_blob == 0) { get_user_shell_blob_info() }
+    if (g_task_shell_blob == 0) {
+        g_task_shell_blob = g_user_shell_blob_addr
+        g_task_shell_size = g_user_shell_blob_size
+    }
+    if (g_task_shell_size <= 0 or g_task_shell_size > 1048576) { return false }
+    shell_name: int = task_shell_name_ptr()
+    if (shell_name == 0) { return false }
+    slot: int = task_prepare_process(0, shell_name)
+    kfree(shell_name)
+    if (slot < 1) { return false }
+    args: int = kmalloc(24)
+    if (args == 0) {
+        task_abort_process(slot)
+        return false
+    }
+    __poke(args, 115)
+    __poke(args + 4, 104)
+    __poke(args + 8, 101)
+    __poke(args + 12, 108)
+    __poke(args + 16, 108)
+    __poke(args + 20, 0)
+    loaded: bool = task_load_image(slot, g_task_shell_blob, g_task_shell_size,
+        0, 0, 32768, 1, args, 6)
+    kfree(args)
+    if (not loaded) {
+        task_abort_process(slot)
+        return false
+    }
+    return task_publish_process(slot, true) == 1
+}
+
+func task_process_init() -> bool {
+    g_task_off_pid = 0
+    g_task_off_parent = 4
+    g_task_off_state = 8
+    g_task_off_pd = 12
+    g_task_off_kstack = 16
+    g_task_off_kframe0 = 20
+    g_task_off_kframe1 = 24
+    g_task_off_esp = 28
+    g_task_off_exit = 32
+    g_task_off_wake = 36
+    g_task_off_wait = 40
+    g_task_off_brk_start = 44
+    g_task_off_brk_end = 48
+    g_task_off_entry = 52
+    g_task_off_user_sp = 56
+    g_task_off_code_start = 60
+    g_task_off_code_end = 64
+    g_task_off_image_pages = 68
+    g_task_off_stack_base = 72
+    g_task_off_stack_pages = 76
+    g_task_off_dl_loaded = 80
+    g_task_off_dl_pages = 84
+    g_task_off_dl_end = 88
+    g_task_off_dl_exports = 92
+    g_task_off_dl_count = 96
+    g_task_off_resources_released = 100
+    g_task_off_auto_reap = 104
+    g_task_off_name = 128
+    g_task_off_cwd = 160
+    g_task_record_bytes = 192
+
+    g_task_table = kmalloc(32 * g_task_record_bytes)
+    if (g_task_table == 0) { return false }
+    i: int = 0
+    while (i < 32 * g_task_record_bytes) {
+        __pokeb(g_task_table + i, 0)
+        i += 1
+    }
+    g_task_current = 0
+    g_task_next_pid = 1
+    g_task_foreground_pid = 0
+    g_task_preempt_counter = 0
+    g_task_need_resched = false
+    g_task_reap_slot = -1
+    g_task_shell_blob = 0
+    g_task_shell_size = 0
+    task_set(0, g_task_off_pid, 0)
+    task_set(0, g_task_off_parent, 0)
+    task_set(0, g_task_off_state, 2) # RUNNING
+    task_set(0, g_task_off_pd, g_page_dir)
+    __pokeb(task_name_ptr(0), 105)
+    __pokeb(task_name_ptr(0) + 1, 100)
+    __pokeb(task_name_ptr(0) + 2, 108)
+    __pokeb(task_name_ptr(0) + 3, 101)
+    __pokeb(task_name_ptr(0) + 4, 0)
+    __pokeb(task_cwd_ptr(0), 47)
+    __pokeb(task_cwd_ptr(0) + 1, 0)
+    g_task_ready = true
+    return true
+}
+
+func task_start_scheduler() -> void {
+    __cli()
+    task_schedule()
+}
+
+func task_wake_sleepers() -> void {
+    slot: int = 1
+    while (slot < 32) {
+        if (task_get(slot, g_task_off_state) == 5 and
+            g_tick_count >= task_get(slot, g_task_off_wake)) {
+            task_set(slot, g_task_off_state, 1)
+        }
+        slot += 1
+    }
+}
+
+func task_schedule() -> void {
+    if (not g_task_ready) { return }
+    __cli()
+    task_wake_sleepers()
+    current: int = g_task_current
+    if (task_get(current, g_task_off_state) == 2) {
+        task_set(current, g_task_off_state, 1)
+    }
+
+    next: int = -1
+    step: int = 1
+    while (step < 32 and next < 0) {
+        candidate: int = (current + step) % 32
+        if (candidate != 0 and task_get(candidate, g_task_off_state) == 1) {
+            next = candidate
+        }
+        step += 1
+    }
+    if (next < 0 and current > 0 and task_get(current, g_task_off_state) == 1) {
+        next = current
+    }
+    if (next < 0) { next = 0 }
+    if (next == current) {
+        task_set(current, g_task_off_state, 2)
+        g_task_preempt_counter = 0
+        g_task_need_resched = false
+        return
+    }
+
+    task_set(next, g_task_off_state, 2)
+    g_task_current = next
+    g_task_preempt_counter = 0
+    g_task_need_resched = false
+    next_pd: int = task_get(next, g_task_off_pd)
+    next_stack: int = task_get(next, g_task_off_kstack)
+    if (next == 0) {
+        next_pd = g_page_dir
+        tss_set_esp0(0)
+    } else {
+        tss_set_esp0(next_stack + 12288)
+    }
+    g_active_page_dir = next_pd
+    out_esp_ptr: int = task_ptr(current) + g_task_off_esp
+    in_esp: int = task_get(next, g_task_off_esp)
+    task_context_switch(out_esp_ptr, in_esp, next_pd)
+    task_reap_pending()
+}
+
+func task_timer_tick(frame_ptr: int) -> void {
+    if (not g_task_ready) { return }
+    task_wake_sleepers()
+    cs: int = __peek(frame_ptr + 48)
+    if ((cs & 3) == 3) {
+        if (task_get(g_task_current, g_task_off_state) != 2 or g_task_need_resched) {
+            task_schedule()
+        } else {
+            g_task_preempt_counter += 1
+            if (g_task_preempt_counter >= 5) {
+                g_task_preempt_counter = 0
+                task_schedule()
+            }
+        }
+    } else {
+        g_task_need_resched = true
+    }
+}
+
+func task_yield_current() -> void {
+    if (g_task_current != 0) { task_set(g_task_current, g_task_off_state, 1) }
+    task_schedule()
+}
+
+func task_sleep_ms(ms: int) -> int {
+    if (ms < 0 or ms > 3600000) { return -1 }
+    if (ms == 0) {
+        task_yield_current()
+        return 0
+    }
+    ticks: int = (ms + 9) / 10
+    task_set(g_task_current, g_task_off_wake, g_tick_count + ticks)
+    task_set(g_task_current, g_task_off_state, 5) # BLOCKED_SLEEP
+    task_schedule()
+    return 0
+}
+
+func task_wake_foreground_reader() -> void {
+    slot: int = task_pid_slot(g_task_foreground_pid)
+    if (slot > 0 and task_get(slot, g_task_off_state) == 3) {
+        task_set(slot, g_task_off_state, 1)
+    }
+}
+
+func task_wake_parent(child_slot: int) -> void {
+    parent: int = task_pid_slot(task_get(child_slot, g_task_off_parent))
+    if (parent > 0 and task_get(parent, g_task_off_state) == 4) {
+        wait_pid: int = task_get(parent, g_task_off_wait)
+        child_pid: int = task_get(child_slot, g_task_off_pid)
+        if (wait_pid == -1 or wait_pid == child_pid) {
+            task_set(parent, g_task_off_state, 1)
+        }
+    }
+}
+
+func task_reparent_children(parent_pid: int) -> void {
+    slot: int = 1
+    while (slot < 32) {
+        if (task_get(slot, g_task_off_state) != 0 and task_get(slot, g_task_off_parent) == parent_pid) {
+            task_set(slot, g_task_off_parent, 1)
+        }
+        slot += 1
+    }
+}
+
+func task_exit_current(code: int) -> void {
+    slot: int = g_task_current
+    if (slot <= 0) { return }
+    pid: int = task_get(slot, g_task_off_pid)
+    parent: int = task_get(slot, g_task_off_parent)
+    graphics_window_destroy_for_pid(pid)
+    task_set(slot, g_task_off_exit, code & 255)
+    task_set(slot, g_task_off_state, 6) # ZOMBIE
+    task_set(slot, g_task_off_resources_released, 0)
+    if (g_task_reap_slot >= 0) { task_reap_pending() }
+    g_task_reap_slot = slot
+    if (g_task_foreground_pid == pid) { g_task_foreground_pid = parent }
+    task_reparent_children(pid)
+    task_wake_parent(slot)
+    task_schedule()
+    while (true) {
+        __cli()
+        __hlt()
+    }
+}
+
+func task_fault_exit(vector: int, code: int) -> void {
+    task_exit_current(code)
+}
+
+func task_reap_pending() -> void {
+    slot: int = g_task_reap_slot
+    if (slot < 1 or slot >= 32) { return }
+    g_task_reap_slot = -1
+    pid: int = task_get(slot, g_task_off_pid)
+    if (not task_release_resources(slot)) {
+        g_task_reap_slot = slot
+        return
+    }
+    if (pid != 1 and task_get(slot, g_task_off_auto_reap) != 0) {
+        task_clear_slot(slot)
+        return
+    }
+    if (pid == 1) {
+        task_clear_slot(slot)
+        shell_name: int = task_shell_name_ptr()
+        prepared: bool = false
+        if (shell_name != 0) {
+            prepared = task_prepare_process_at(slot, 0, 1, shell_name)
+            kfree(shell_name)
+        }
+        if (prepared) {
+            args: int = kmalloc(24)
+            if (args != 0) {
+                __poke(args, 115)
+                __poke(args + 4, 104)
+                __poke(args + 8, 101)
+                __poke(args + 12, 108)
+                __poke(args + 16, 108)
+                __poke(args + 20, 0)
+                loaded: bool = task_load_image(slot, g_task_shell_blob, g_task_shell_size,
+                    0, 0, 32768, 1, args, 6)
+                kfree(args)
+                if (loaded) {
+                    task_publish_process(slot, true)
+                    return
+                }
+            }
+            task_abort_process(slot)
+        }
+        vga_set_color(0x0C)
+        vga_print("[!!] init shell respawn failed\n")
+        vga_set_color(0x0F)
+        return
+    }
+}
+
+func task_waitpid(pid: int, status_ptr: int) -> int {
+    if (pid < -1 or pid == 0 or pid == task_current_pid()) { return -1 }
+    parent_pid: int = task_current_pid()
+    while (true) {
+        has_child: bool = false
+        slot: int = 1
+        while (slot < 32) {
+            state: int = task_get(slot, g_task_off_state)
+            if (state != 0 and task_get(slot, g_task_off_parent) == parent_pid and
+                (pid == -1 or task_get(slot, g_task_off_pid) == pid)) {
+                has_child = true
+                if (state == 6) {
+                    child_pid: int = task_get(slot, g_task_off_pid)
+                    code: int = task_get(slot, g_task_off_exit)
+                    if (not task_get(slot, g_task_off_resources_released)) {
+                        if (not task_release_resources(slot)) { return -1 }
+                    }
+                    if (status_ptr != 0) { __poke(status_ptr, code) }
+                    task_clear_slot(slot)
+                    return child_pid
+                }
+            }
+            slot += 1
+        }
+        if (not has_child) { return -1 }
+        task_set(g_task_current, g_task_off_wait, pid)
+        task_set(g_task_current, g_task_off_state, 4) # BLOCKED_WAIT
+        task_schedule()
+    }
+    return -1
+}
+
+func task_terminate_process(pid: int, exit_code: int) -> int {
+    if (pid <= 1) { return -1 }
+    slot: int = task_pid_slot(pid)
+    if (slot < 1) { return -1 }
+    if (task_get(slot, g_task_off_state) == 6) { return 0 }
+    task_set(slot, g_task_off_exit, exit_code & 255)
+    task_set(slot, g_task_off_state, 6)
+    graphics_window_destroy_for_pid(pid)
+    task_reparent_children(pid)
+    task_wake_parent(slot)
+    if (g_task_foreground_pid == pid) { g_task_foreground_pid = task_get(slot, g_task_off_parent) }
+    if (slot == g_task_current or task_get(slot, g_task_off_pd) == g_active_page_dir) {
+        g_task_reap_slot = slot
+        g_task_need_resched = true
+        return 0
+    }
+    if (not task_release_resources(slot)) { return -1 }
+    if (task_get(slot, g_task_off_auto_reap) != 0) { task_clear_slot(slot) }
+    return 0
+}
+
+func task_kill(pid: int) -> int {
+    if (pid == task_current_pid()) { return -1 }
+    return task_terminate_process(pid, 137)
+}
+
+func task_close_gui_process(pid: int) -> int {
+    return task_terminate_process(pid, 0)
+}
+
+func task_info_field(slot: int, field: int) -> int {
+    if (slot < 0 or slot >= 32) { return -1 }
+    if (field == 0) { return task_get(slot, g_task_off_pid) }
+    if (field == 1) { return task_get(slot, g_task_off_parent) }
+    if (field == 2) { return task_get(slot, g_task_off_state) }
+    if (field == 3) { return task_get(slot, g_task_off_exit) }
+    if (field == 4) { return task_get(slot, g_task_off_wake) }
+    return -1
+}
+
+func task_info_name_byte(slot: int, index: int) -> int {
+    if (slot < 0 or slot >= 32 or index < 0 or index >= 32) { return 0 }
+    return __peekb(task_name_ptr(slot) + index)
+}
+
+func task_first_entry() -> void {
+    task_reap_pending()
+    slot: int = g_task_current
+    tss_set_esp0(task_get(slot, g_task_off_kstack) + 12288)
+    entry: int = task_get(slot, g_task_off_entry)
+    stack: int = task_get(slot, g_task_off_user_sp)
+    enter_user_mode(entry, stack)
+    while (true) {
+        __cli()
+        __hlt()
+    }
+}

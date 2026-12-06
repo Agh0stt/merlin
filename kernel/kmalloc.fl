@@ -3,7 +3,7 @@
 # The original _flr_alloc (see git history / kstd.fl before this
 # file existed) was a bump allocator: fast, but it could never
 # reclaim memory and never checked whether it had run off the end of
-# its 4 MiB region -- doing so would have silently corrupted whatever
+# its 12 MiB region -- doing so would have silently corrupted whatever
 # physical frame the PMM happened to have placed there next, since
 # that region is already identity-mapped, real RAM. This replaces it
 # with an ordinary first-fit free-list allocator that actually
@@ -16,22 +16,18 @@
 #                        once a block is handed out; only maintained
 #                        while a block is on the free list.
 #
-# No coalescing of adjacent free blocks yet -- freeing a block just
-# pushes it back onto the list head. Fine for now; if fragmentation
-# ever becomes a real problem (it will, once something allocates and
-# frees a lot of varying sizes) that's the next thing to add here,
-# not a rewrite.
-
-KMALLOC_HEADER_SIZE: int = 8
-KMALLOC_MIN_SPLIT: int = 16   # only split a block if the leftover is worth it
+# The free list is address-sorted. kfree merges neighboring free blocks so
+# repeated process creation and teardown returns the heap to its exact prior
+# state instead of consuming another header each time a block is split.
 
 g_kmalloc_base: int = 0
 g_kmalloc_size: int = 0
 g_kfree_head: int = 0
 
 func kheap_init() -> void {
-    g_kmalloc_base = 0x00400000   # must match pmm.fl's g_pmm_heap_start
-    g_kmalloc_size = 0x00400000   # 4 MiB -- must match pmm.fl's heap_end - heap_start
+    const KMALLOC_HEADER_SIZE: int = 8
+    g_kmalloc_base = 0x00400000   # must match pmm.fl's PMM_HEAP_START
+    g_kmalloc_size = 0x00C00000   # 12 MiB -- must match pmm.fl's heap_end - heap_start
 
     g_kfree_head = g_kmalloc_base
     __poke(g_kfree_head, g_kmalloc_size - KMALLOC_HEADER_SIZE)
@@ -42,7 +38,23 @@ func kmalloc_align(n: int) -> int {
     return (n + 3) & ~3
 }
 
+func kmalloc_free_bytes() -> int {
+    total: int = 0
+    cur: int = g_kfree_head
+    blocks: int = 0
+    max_blocks: int = g_kmalloc_size / 12 + 1
+    while (cur != 0 and blocks < max_blocks) {
+        total += __peek(cur)
+        cur = __peek(cur + 4)
+        blocks += 1
+    }
+    if (cur != 0) { return -1 }
+    return total
+}
+
 func kmalloc(n: int) -> int {
+    const KMALLOC_HEADER_SIZE: int = 8
+    const KMALLOC_MIN_SPLIT: int = 16
     want: int = kmalloc_align(n)
     if (want < 4) {
         want = 4
@@ -86,12 +98,36 @@ func kmalloc(n: int) -> int {
 }
 
 func kfree(ptr: int) -> void {
+    const KMALLOC_HEADER_SIZE: int = 8
     if (ptr == 0) {
         return
     }
     block: int = ptr - KMALLOC_HEADER_SIZE
-    __poke(block + 4, g_kfree_head)
-    g_kfree_head = block
+    prev: int = 0
+    cur: int = g_kfree_head
+    while (cur != 0 and cur < block) {
+        prev = cur
+        cur = __peek(cur + 4)
+    }
+
+    if (prev != 0 and prev + KMALLOC_HEADER_SIZE + __peek(prev) == block) {
+        __poke(prev, __peek(prev) + KMALLOC_HEADER_SIZE + __peek(block))
+        __poke(prev + 4, cur)
+        block = prev
+    } else {
+        __poke(block + 4, cur)
+        if (prev == 0) {
+            g_kfree_head = block
+        } else {
+            __poke(prev + 4, block)
+        }
+    }
+
+    next: int = __peek(block + 4)
+    if (next != 0 and block + KMALLOC_HEADER_SIZE + __peek(block) == next) {
+        __poke(block, __peek(block) + KMALLOC_HEADER_SIZE + __peek(next))
+        __poke(block + 4, __peek(next + 4))
+    }
 }
 
 # Called automatically by the compiler wherever `[T]`, a struct literal,

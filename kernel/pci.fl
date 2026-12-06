@@ -1,37 +1,60 @@
-# pci.fl — PCI bus enumeration via config space mechanism 1
-#
-# falconc has no 32-bit port I/O intrinsic (__inb/__outb are byte-only
-# -- same limitation ata.s works around with `rep insw`/`outsw`), but
-# CONFIG_ADDRESS (0xCF8) and CONFIG_DATA (0xCFC) are legitimately
-# byte-addressable at their four sub-ports each (0xCF8-0xCFB,
-# 0xCFC-0xCFF) per the PCI spec, so four byte writes/reads assemble
-# the same 32-bit access a single dword instruction would -- no asm
-# needed here, unlike ata.s where faking a word access really would
-# have been unreliable.
+# pci.fl — PCI bus enumeration via configuration mechanism 1.
+# The mechanism uses a 32-bit transaction on CONFIG_ADDRESS (0xCF8) and
+# dword accesses to CONFIG_DATA (0xCFC). Use the assembly port helpers;
+# byte writes to the address register are not a portable substitute.
 #
 # Brute-force scans all 256 buses, 32 devices, 8 functions -- slow-ish
 # (tens of thousands of config reads) but simple and correct, and
 # "slow" here means tens of milliseconds, not something worth
 # optimizing before it's ever been run once.
 
+extern func net_io_in32(port: int) -> int
+extern func net_io_out32(port: int, value: int) -> void
+
 func pci_config_address(bus: int, dev: int, fn: int, offset: int) -> int {
     return 0x80000000 | (bus << 16) | (dev << 11) | (fn << 8) | (offset & 0xFC)
 }
 
 func pci_write_address(addr: int) -> void {
-    __outb(0xCF8, addr & 0xFF)
-    __outb(0xCF9, (addr >> 8) & 0xFF)
-    __outb(0xCFA, (addr >> 16) & 0xFF)
-    __outb(0xCFB, (addr >> 24) & 0xFF)
+    net_io_out32(0xCF8, addr)
 }
 
 func pci_config_read32(bus: int, dev: int, fn: int, offset: int) -> int {
     pci_write_address(pci_config_address(bus, dev, fn, offset))
-    b0: int = __inb(0xCFC)
-    b1: int = __inb(0xCFD)
-    b2: int = __inb(0xCFE)
-    b3: int = __inb(0xCFF)
-    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    return net_io_in32(0xCFC)
+}
+
+func pci_config_write32(bus: int, dev: int, fn: int, offset: int, value: int) -> void {
+    pci_write_address(pci_config_address(bus, dev, fn, offset))
+    net_io_out32(0xCFC, value)
+}
+
+# Return BDF as bus*256 + device*8 + function, or -1 if absent.
+func pci_find_device(wanted_vendor: int, wanted_device: int) -> int {
+    bus: int = 0
+    while (bus < 256) {
+        dev: int = 0
+        while (dev < 32) {
+            value: int = pci_config_read32(bus, dev, 0, 0)
+            if ((value & 0xFFFF) == wanted_vendor and ((value >> 16) & 0xFFFF) == wanted_device) {
+                return bus * 256 + dev * 8
+            }
+            if ((value & 0xFFFF) != 0xFFFF and
+                (pci_config_read32(bus, dev, 0, 0x0C) & 0x00800000) != 0) {
+                fn: int = 1
+                while (fn < 8) {
+                    value = pci_config_read32(bus, dev, fn, 0)
+                    if ((value & 0xFFFF) == wanted_vendor and ((value >> 16) & 0xFFFF) == wanted_device) {
+                        return bus * 256 + dev * 8 + fn
+                    }
+                    fn += 1
+                }
+            }
+            dev += 1
+        }
+        bus += 1
+    }
+    return -1
 }
 
 func pci_report_device(bus: int, dev: int, fn: int) -> void {

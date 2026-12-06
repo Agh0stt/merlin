@@ -1,89 +1,1642 @@
-# syscall.fl — syscall dispatch and the usermode init/launch path
+# syscall.fl - ring-3 process system calls and executable loading.
 #
-# The actual privilege transition (TSS, GDT patching, iret into ring
-# 3, the int 0x80 entry stub) lives in usermode.s -- see that file for
-# why this is scoped as a one-shot demo rather than scheduler
-# integration. This file is what decides what a syscall *means*, and
-# owns setting up the one sandboxed page pair the demo program runs
-# in.
+# The shell program runs in user pages. int 0x80 briefly enters the
+# kernel for console, keyboard, filesystem, and device services.
 
-SYS_WRITE_CHAR: int = 1
-SYS_EXIT: int = 2
+import "tasking"
+import "vmm"
+import "pmm"
+import "fs"
+import "kmalloc"
+import "kstd"
+import "keyboard"
+import "vga"
+import "graphics"
+import "pci"
+import "net"
+import "shell"
 
-PAGE_PRESENT: int = 0x1
-PAGE_RW: int = 0x2
-PAGE_USER: int = 0x4
+g_user_shell_blob_addr: int = 0
+g_user_shell_blob_size: int = 0
+func syscall_user_range_valid(ptr: int, len: int, write_access: bool) -> bool {
+    if (task_current_pd() <= 0) { return false }
+    return vmm_user_range_valid(task_current_pd(), ptr, len, write_access)
+}
 
-USER_CODE_VADDR: int = 0x02000000   # 32 MiB -- clear of the kernel,
-                                     # heap, and PMM's allocatable
-                                     # range at the time this was
-                                     # written; see pmm.fl for what's
-                                     # actually reserved
-USER_STACK_VADDR: int = 0x02001000  # the very next page
-
-g_user_test_blob_addr: int = 0
-g_user_test_blob_size: int = 0
-
-func syscall_dispatch(num: int, arg1: int) -> void {
-    if (num == SYS_WRITE_CHAR) {
-        vga_putc(arg1)
-        return
+func syscall_copy_from_user(kernel_dst: int, user_src: int, len: int) -> bool {
+    if (kernel_dst == 0 or not syscall_user_range_valid(user_src, len, false)) { return false }
+    i: int = 0
+    while (i < len) {
+        __pokeb(kernel_dst + i, __peekb(user_src + i))
+        i += 1
     }
-    if (num == SYS_EXIT) {
-        # A real exit would hand control back to whatever called into
-        # this program -- but jump_to_usermode() is a one-way iret,
-        # not a call the scheduler tracks, and this syscall runs on
-        # the TSS's dedicated kernel stack, not any task's registered
-        # stack in tasking.s's g_task_esp. Calling yield() from here
-        # would save *this* throwaway stack into whatever
-        # g_current_task happens to be, permanently corrupting that
-        # task's real saved state. Halting is the honest thing to do
-        # until usermode is actually integrated with the scheduler.
-        vga_set_color(0x0A)
-        vga_print("\n[usermode program exited via syscall -- halted]\n")
-        vga_set_color(0x0F)
-        __cli()
-        while (true) {
-            __hlt()
+    return true
+}
+
+func syscall_copy_to_user(user_dst: int, kernel_src: int, len: int) -> bool {
+    if (kernel_src == 0 or not syscall_user_range_valid(user_dst, len, true)) { return false }
+    i: int = 0
+    while (i < len) {
+        __pokeb(user_dst + i, __peekb(kernel_src + i))
+        i += 1
+    }
+    return true
+}
+
+func syscall_copy_to_user_cells(user_array: int, kernel_src: int, count: int) -> bool {
+    if (count < 0 or count > 4096 or
+        not syscall_user_range_valid(user_array, 8 + count * 4, true)) { return false }
+    i: int = 0
+    while (i < count) {
+        __poke(user_array + 8 + i * 4, __peekb(kernel_src + i))
+        i += 1
+    }
+    return true
+}
+
+func syscall_copy_to_user_words(user_array: int, kernel_src: int, count: int) -> bool {
+    if (kernel_src == 0 or count < 0 or count > 4096 or
+        not syscall_user_range_valid(user_array, 8 + count * 4, true)) { return false }
+    i: int = 0
+    while (i < count) {
+        __poke(user_array + 8 + i * 4, __peek(kernel_src + i * 4))
+        i += 1
+    }
+    return true
+}
+
+func syscall_copy_user_word(kernel_dst: int, user_src: int) -> bool {
+    if (kernel_dst == 0 or not syscall_user_range_valid(user_src, 4, false)) { return false }
+    value: int = __peek(user_src)
+    if (value < 0 or value > 255) { return false }
+    __poke(kernel_dst, value)
+    return true
+}
+
+func syscall_copy_user_cells(kernel_dst: int, user_array: int, count: int, max_count: int) -> bool {
+    if (count < 0 or count > max_count or
+        not syscall_user_range_valid(user_array, 8 + count * 4, false)) { return false }
+    i: int = 0
+    while (i < count) {
+        value: int = __peek(user_array + 8 + i * 4)
+        if (value < 0 or value > 255) { return false }
+        __poke(kernel_dst + i * 4, value)
+        i += 1
+    }
+    return true
+}
+
+func syscall_fs_enter() -> void {
+    if (task_current_slot() > 0) { g_fs_current_dir = task_current_cwd() }
+}
+
+func syscall_copy_user_name(user_ptr: int, name_len: int) -> int {
+    if (name_len < 1 or name_len > 31 or not syscall_user_range_valid(user_ptr, 8 + name_len * 4, false)) {
+        return 0
+    }
+    cells: int = kmalloc(name_len * 4)
+    name: int = kmalloc(name_len + 1)
+    if (cells == 0 or name == 0) {
+        if (cells != 0) { kfree(cells) }
+        if (name != 0) { kfree(name) }
+        return 0
+    }
+    if (not syscall_copy_user_cells(cells, user_ptr, name_len, 31)) {
+        kfree(cells)
+        kfree(name)
+        return 0
+    }
+    i: int = 0
+    while (i < name_len) {
+        c: int = __peek(cells + i * 4)
+        if (c <= 0 or c > 127) {
+            kfree(cells)
+            kfree(name)
+            return 0
+        }
+        __pokeb(name + i, c)
+        i += 1
+    }
+    __pokeb(name + name_len, 0)
+    kfree(cells)
+    return name
+}
+
+func syscall_copy_resolved_path(user_ptr: int, path_len: int) -> int {
+    raw_path: int = syscall_copy_user_name(user_ptr, path_len)
+    if (raw_path == 0) {
+        return 0
+    }
+    path: int = fs_resolve_path(raw_path)
+    kfree(raw_path)
+    return path
+}
+
+func syscall_filesystem_list(path_ptr: int, path_len: int) -> int {
+    path: int = g_fs_current_dir
+    if (path_len > 0) {
+        path = syscall_copy_resolved_path(path_ptr, path_len)
+        if (path == 0) {
+            return -1
+        }
+    } elif (path_len < 0) {
+        return -1
+    }
+    fs_list(path)
+    if (path != g_fs_current_dir) {
+        kfree(path)
+    }
+    if (g_fs_io_error) { return -1 }
+    return 0
+}
+
+func syscall_filesystem_entries(path_ptr: int, path_len: int,
+    user_output: int, capacity: int) -> int {
+    const FS_LIST_ENTRY_BYTES: int = 40
+    if (capacity < 1 or capacity > 40 or
+        not syscall_user_range_valid(user_output,
+            capacity * FS_LIST_ENTRY_BYTES, true)) { return -1 }
+    path: int = syscall_copy_resolved_path(path_ptr, path_len)
+    if (path == 0) { return -1 }
+    buffer: int = kmalloc(capacity * FS_LIST_ENTRY_BYTES)
+    if (buffer == 0) {
+        kfree(path)
+        return -1
+    }
+    result: int = fs_list_entries(path, buffer, capacity)
+    if (result >= 0 and result <= capacity and
+        not syscall_copy_to_user(user_output, buffer,
+            result * FS_LIST_ENTRY_BYTES)) { result = -1 }
+    if (g_fs_io_error) { result = -1 }
+    kfree(buffer)
+    kfree(path)
+    return result
+}
+
+func syscall_filesystem_path_command(path_ptr: int, path_len: int, operation: int) -> int {
+    path: int = syscall_copy_resolved_path(path_ptr, path_len)
+    if (path == 0) {
+        return -1
+    }
+    result: bool = false
+    if (operation == 1) {
+        result = fs_chdir(path)
+    } elif (operation == 2) {
+        result = fs_mkdir(path)
+    } elif (operation == 3) {
+        result = fs_remove(path, false)
+    } elif (operation == 4) {
+        result = fs_remove(path, true)
+    } elif (operation == 5) {
+        result = fs_touch(path)
+    }
+    kfree(path)
+    if (result) { return 1 }
+    if (g_fs_io_error) { return -1 }
+    return 0
+}
+
+func syscall_filesystem_copy_move(source_ptr: int, source_len: int, dest_ptr: int, dest_len: int, move: bool) -> int {
+    source: int = syscall_copy_resolved_path(source_ptr, source_len)
+    if (source == 0) {
+        return -1
+    }
+    destination: int = syscall_copy_resolved_path(dest_ptr, dest_len)
+    if (destination == 0) {
+        kfree(source)
+        return -1
+    }
+    result: int = 0
+    if (move) {
+        result = fs_move_file(source, destination)
+    } elif (fs_copy_file(source, destination)) {
+        result = 1
+    }
+    kfree(destination)
+    kfree(source)
+    if (result != 0) { return result }
+    if (g_fs_io_error) { return -1 }
+    return 0
+}
+
+func syscall_getcwd(user_buf: int, cap: int) -> int {
+    if (cap < 2 or cap > 32 or not syscall_user_range_valid(user_buf, 8 + cap * 4, true)) {
+        return -1
+    }
+    path: int = task_current_cwd()
+    path_len: int = kstrlen(path)
+    if (path_len + 1 > cap) {
+        return -1
+    }
+    bytes: int = kmalloc(path_len + 1)
+    if (bytes == 0) { return -1 }
+    i: int = 0
+    while (i <= path_len) {
+        __pokeb(bytes + i, __peekb(path + i))
+        i += 1
+    }
+    copied: bool = syscall_copy_to_user_cells(user_buf, bytes, path_len + 1)
+    kfree(bytes)
+    if (not copied) { return -1 }
+    return path_len
+}
+
+func syscall_read_line(user_buf: int, cap: int) -> int {
+    if (cap < 1 or cap > 128 or not syscall_user_range_valid(user_buf, 8 + cap * 4, true)) {
+        return -1
+    }
+    while (not g_kbd_line_ready) {
+        task_block_for_input()
+    }
+    count: int = g_kbd_linelen
+    if (count > cap - 1) {
+        count = cap - 1
+    }
+    bytes: int = kmalloc(count + 1)
+    if (bytes == 0) { return -1 }
+    i: int = 0
+    while (i < count) {
+        __pokeb(bytes + i, g_kbd_linebuf[i])
+        i += 1
+    }
+    __pokeb(bytes + count, 0)
+    copied: bool = syscall_copy_to_user_cells(user_buf, bytes, count + 1)
+    kfree(bytes)
+    if (not copied) { return -1 }
+    keyboard_reset_line()
+    return count
+}
+
+func syscall_file_write(name_ptr: int, name_len: int, data_ptr: int, data_len: int) -> int {
+    if (data_len < 0 or data_len > 4096 or not syscall_user_range_valid(data_ptr, 8 + data_len * 4, false)) {
+        return -1
+    }
+    name: int = syscall_copy_resolved_path(name_ptr, name_len)
+    if (name == 0) {
+        return -1
+    }
+    if (fs_string_equals(name, "/")) {
+        kfree(name)
+        return -2
+    }
+    if (not fs_ensure_mounted()) {
+        kfree(name)
+        if (g_fs_io_error) { return -1 }
+        return -2
+    }
+    cells: int = kmalloc(data_len * 4)
+    data: int = kmalloc(data_len + 1)
+    if (cells == 0 or data == 0) {
+        if (cells != 0) { kfree(cells) }
+        if (data != 0) { kfree(data) }
+        kfree(name)
+        return -1
+    }
+    if (not syscall_copy_user_cells(cells, data_ptr, data_len, 4096)) {
+        kfree(cells)
+        kfree(data)
+        kfree(name)
+        return -1
+    }
+    i: int = 0
+    while (i < data_len) {
+        __pokeb(data + i, __peek(cells + i * 4))
+        i += 1
+    }
+    __pokeb(data + data_len, 0)
+    kfree(cells)
+
+    g_fs_io_error = false
+    exists: bool = fs_find(name)
+    result: int = 0
+    if (g_fs_io_error) {
+        result = -1
+    } elif (exists) {
+        if (fs_write(name, data, data_len)) {
+            result = 1
+        } elif (g_fs_io_error) {
+            result = -1
+        }
+    } elif (fs_create(name, data_len)) {
+        if (fs_write(name, data, data_len)) {
+            result = 1
+        } elif (g_fs_io_error) {
+            result = -1
+        }
+    } elif (g_fs_io_error) {
+        result = -1
+    }
+    kfree(data)
+    kfree(name)
+    return result
+}
+
+func syscall_file_read(name_ptr: int, name_len: int, user_buf: int, cap: int) -> int {
+    if (cap < 0 or cap > 1048576 or not syscall_user_range_valid(user_buf, cap, true)) {
+        return -1
+    }
+    name: int = syscall_copy_resolved_path(name_ptr, name_len)
+    if (name == 0) {
+        return -1
+    }
+    if (not fs_ensure_mounted()) {
+        kfree(name)
+        if (g_fs_io_error) { return -1 }
+        return -2
+    }
+    g_fs_io_error = false
+    if (not fs_find(name)) {
+        result: int = -2
+        if (g_fs_io_error) { result = -1 }
+        kfree(name)
+        return result
+    }
+    kernel_buf: int = kmalloc(cap + 1)
+    if (kernel_buf == 0) {
+        kfree(name)
+        return -1
+    }
+    read_len: int = fs_read(name, kernel_buf, cap)
+    read_result: int = -2
+    if (read_len < 0) {
+        if (g_fs_io_error) { read_result = -1 }
+        kfree(kernel_buf)
+        kfree(name)
+        return read_result
+    }
+    copied: bool = syscall_copy_to_user(user_buf, kernel_buf, read_len)
+    kfree(kernel_buf)
+    kfree(name)
+    if (not copied) { return -1 }
+    return read_len
+}
+
+# Unmaps and releases the current process's private dynamic-library mapping.
+func syscall_dynamic_clear(slot: int) -> void {
+    const USER_DYNAMIC_BASE: int = 0x70000000
+    pd: int = task_get(slot, g_task_off_pd)
+    pages: int = task_get(slot, g_task_off_dl_pages)
+    i: int = 0
+    while (i < pages) {
+        addr: int = USER_DYNAMIC_BASE + i * 4096
+        phys: int = vmm_get_phys_in(pd, addr)
+        if (phys >= 0) {
+            vmm_unmap_in(pd, addr)
+            pmm_free_frame(phys & 0xFFFFF000)
+        }
+        i += 1
+    }
+    exports: int = task_get(slot, g_task_off_dl_exports)
+    if (exports != 0) {
+        kfree(exports)
+    }
+    task_set(slot, g_task_off_dl_loaded, 0)
+    task_set(slot, g_task_off_dl_pages, 0)
+    task_set(slot, g_task_off_dl_end, 0)
+    task_set(slot, g_task_off_dl_exports, 0)
+    task_set(slot, g_task_off_dl_count, 0)
+}
+
+func syscall_dynamic_load_named(slot: int, source_name: int) -> int {
+    const USER_DYNAMIC_BASE: int = 0x70000000
+    const USER_DYNAMIC_MAX: int = 0x00100000
+    const MDL_HEADER_SIZE: int = 32
+    const MDL_MAGIC: int = 0x314C444D
+
+    if (task_get(slot, g_task_off_pd) <= 0 or task_get(slot, g_task_off_dl_loaded) != 0) {
+        return -1
+    }
+    actual_len: int = kstrlen(source_name)
+    if (actual_len < 1 or actual_len > 31) {
+        return -1
+    }
+    name: int = kmalloc(actual_len + 1)
+    if (name == 0) {
+        return -1
+    }
+    i: int = 0
+    while (i < actual_len) {
+        __pokeb(name + i, __peekb(source_name + i))
+        i += 1
+    }
+    __pokeb(name + actual_len, 0)
+    if (actual_len < 4 or __peekb(name + actual_len - 3) != 46 or
+        __peekb(name + actual_len - 2) != 100 or __peekb(name + actual_len - 1) != 108) {
+        kfree(name)
+        return -2
+    }
+    i = 0
+    while (i < actual_len) {
+        c: int = __peekb(name + i)
+        if (c == 47 or c == 92) {
+            kfree(name)
+            return -2
+        }
+        i += 1
+    }
+    if (not fs_ensure_mounted()) {
+        kfree(name)
+        return -3
+    }
+    library_path: int = kmalloc(actual_len + 6)
+    if (library_path == 0) {
+        kfree(name)
+        return -1
+    }
+    __pokeb(library_path, 47)
+    __pokeb(library_path + 1, 108)
+    __pokeb(library_path + 2, 105)
+    __pokeb(library_path + 3, 98)
+    __pokeb(library_path + 4, 47)
+    i = 0
+    while (i < actual_len) {
+        __pokeb(library_path + 5 + i, __peekb(name + i))
+        i += 1
+    }
+    __pokeb(library_path + 5 + actual_len, 0)
+    g_fs_io_error = false
+    lookup_name: int = library_path
+    if (not fs_find(library_path) or g_fs_found_is_dir) {
+        if (g_fs_io_error) {
+            kfree(library_path)
+            kfree(name)
+            return -3
+        }
+        g_fs_io_error = false
+        lookup_name = name
+        if (not fs_find(name) or g_fs_found_is_dir) {
+            kfree(library_path)
+            kfree(name)
+            return -3
+        }
+    }
+    if (g_fs_io_error) {
+        kfree(library_path)
+        kfree(name)
+        return -3
+    }
+    file_size: int = g_fs_found_size
+    max_file_size: int = MDL_HEADER_SIZE + USER_DYNAMIC_MAX + 256 * 36
+    if (file_size < MDL_HEADER_SIZE or file_size > max_file_size) {
+        kfree(library_path)
+        kfree(name)
+        return -4
+    }
+    file_buf: int = kmalloc(file_size)
+    if (file_buf == 0) {
+        kfree(library_path)
+        kfree(name)
+        return -1
+    }
+    read_size: int = fs_read(lookup_name, file_buf, file_size)
+    kfree(library_path)
+    kfree(name)
+    if (read_size != file_size) {
+        kfree(file_buf)
+        return -3
+    }
+
+    magic: int = __peek(file_buf)
+    version: int = __peek(file_buf + 4)
+    header_size: int = __peek(file_buf + 8)
+    image_size: int = __peek(file_buf + 12)
+    bss_size: int = __peek(file_buf + 16)
+    exports_offset: int = __peek(file_buf + 20)
+    export_count: int = __peek(file_buf + 24)
+    load_base: int = __peek(file_buf + 28)
+    if (magic != MDL_MAGIC or version != 1 or header_size != MDL_HEADER_SIZE or
+        image_size <= 0 or image_size > USER_DYNAMIC_MAX or bss_size < 0 or
+        image_size + bss_size > USER_DYNAMIC_MAX or export_count < 1 or export_count > 256 or
+        exports_offset != MDL_HEADER_SIZE + image_size or
+        file_size != exports_offset + export_count * 36 or load_base != USER_DYNAMIC_BASE) {
+        kfree(file_buf)
+        return -4
+    }
+
+    export_table: int = kmalloc(export_count * 36)
+    if (export_table == 0) {
+        kfree(file_buf)
+        return -1
+    }
+    i = 0
+    while (i < export_count * 36) {
+        __pokeb(export_table + i, __peekb(file_buf + exports_offset + i))
+        i += 1
+    }
+    i = 0
+    while (i < export_count) {
+        entry: int = export_table + i * 36
+        name_bytes: int = 0
+        while (name_bytes < 32 and __peekb(entry + name_bytes) != 0) {
+            name_bytes += 1
+        }
+        offset: int = __peek(entry + 32)
+        if (name_bytes == 0 or name_bytes >= 32 or offset < 0 or offset >= image_size) {
+            kfree(export_table)
+            kfree(file_buf)
+            return -4
+        }
+        i += 1
+    }
+
+    task_set(slot, g_task_off_dl_exports, export_table)
+    task_set(slot, g_task_off_dl_count, export_count)
+    image_mem_size: int = image_size + bss_size
+    image_pages: int = (image_mem_size + 4095) / 4096
+    page_idx: int = 0
+    while (page_idx < image_pages) {
+        frame: int = pmm_alloc_frame()
+        if (frame < 0) {
+            syscall_dynamic_clear(slot)
+            kfree(file_buf)
+            return -1
+        }
+        page_addr: int = USER_DYNAMIC_BASE + page_idx * 4096
+        if (not vmm_map_in(task_get(slot, g_task_off_pd), page_addr, frame, 0x6)) {
+            pmm_free_frame(frame)
+            syscall_dynamic_clear(slot)
+            kfree(file_buf)
+            return -1
+        }
+        if (not vmm_zero_in(task_get(slot, g_task_off_pd), page_addr, 4096)) {
+            syscall_dynamic_clear(slot)
+            kfree(file_buf)
+            return -1
+        }
+        task_set(slot, g_task_off_dl_pages, page_idx + 1)
+        page_idx += 1
+    }
+    if (not vmm_copy_to_in(task_get(slot, g_task_off_pd), USER_DYNAMIC_BASE,
+        file_buf + MDL_HEADER_SIZE, image_size)) {
+        syscall_dynamic_clear(slot)
+        kfree(file_buf)
+        return -1
+    }
+    kfree(file_buf)
+    task_set(slot, g_task_off_dl_end, USER_DYNAMIC_BASE + image_mem_size)
+    task_set(slot, g_task_off_dl_loaded, 1)
+    return USER_DYNAMIC_BASE
+}
+
+func syscall_dynamic_load(name_ptr: int, name_len: int) -> int {
+    slot: int = task_current_slot()
+    if (task_get(slot, g_task_off_dl_loaded) != 0) {
+        return -1
+    }
+    name: int = syscall_copy_user_name(name_ptr, name_len)
+    if (name == 0) {
+        return -1
+    }
+    result: int = syscall_dynamic_load_named(slot, name)
+    kfree(name)
+    return result
+}
+
+func syscall_dynamic_symbol_named(slot: int, name: int, handle: int) -> int {
+    const USER_DYNAMIC_BASE: int = 0x70000000
+    if (task_get(slot, g_task_off_dl_loaded) == 0 or handle != USER_DYNAMIC_BASE) {
+        return -1
+    }
+    name_len: int = kstrlen(name)
+    i: int = 0
+    while (i < task_get(slot, g_task_off_dl_count)) {
+        entry: int = task_get(slot, g_task_off_dl_exports) + i * 36
+        j: int = 0
+        matches: bool = true
+        while (j < name_len) {
+            if (__peekb(entry + j) != __peekb(name + j)) {
+                matches = false
+                break
+            }
+            j += 1
+        }
+        if (matches and __peekb(entry + name_len) == 0) {
+            result: int = USER_DYNAMIC_BASE + __peek(entry + 32)
+            return result
+        }
+        i += 1
+    }
+    return -2
+}
+
+func syscall_dynamic_symbol(name_ptr: int, name_len: int, handle: int) -> int {
+    if (name_len < 1 or name_len > 31) {
+        return -1
+    }
+    name: int = syscall_copy_user_name(name_ptr, name_len)
+    if (name == 0) {
+        return -1
+    }
+    result: int = syscall_dynamic_symbol_named(task_current_slot(), name, handle)
+    kfree(name)
+    return result
+}
+
+func syscall_resolve_program_path(requested: int) -> int {
+    requested_len: int = kstrlen(requested)
+    if (requested_len < 1 or requested_len > 127) { return 0 }
+    has_separator: bool = false
+    path: int = 0
+    path_len: int = 0
+    i: int = 0
+    while (i < requested_len) {
+        c: int = __peekb(requested + i)
+        if (c == 47 or c == 92) { has_separator = true }
+        i += 1
+    }
+
+    if (has_separator) {
+        path = fs_resolve_path(requested)
+        if (path == 0) { return 0 }
+        path_len = kstrlen(path)
+        if (path_len < 4 or path_len > 31 or
+            __peekb(path + path_len - 3) != 46 or
+            __peekb(path + path_len - 2) != 120 or
+            __peekb(path + path_len - 1) != 102) {
+            kfree(path)
+            return 0
+        }
+        return path
+    }
+
+    has_suffix: bool = requested_len >= 3 and
+        __peekb(requested + requested_len - 3) == 46 and
+        __peekb(requested + requested_len - 2) == 120 and
+        __peekb(requested + requested_len - 1) == 102
+    suffix_len: int = 3
+    if (has_suffix) { suffix_len = 0 }
+    path_len = 5 + requested_len + suffix_len
+    if (path_len > 31) { return 0 }
+    path = kmalloc(path_len + 1)
+    if (path == 0) { return 0 }
+    __pokeb(path, 47)
+    __pokeb(path + 1, 98)
+    __pokeb(path + 2, 105)
+    __pokeb(path + 3, 110)
+    __pokeb(path + 4, 47)
+    i = 0
+    while (i < requested_len) {
+        __pokeb(path + 5 + i, __peekb(requested + i))
+        i += 1
+    }
+    if (suffix_len != 0) {
+        __pokeb(path + 5 + requested_len, 46)
+        __pokeb(path + 6 + requested_len, 120)
+        __pokeb(path + 7 + requested_len, 102)
+    }
+    __pokeb(path + path_len, 0)
+    return path
+}
+
+func syscall_flat_args_valid(flat: int, words: int, argc: int) -> bool {
+    if (flat == 0 or words < 2 or words > 512 or argc < 1 or argc > 16 or words < argc * 2) {
+        return false
+    }
+    pos: int = 0
+    arg: int = 0
+    while (arg < argc) {
+        if (pos >= words) { return false }
+        start: int = pos
+        while (pos < words and __peek(flat + pos * 4) != 0) {
+            value: int = __peek(flat + pos * 4)
+            if (value < 0 or value > 255) { return false }
+            pos += 1
+        }
+        if (pos >= words or pos == start) { return false }
+        pos += 1
+        arg += 1
+    }
+    return pos == words
+}
+
+func syscall_user_argv_words(user_array: int, argc: int) -> int {
+    if (argc < 1 or argc > 16) { return -1 }
+    cell_buf: int = kmalloc(4)
+    if (cell_buf == 0) { return -1 }
+    words: int = 0
+    args_seen: int = 0
+    chars: int = 0
+    valid: bool = true
+    while (args_seen < argc and words < 512) {
+        cell: int = user_array + 8 + words * 4
+        if (not syscall_copy_user_word(cell_buf, cell)) {
+            valid = false
+            break
+        }
+        value: int = __peek(cell_buf)
+        if (value == 0) {
+            if (chars == 0) {
+                valid = false
+                break
+            }
+            args_seen += 1
+            chars = 0
+        } else {
+            chars += 1
+        }
+        words += 1
+    }
+    kfree(cell_buf)
+    if (not valid) { return -1 }
+    if (args_seen != argc) { return -1 }
+    return words
+}
+
+func syscall_process_load_xf(slot: int, path: int, flat: int, words: int, argc: int) -> int {
+    const XF_HEADER_V1_SIZE: int = 28
+    const XF_HEADER_V2_SIZE: int = 36
+    const XF_IMPORT_SIZE: int = 68
+    const XF_MAX_IMPORTS: int = 64
+    const XF_MAX_IMAGE: int = 0x00100000
+    const XF_MAGIC: int = 0x4E4C524D
+
+    if (not syscall_flat_args_valid(flat, words, argc)) { return -3 }
+    if (not fs_ensure_mounted()) { return -2 }
+    g_fs_io_error = false
+    lookup_path: int = path
+    fallback_path: int = 0
+    found: bool = fs_find(path)
+    if (not found or g_fs_found_is_dir) {
+        if (g_fs_io_error) { return -2 }
+        path_len: int = kstrlen(path)
+        if (path_len > 9 and __peekb(path) == 47 and __peekb(path + 1) == 98 and
+            __peekb(path + 2) == 105 and __peekb(path + 3) == 110 and __peekb(path + 4) == 47) {
+            fallback_path = kmalloc(path_len - 3)
+            if (fallback_path == 0) { return -1 }
+            __pokeb(fallback_path, 47)
+            i: int = 0
+            while (i < path_len - 5) {
+                __pokeb(fallback_path + 1 + i, __peekb(path + 5 + i))
+                i += 1
+            }
+            __pokeb(fallback_path + path_len - 4, 0)
+            g_fs_io_error = false
+            if (not fs_find(fallback_path) or g_fs_found_is_dir) {
+                kfree(fallback_path)
+                return -2
+            }
+            lookup_path = fallback_path
+        } else {
+            return -2
+        }
+    }
+    file_size: int = g_fs_found_size
+    max_size: int = XF_HEADER_V2_SIZE + XF_MAX_IMAGE + XF_MAX_IMPORTS * XF_IMPORT_SIZE
+    if (file_size < XF_HEADER_V1_SIZE or file_size > max_size) {
+        if (fallback_path != 0) { kfree(fallback_path) }
+        return -4
+    }
+    file_buf: int = kmalloc(file_size)
+    if (file_buf == 0) {
+        if (fallback_path != 0) { kfree(fallback_path) }
+        return -1
+    }
+    read_size: int = fs_read(lookup_path, file_buf, file_size)
+    if (fallback_path != 0) { kfree(fallback_path) }
+    if (read_size != file_size) {
+        kfree(file_buf)
+        return -2
+    }
+
+    magic: int = __peek(file_buf)
+    version: int = __peek(file_buf + 4)
+    header_size: int = __peek(file_buf + 8)
+    image_size: int = __peek(file_buf + 12)
+    entry_offset: int = __peek(file_buf + 16)
+    bss_size: int = __peek(file_buf + 20)
+    stack_size: int = __peek(file_buf + 24)
+    imports_offset: int = 0
+    import_count: int = 0
+    valid_layout: bool = false
+    if (version == 1 and header_size == XF_HEADER_V1_SIZE and
+        file_size == header_size + image_size) {
+        valid_layout = true
+    } elif (version == 2 and header_size == XF_HEADER_V2_SIZE) {
+        imports_offset = __peek(file_buf + 28)
+        import_count = __peek(file_buf + 32)
+        if (import_count >= 1 and import_count <= XF_MAX_IMPORTS and
+            imports_offset == header_size + image_size and
+            file_size == imports_offset + import_count * XF_IMPORT_SIZE) {
+            valid_layout = true
+        }
+    }
+    if (magic != XF_MAGIC or not valid_layout or image_size <= 0 or
+        image_size > XF_MAX_IMAGE or entry_offset < 0 or entry_offset >= image_size or
+        bss_size < 0 or bss_size > XF_MAX_IMAGE or image_size + bss_size > XF_MAX_IMAGE or
+        stack_size < 4096 or stack_size > 262144) {
+        kfree(file_buf)
+        return -4
+    }
+
+    if (not task_load_image(slot, file_buf + header_size, image_size, bss_size,
+        entry_offset, stack_size, argc, flat, words)) {
+        kfree(file_buf)
+        return -1
+    }
+
+    if (import_count > 0) {
+        first_import: int = file_buf + imports_offset
+        library_len: int = 0
+        while (library_len < 32 and __peekb(first_import + library_len) != 0) {
+            library_len += 1
+        }
+        if (library_len < 4 or library_len >= 32) {
+            kfree(file_buf)
+            return -4
+        }
+        library_name: int = kmalloc(library_len + 1)
+        if (library_name == 0) {
+            kfree(file_buf)
+            return -1
+        }
+        i: int = 0
+        while (i < library_len) {
+            __pokeb(library_name + i, __peekb(first_import + i))
+            i += 1
+        }
+        __pokeb(library_name + library_len, 0)
+
+        entry: int = 0
+        i = 0
+        while (i < import_count) {
+            entry = file_buf + imports_offset + i * XF_IMPORT_SIZE
+            j: int = 0
+            while (j < library_len and __peekb(entry + j) == __peekb(library_name + j)) {
+                j += 1
+            }
+            if (j != library_len or __peekb(entry + library_len) != 0) {
+                kfree(library_name)
+                kfree(file_buf)
+                return -4
+            }
+            i += 1
+        }
+
+        load_result: int = syscall_dynamic_load_named(slot, library_name)
+        kfree(library_name)
+        if (load_result < 0) {
+            vga_print("[loader] .dl mapping failed, status=")
+            vga_print_dec(load_result)
+            vga_print("\n")
+            kfree(file_buf)
+            return -5
+        }
+
+        i = 0
+        while (i < import_count) {
+            entry = file_buf + imports_offset + i * XF_IMPORT_SIZE
+            symbol_len: int = 0
+            while (symbol_len < 32 and __peekb(entry + 32 + symbol_len) != 0) {
+                symbol_len += 1
+            }
+            slot_offset: int = __peek(entry + 64)
+            if (symbol_len < 1 or symbol_len >= 32 or slot_offset < 0 or
+                slot_offset + 4 > image_size + bss_size) {
+                kfree(file_buf)
+                return -4
+            }
+            address: int = syscall_dynamic_symbol_named(slot, entry + 32, 0x70000000)
+            if (address < 0) {
+                vga_print("[loader] missing dynamic export: ")
+                vga_print(entry + 32)
+                vga_print("\n")
+                kfree(file_buf)
+                return -5
+            }
+            if (not vmm_write_u32_in(task_get(slot, g_task_off_pd),
+                0x40000000 + slot_offset, address)) {
+                vga_print("[loader] could not write import fixup\n")
+                kfree(file_buf)
+                return -5
+            }
+            i += 1
+        }
+    }
+    kfree(file_buf)
+    return 0
+}
+
+func syscall_user_flat_args(user_array: int, words: int, argc: int) -> int {
+    if (words < 2 or words > 512 or argc < 1 or argc > 16 or
+        not syscall_user_range_valid(user_array, 8 + words * 4, false)) { return 0 }
+    flat: int = kmalloc(words * 4)
+    if (flat == 0) { return 0 }
+    if (not syscall_copy_user_cells(flat, user_array, words, 512) or
+        not syscall_flat_args_valid(flat, words, argc)) {
+        kfree(flat)
+        return 0
+    }
+    return flat
+}
+
+func syscall_flat_first_name(flat: int) -> int {
+    length: int = 0
+    while (length < 31 and __peek(flat + length * 4) != 0) {
+        length += 1
+    }
+    if (length < 1 or length >= 31 or __peek(flat + length * 4) != 0) { return 0 }
+    name: int = kmalloc(length + 1)
+    if (name == 0) { return 0 }
+    i: int = 0
+    while (i < length) {
+        __pokeb(name + i, __peek(flat + i * 4))
+        i += 1
+    }
+    __pokeb(name + length, 0)
+    return name
+}
+
+func syscall_process_spawn(user_array: int, words: int, argc: int, foreground: bool) -> int {
+    flat: int = syscall_user_flat_args(user_array, words, argc)
+    if (flat == 0) { return -3 }
+    name: int = syscall_flat_first_name(flat)
+    if (name == 0) {
+        kfree(flat)
+        return -3
+    }
+    path: int = syscall_resolve_program_path(name)
+    if (path == 0) {
+        kfree(name)
+        kfree(flat)
+        return -3
+    }
+    slot: int = task_prepare_process(task_current_pid(), name)
+    kfree(name)
+    if (slot < 1) {
+        kfree(path)
+        kfree(flat)
+        return -1
+    }
+    load_result: int = syscall_process_load_xf(slot, path, flat, words, argc)
+    kfree(path)
+    kfree(flat)
+    if (load_result < 0) {
+        task_abort_process(slot)
+        return load_result
+    }
+    pid: int = task_get(slot, g_task_off_pid)
+    if (task_publish_process(slot, foreground) < 0) {
+        task_abort_process(slot)
+        return -1
+    }
+    return pid
+}
+
+func syscall_desktop_spawn(program: int, argument: int, parent_pid: int) -> int {
+    if (program == 0) { return -1 }
+    if (parent_pid <= 0 or task_pid_slot(parent_pid) <= 0) { parent_pid = 1 }
+    program_len: int = kstrlen(program)
+    if (program_len < 1 or program_len > 31) { return -1 }
+    argument_len: int = 0
+    argc: int = 1
+    if (argument != 0 and __peekb(argument) != 0) {
+        argument_len = kstrlen(argument)
+        if (argument_len > 31) { return -1 }
+        argc = 2
+    }
+    words: int = program_len + 1
+    if (argc == 2) { words += argument_len + 1 }
+
+    name: int = kmalloc(program_len + 1)
+    flat: int = kmalloc(words * 4)
+    if (name == 0 or flat == 0) {
+        if (name != 0) { kfree(name) }
+        if (flat != 0) { kfree(flat) }
+        return -1
+    }
+    i: int = 0
+    while (i < program_len) {
+        value: int = __peekb(program + i)
+        __pokeb(name + i, value)
+        __poke(flat + i * 4, value)
+        i += 1
+    }
+    __pokeb(name + program_len, 0)
+    __poke(flat + program_len * 4, 0)
+    if (argc == 2) {
+        i = 0
+        while (i < argument_len) {
+            __poke(flat + (program_len + 1 + i) * 4,
+                __peekb(argument + i))
+            i += 1
+        }
+        __poke(flat + (program_len + 1 + argument_len) * 4, 0)
+    }
+
+    path: int = syscall_resolve_program_path(name)
+    if (path == 0) {
+        kfree(name)
+        kfree(flat)
+        return -1
+    }
+    slot: int = task_prepare_process(parent_pid, name)
+    if (slot < 1) {
+        kfree(path)
+        kfree(name)
+        kfree(flat)
+        return -1
+    }
+    load_result: int = syscall_process_load_xf(slot, path, flat, words, argc)
+    kfree(path)
+    kfree(name)
+    kfree(flat)
+    if (load_result < 0) {
+        task_abort_process(slot)
+        return load_result
+    }
+    task_mark_auto_reap(slot)
+    pid: int = task_publish_process(slot, true)
+    if (pid < 0) {
+        task_abort_process(slot)
+        return -1
+    }
+    return pid
+}
+
+func syscall_desktop_service() -> void {
+    action: int = graphics_take_desktop_app()
+    if (action == 0) { return }
+    parent_pid: int = graphics_take_desktop_parent()
+    if (action == 1) {
+        syscall_desktop_spawn("fileman.xf", 0, parent_pid)
+    } elif (action == 2) {
+        syscall_desktop_spawn("notepad.xf", 0, parent_pid)
+    } elif (action == 3) {
+        syscall_desktop_spawn("processes.xf", 0, parent_pid)
+    } elif (action == 4) {
+        syscall_desktop_spawn("fileman.xf", "--pick-icon", parent_pid)
+    } elif (action == 5) {
+        syscall_desktop_spawn("fileman.xf", "--set-wallpaper", parent_pid)
+    } elif (action == 6) {
+        path: int = kmalloc(32)
+        if (path == 0) { return }
+        icon_len: int = graphics_take_desktop_icon_path(path)
+        if (icon_len < 1) {
+            kfree(path)
+            return
+        }
+        path_len: int = icon_len
+        is_program: bool = path_len >= 3 and
+            __peekb(path + path_len - 3) == 46 and
+            __peekb(path + path_len - 2) == 120 and
+            __peekb(path + path_len - 1) == 102
+        is_png: bool = path_len >= 4 and
+            __peekb(path + path_len - 4) == 46 and
+            __peekb(path + path_len - 3) == 112 and
+            __peekb(path + path_len - 2) == 110 and
+            __peekb(path + path_len - 1) == 103
+        if (is_program) {
+            syscall_desktop_spawn(path, 0, parent_pid)
+        } elif (is_png) {
+            syscall_desktop_spawn("imageview.xf", path, parent_pid)
+        } else {
+            syscall_desktop_spawn("notepad.xf", path, parent_pid)
+        }
+        kfree(path)
+    } elif (action == 7) {
+        icon_index: int = graphics_take_desktop_icon_index()
+        graphics_desktop_remove_icon(icon_index)
+    } elif (action == 8) {
+        icon_index: int = graphics_take_desktop_icon_index()
+        if (graphics_desktop_icon_can_uninstall(icon_index)) {
+            path: int = kmalloc(32)
+            if (path != 0) {
+                if (graphics_copy_desktop_icon_path(icon_index, path) > 0 and
+                    fs_remove(path, false)) {
+                    graphics_desktop_remove_icon(icon_index)
+                }
+                kfree(path)
+            }
         }
     }
 }
 
-func usertest_run() -> void {
-    if (g_user_test_blob_size == 0) {
-        get_user_test_blob_info()
+func syscall_process_exec(path_array: int, path_len: int, user_argv: int, argc: int,
+    frame_ptr: int) -> int {
+    if (task_current_slot() <= 0) { return -1 }
+    requested: int = syscall_copy_user_name(path_array, path_len)
+    if (requested == 0) { return -3 }
+    path: int = syscall_resolve_program_path(requested)
+    if (path == 0) {
+        kfree(requested)
+        return -3
     }
 
-    code_phys: int = pmm_alloc_frame()
-    stack_phys: int = pmm_alloc_frame()
-    if (code_phys < 0) {
-        vga_set_color(0x0E)
-        vga_print("usertest: out of physical memory\n")
-        vga_set_color(0x0F)
-        return
+    flat: int = 0
+    words: int = 0
+    if (user_argv == 0 or argc <= 0) {
+        argc = 1
+        words = kstrlen(requested) + 1
+        flat = kmalloc(words * 4)
+        if (flat != 0) {
+            i: int = 0
+            while (i < words - 1) {
+                __poke(flat + i * 4, __peekb(requested + i))
+                i += 1
+            }
+            __poke(flat + i * 4, 0)
+        }
+    } else {
+        words = syscall_user_argv_words(user_argv, argc)
+        if (words > 0) { flat = syscall_user_flat_args(user_argv, words, argc) }
     }
-    if (stack_phys < 0) {
-        vga_set_color(0x0E)
-        vga_print("usertest: out of physical memory\n")
-        vga_set_color(0x0F)
-        return
+    kfree(requested)
+    if (flat == 0) {
+        kfree(path)
+        return -3
     }
 
-    vmm_map(USER_CODE_VADDR, code_phys, PAGE_RW | PAGE_USER)
-    vmm_map(USER_STACK_VADDR, stack_phys, PAGE_RW | PAGE_USER)
+    slot: int = task_current_slot()
+    old_pd: int = task_get(slot, g_task_off_pd)
+    new_pd: int = vmm_create_address_space()
+    if (new_pd < 0) {
+        kfree(path)
+        kfree(flat)
+        return -1
+    }
+    snapshot: int = kmalloc(g_task_record_bytes)
+    if (snapshot == 0) {
+        vmm_destroy_address_space(new_pd)
+        kfree(path)
+        kfree(flat)
+        return -1
+    }
+    kmemcpy(snapshot, task_ptr(slot), g_task_record_bytes)
+    task_set(slot, g_task_off_pd, new_pd)
+    task_set(slot, g_task_off_dl_loaded, 0)
+    task_set(slot, g_task_off_dl_pages, 0)
+    task_set(slot, g_task_off_dl_end, 0)
+    task_set(slot, g_task_off_dl_exports, 0)
+    task_set(slot, g_task_off_dl_count, 0)
 
+    load_result: int = syscall_process_load_xf(slot, path, flat, words, argc)
+    kfree(path)
+    kfree(flat)
+    if (load_result < 0) {
+        syscall_dynamic_clear(slot)
+        task_set(slot, g_task_off_pd, old_pd)
+        vmm_destroy_address_space(new_pd)
+        kmemcpy(task_ptr(slot), snapshot, g_task_record_bytes)
+        kfree(snapshot)
+        return load_result
+    }
+
+    entry: int = task_get(slot, g_task_off_entry)
+    user_sp: int = task_get(slot, g_task_off_user_sp)
+    old_exports: int = __peek(snapshot + g_task_off_dl_exports)
+    if (not task_exec_replace_current(old_pd, new_pd, entry, user_sp)) {
+        syscall_dynamic_clear(slot)
+        task_set(slot, g_task_off_pd, old_pd)
+        vmm_destroy_address_space(new_pd)
+        kmemcpy(task_ptr(slot), snapshot, g_task_record_bytes)
+        kfree(snapshot)
+        return -1
+    }
+    if (old_exports != 0) { kfree(old_exports) }
+    kfree(snapshot)
+
+    __poke(frame_ptr + 0, 0x23)
+    __poke(frame_ptr + 4, 0)
+    __poke(frame_ptr + 8, 0)
+    __poke(frame_ptr + 12, 0)
+    __poke(frame_ptr + 16, 0)
+    __poke(frame_ptr + 20, 0)
+    __poke(frame_ptr + 24, 0)
+    __poke(frame_ptr + 28, 0)
+    __poke(frame_ptr + 32, 0)
+    __poke(frame_ptr + 36, entry)
+    __poke(frame_ptr + 40, 0x1B)
+    __poke(frame_ptr + 44, 0x202)
+    __poke(frame_ptr + 48, user_sp)
+    __poke(frame_ptr + 52, 0x23)
+    return 0
+}
+
+func syscall_process_info(index: int, user_buf: int) -> int {
+    if (index < 0 or index >= 32 or
+        not syscall_user_range_valid(user_buf, 8 + 37 * 4, true)) { return -1 }
+    if (task_get(index, g_task_off_state) == 0) { return 0 }
+    values: int = kmalloc(37 * 4)
+    if (values == 0) { return -1 }
+    __poke(values + 0, task_info_field(index, 0))
+    __poke(values + 4, task_info_field(index, 1))
+    __poke(values + 8, task_info_field(index, 2))
+    __poke(values + 12, task_info_field(index, 3))
+    __poke(values + 16, task_info_field(index, 4))
     i: int = 0
-    while (i < 4096) {
-        __pokeb(USER_CODE_VADDR + i, 0)
+    while (i < 32) {
+        __poke(values + (5 + i) * 4, task_info_name_byte(index, i))
         i += 1
     }
-    kmemcpy(USER_CODE_VADDR, g_user_test_blob_addr, g_user_test_blob_size)
+    copied: bool = syscall_copy_to_user_words(user_buf, values, 37)
+    kfree(values)
+    if (not copied) { return -1 }
+    return 1
+}
 
-    vga_set_color(0x0B)
-    vga_print("entering ring 3 -- this halts the machine when it exits,\n")
-    vga_print("via SYS_EXIT, not a crash. reboot afterward.\n")
-    vga_set_color(0x0F)
+func syscall_filesystem_stats(user_buf: int) -> int {
+    if (not syscall_user_range_valid(user_buf, 8 + 3 * 4, true)) { return -1 }
+    values: int = kmalloc(3 * 4)
+    if (values == 0) { return -1 }
+    result: int = -1
+    if (fs_disk_stats(values) and syscall_copy_to_user_words(user_buf, values, 3)) {
+        result = 0
+    }
+    kfree(values)
+    return result
+}
 
-    jump_to_usermode(USER_CODE_VADDR, USER_STACK_VADDR + 4096)
-    # never reached -- jump_to_usermode does not return
+func syscall_filesystem_usage(path_ptr: int, path_len: int) -> int {
+    path: int = syscall_copy_resolved_path(path_ptr, path_len)
+    if (path == 0) { return -1 }
+    size: int = fs_usage_bytes(path)
+    kfree(path)
+    if (size < 0 or g_fs_io_error) { return -1 }
+    return size
+}
+
+func syscall_filesystem_type(path_ptr: int, path_len: int) -> int {
+    path: int = syscall_copy_resolved_path(path_ptr, path_len)
+    if (path == 0) { return -1 }
+    result: int = fs_path_type(path)
+    kfree(path)
+    return result
+}
+
+func syscall_network_info(user_buf: int) -> int {
+    if (not syscall_user_range_valid(user_buf, 8 + 20 * 4, true)) { return -1 }
+    values: int = kmalloc(20 * 4)
+    if (values == 0) { return -1 }
+    result: int = -1
+    if (net_copy_info(values) and syscall_copy_to_user_words(user_buf, values, 20)) {
+        result = 0
+    }
+    kfree(values)
+    return result
+}
+
+func syscall_network_ping(ip_ptr: int, ip_len: int, user_result: int) -> int {
+    if (not syscall_user_range_valid(user_result, 4 * 4, true)) { return -1 }
+    ip_text: int = syscall_copy_user_name(ip_ptr, ip_len)
+    if (ip_text == 0) { return -2 }
+    values: int = kmalloc(4 * 4)
+    if (values == 0) {
+        kfree(ip_text)
+        return -1
+    }
+    result: int = net_ping_text(ip_text, values)
+    if (result >= 0 and not syscall_copy_to_user_words(user_result, values, 4)) {
+        result = -1
+    }
+    kfree(values)
+    kfree(ip_text)
+    return result
+}
+
+# GUI request layout is shared with programs/merlin.h. Copy the full record to
+# kernel memory first; text payloads are separately range-checked and copied.
+func syscall_gui_request(user_request: int) -> int {
+    const GUI_REQUEST_BYTES: int = 56
+    if (not g_graphics_ready or
+        not syscall_user_range_valid(user_request, GUI_REQUEST_BYTES, false)) {
+        return -1
+    }
+    request: int = kmalloc(GUI_REQUEST_BYTES)
+    if (request == 0) { return -1 }
+    if (not syscall_copy_from_user(request, user_request, GUI_REQUEST_BYTES)) {
+        kfree(request)
+        return -1
+    }
+    if (__peek(request) < GUI_REQUEST_BYTES) {
+        kfree(request)
+        return -1
+    }
+
+    operation: int = __peek(request + 4)
+    pid: int = task_current_pid()
+    result: int = -1
+    if (operation == 0) {
+        window_slot: int = graphics_window_find_pid(pid)
+        display_width: int = graphics_window_client_width(pid)
+        display_height: int = graphics_window_client_height(pid)
+        display_pitch: int = g_graphics_pitch
+        if (window_slot >= 0) { display_pitch = display_width * 4 }
+        __poke(request + 36, display_width)
+        __poke(request + 40, display_height)
+        __poke(request + 44, display_pitch)
+        __poke(request + 48, 32)
+        flags: int = 1
+        if (g_graphics_backbuffer != 0) { flags = flags | 2 }
+        if (window_slot >= 0) { flags = flags | 4 }
+        __poke(request + 52, flags)
+        if (syscall_copy_to_user(user_request + 36, request + 36, 20)) {
+            result = 0
+        }
+    } elif (operation == 1) {
+        result = graphics_window_fill(pid, __peek(request + 8),
+            __peek(request + 12), __peek(request + 16),
+            __peek(request + 20), __peek(request + 24))
+        if (result == -2) {
+            result = graphics_gui_fill_rect(__peek(request + 8),
+                __peek(request + 12), __peek(request + 16),
+                __peek(request + 20), __peek(request + 24))
+        }
+    } elif (operation == 2) {
+        text_ptr: int = __peek(request + 28)
+        text_len: int = __peek(request + 32)
+        if (text_len >= 0 and text_len <= 256 and
+            (text_len == 0 or syscall_user_range_valid(text_ptr, text_len, false))) {
+            text_copy: int = 0
+            if (text_len > 0) {
+                text_copy = kmalloc(text_len)
+                if (text_copy != 0 and
+                    not syscall_copy_from_user(text_copy, text_ptr, text_len)) {
+                    kfree(text_copy)
+                    text_copy = 0
+                }
+            }
+            if (text_len == 0 or text_copy != 0) {
+                result = graphics_window_text(pid, __peek(request + 8),
+                    __peek(request + 12), __peek(request + 24),
+                    text_copy, text_len)
+                if (result == -2) {
+                    result = graphics_draw_text_bytes(__peek(request + 8),
+                        __peek(request + 12), __peek(request + 24),
+                        text_copy, text_len)
+                }
+            }
+            if (text_copy != 0) { kfree(text_copy) }
+        }
+    } elif (operation == 3) {
+        result = graphics_window_present(pid)
+        if (result < 0) {
+            graphics_present()
+            result = 0
+        }
+    } elif (operation == 4) {
+        result = graphics_window_line(pid, __peek(request + 8),
+            __peek(request + 12), __peek(request + 16),
+            __peek(request + 20), __peek(request + 24))
+        if (result == -2) {
+            result = graphics_gui_draw_line(__peek(request + 8),
+                __peek(request + 12), __peek(request + 16),
+                __peek(request + 20), __peek(request + 24))
+        }
+    } elif (operation == 5) {
+        if (graphics_window_find_pid(pid) < 0 and graphics_desktop_reset()) {
+            result = 0
+        }
+    } elif (operation == 6) {
+        title_ptr: int = __peek(request + 28)
+        title_len: int = __peek(request + 32)
+        if (title_len >= 1 and title_len <= 31 and
+            syscall_user_range_valid(title_ptr, title_len, false)) {
+            title_copy: int = kmalloc(title_len + 1)
+            if (title_copy != 0 and
+                syscall_copy_from_user(title_copy, title_ptr, title_len)) {
+                __pokeb(title_copy + title_len, 0)
+                result = graphics_window_create(pid, title_copy, title_len,
+                    __peek(request + 8), __peek(request + 12))
+            }
+            if (title_copy != 0) { kfree(title_copy) }
+        }
+    } elif (operation == 7) {
+        event_ptr: int = __peek(request + 28)
+        if (syscall_user_range_valid(event_ptr, 32, true)) {
+            event_copy: int = kmalloc(32)
+            if (event_copy != 0) {
+                result = graphics_window_read_event(pid, event_copy)
+                if (result == 1 and not syscall_copy_to_user(event_ptr,
+                    event_copy, 32)) { result = -1 }
+                kfree(event_copy)
+            }
+        }
+    } elif (operation == 8) {
+        if (graphics_window_find_pid(pid) >= 0) {
+            kfree(request)
+            task_exit_current(0)
+        }
+    } elif (operation == 9) {
+        pixel_ptr: int = __peek(request + 28)
+        pixel_bytes: int = __peek(request + 32)
+        pixel_width: int = __peek(request + 16)
+        pixel_height: int = __peek(request + 20)
+        if (pixel_width > 0 and pixel_width <= 1024 and
+            pixel_height > 0 and pixel_height <= 768 and
+            pixel_width * pixel_height <= 786432 and
+            pixel_bytes == pixel_width * pixel_height * 4 and
+            syscall_user_range_valid(pixel_ptr, pixel_bytes, false)) {
+            result = graphics_window_blit(pid, __peek(request + 8),
+                __peek(request + 12), pixel_width, pixel_height, pixel_ptr)
+        }
+    } elif (operation == 10 or operation == 11) {
+        path_ptr: int = __peek(request + 28)
+        path_len: int = __peek(request + 32)
+        if (path_len >= 1 and path_len <= 31 and
+            syscall_user_range_valid(path_ptr, path_len, false)) {
+            path_copy: int = kmalloc(path_len + 1)
+            if (path_copy != 0 and
+                syscall_copy_from_user(path_copy, path_ptr, path_len)) {
+                __pokeb(path_copy + path_len, 0)
+                if (operation == 10) {
+                    result = graphics_desktop_add_icon(path_copy)
+                } else {
+                    result = graphics_desktop_set_wallpaper(path_copy)
+                }
+            }
+            if (path_copy != 0) { kfree(path_copy) }
+        }
+    }
+    kfree(request)
+    return result
+}
+
+func syscall_dispatch(num: int, arg1: int, arg2: int, arg3: int, arg4: int, frame_ptr: int) -> int {
+    const SYS_WRITE_CHAR: int = 1
+    const SYS_EXIT: int = 2
+    const SYS_WRITE: int = 3
+    const SYS_READ_LINE: int = 4
+    const SYS_CLEAR: int = 5
+    const SYS_FS_LIST: int = 6
+    const SYS_FS_FORMAT: int = 7
+    const SYS_FS_WRITE: int = 8
+    const SYS_FS_READ: int = 9
+    const SYS_UPTIME: int = 10
+    const SYS_MEM_INFO: int = 11
+    const SYS_PCI_SCAN: int = 12
+    const SYS_REBOOT: int = 13
+    const SYS_EXEC: int = 14
+    const SYS_DLOPEN: int = 15
+    const SYS_DLSYM: int = 16
+    const SYS_DLCLOSE: int = 17
+    const SYS_GETCWD: int = 18
+    const SYS_CHDIR: int = 19
+    const SYS_MKDIR: int = 20
+    const SYS_RM: int = 21
+    const SYS_RMDIR: int = 22
+    const SYS_TOUCH: int = 23
+    const SYS_CP: int = 24
+    const SYS_MV: int = 25
+    const SYS_SPAWN: int = 26
+    const SYS_WAITPID: int = 27
+    const SYS_GETPID: int = 28
+    const SYS_GETPPID: int = 29
+    const SYS_YIELD: int = 30
+    const SYS_SLEEP: int = 31
+    const SYS_KILL: int = 32
+    const SYS_PROCESS_INFO: int = 33
+    const SYS_BRK: int = 34
+    const SYS_FS_STATS: int = 35
+    const SYS_FS_DU: int = 36
+    const SYS_FS_TYPE: int = 37
+    const SYS_NET_INFO: int = 38
+    const SYS_NET_DHCP: int = 39
+    const SYS_NET_PING: int = 40
+    const SYS_GUI: int = 41
+    const SYS_FS_ENUM: int = 42
+
+    if (num == SYS_EXIT) {
+        task_exit_current(arg1 & 255)
+        return 0
+    }
+
+    if (num >= SYS_FS_LIST and num <= SYS_MV or num == SYS_EXEC or
+        num == SYS_DLOPEN or num == SYS_SPAWN or num == SYS_FS_STATS or
+        num == SYS_FS_DU or num == SYS_FS_TYPE or num == SYS_FS_ENUM) {
+        syscall_fs_enter()
+    }
+
+    result: int = -1
+    if (num == SYS_WRITE_CHAR) {
+        vga_putc(arg1)
+        result = 0
+    } elif (num == SYS_WRITE) {
+        if (arg2 >= 0 and arg2 <= 4096 and syscall_user_range_valid(arg1, arg2, false)) {
+            if (arg2 == 0) {
+                result = 0
+            } else {
+                buffer: int = kmalloc(arg2)
+                if (buffer != 0) {
+                    if (syscall_copy_from_user(buffer, arg1, arg2)) {
+                        i: int = 0
+                        while (i < arg2) {
+                            vga_putc(__peekb(buffer + i))
+                            i += 1
+                        }
+                        result = arg2
+                    }
+                    kfree(buffer)
+                }
+            }
+        }
+    } elif (num == SYS_READ_LINE) {
+        result = syscall_read_line(arg1, arg2)
+    } elif (num == SYS_CLEAR) {
+        vga_clear()
+        result = 0
+    } elif (num == SYS_FS_LIST) {
+        result = syscall_filesystem_list(arg1, arg2)
+    } elif (num == SYS_FS_FORMAT) {
+        if (fs_format()) { result = 1 }
+        if (g_fs_io_error) { result = -1 }
+    } elif (num == SYS_FS_WRITE) {
+        result = syscall_file_write(arg1, arg2, arg3, arg4)
+    } elif (num == SYS_FS_READ) {
+        result = syscall_file_read(arg1, arg2, arg3, arg4)
+    } elif (num == SYS_UPTIME) {
+        result = g_tick_count / 100
+    } elif (num == SYS_MEM_INFO) {
+        shell_mem()
+        result = 0
+    } elif (num == SYS_PCI_SCAN) {
+        pci_scan()
+        result = 0
+    } elif (num == SYS_REBOOT) {
+        shell_reboot()
+        result = 0
+    } elif (num == SYS_EXEC) {
+        result = syscall_process_exec(arg1, arg2, arg3, arg4, frame_ptr)
+    } elif (num == SYS_DLOPEN) {
+        result = syscall_dynamic_load(arg1, arg2)
+    } elif (num == SYS_DLSYM) {
+        if (arg2 >= 1 and arg2 <= 31) {
+            symbol: int = syscall_dynamic_symbol(arg1, arg2, arg3)
+            result = symbol
+        }
+    } elif (num == SYS_DLCLOSE) {
+        slot: int = task_current_slot()
+        if (arg1 == 0x70000000 and task_get(slot, g_task_off_dl_loaded) != 0) {
+            syscall_dynamic_clear(slot)
+            result = 0
+        }
+    } elif (num == SYS_GETCWD) {
+        result = syscall_getcwd(arg1, arg2)
+    } elif (num == SYS_CHDIR) {
+        result = syscall_filesystem_path_command(arg1, arg2, 1)
+    } elif (num == SYS_MKDIR) {
+        result = syscall_filesystem_path_command(arg1, arg2, 2)
+    } elif (num == SYS_RM) {
+        result = syscall_filesystem_path_command(arg1, arg2, 3)
+    } elif (num == SYS_RMDIR) {
+        result = syscall_filesystem_path_command(arg1, arg2, 4)
+    } elif (num == SYS_TOUCH) {
+        result = syscall_filesystem_path_command(arg1, arg2, 5)
+    } elif (num == SYS_CP) {
+        result = syscall_filesystem_copy_move(arg1, arg2, arg3, arg4, false)
+    } elif (num == SYS_MV) {
+        result = syscall_filesystem_copy_move(arg1, arg2, arg3, arg4, true)
+    } elif (num == SYS_SPAWN) {
+        result = syscall_process_spawn(arg1, arg2, arg3, arg4 != 0)
+        if (arg4 == 2 and result > 0) {
+            task_mark_auto_reap(task_pid_slot(result))
+        }
+    } elif (num == SYS_WAITPID) {
+        if (arg2 == 0 or syscall_user_range_valid(arg2, 4, true)) {
+            if (arg2 == 0) {
+                result = task_waitpid(arg1, 0)
+            } else {
+                status_buf: int = kmalloc(4)
+                if (status_buf != 0) {
+                    result = task_waitpid(arg1, status_buf)
+                    if (result >= 0 and not syscall_copy_to_user(arg2, status_buf, 4)) {
+                        result = -1
+                    }
+                    kfree(status_buf)
+                }
+            }
+        }
+    } elif (num == SYS_GETPID) {
+        result = task_current_pid()
+    } elif (num == SYS_GETPPID) {
+        result = task_current_parent_pid()
+    } elif (num == SYS_YIELD) {
+        task_yield_current()
+        result = 0
+    } elif (num == SYS_SLEEP) {
+        result = task_sleep_ms(arg1)
+    } elif (num == SYS_KILL) {
+        result = task_kill(arg1)
+    } elif (num == SYS_PROCESS_INFO) {
+        result = syscall_process_info(arg1, arg2)
+    } elif (num == SYS_BRK) {
+        result = task_brk(arg1)
+    } elif (num == SYS_FS_STATS) {
+        result = syscall_filesystem_stats(arg1)
+    } elif (num == SYS_FS_DU) {
+        result = syscall_filesystem_usage(arg1, arg2)
+    } elif (num == SYS_FS_TYPE) {
+        result = syscall_filesystem_type(arg1, arg2)
+    } elif (num == SYS_NET_INFO) {
+        result = syscall_network_info(arg1)
+    } elif (num == SYS_NET_DHCP) {
+        if (net_dhcp()) { result = 1 }
+    } elif (num == SYS_NET_PING) {
+        result = syscall_network_ping(arg1, arg2, arg3)
+    } elif (num == SYS_GUI) {
+        result = syscall_gui_request(arg1)
+    } elif (num == SYS_FS_ENUM) {
+        result = syscall_filesystem_entries(arg1, arg2, arg3, arg4)
+    }
+    task_syscall_exit()
+    return result
 }

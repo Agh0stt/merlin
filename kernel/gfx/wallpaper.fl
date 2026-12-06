@@ -1,0 +1,184 @@
+# Cached wallpaper rendering and image composition.
+
+func graphics_mix(a: int, b: int, m: int) -> int {
+    if (m <= 0) { return a }
+    if (m >= 255) { return b }
+    red: int = ((((a >> 16) & 255) * (255 - m)) + (((b >> 16) & 255) * m)) / 255
+    green: int = ((((a >> 8) & 255) * (255 - m)) + (((b >> 8) & 255) * m)) / 255
+    blue: int = (((a & 255) * (255 - m)) + ((b & 255) * m)) / 255
+    return (red << 16) | (green << 8) | blue
+}
+
+func graphics_wallpaper_row_color(y: int) -> int {
+    t: int = y * 255 / (g_graphics_height - 1)
+    if (g_graphics_theme != 0) {
+        if (t < 150) { return graphics_mix(0x123A54, 0x168E9B, t * 255 / 150) }
+        return graphics_mix(0x168E9B, 0x72D5B0, (t - 150) * 255 / 105)
+    }
+    if (t < 150) { return graphics_mix(0x514F9B, 0x7664C8, t * 255 / 150) }
+    return graphics_mix(0x7664C8, 0xC797EB, (t - 150) * 255 / 105)
+}
+
+func graphics_wall_span(x0: int, x1: int, y: int, color: int,
+    clip_l: int, clip_r: int) -> void {
+    if (x0 < clip_l) { x0 = clip_l }
+    if (x1 > clip_r) { x1 = clip_r }
+    if (x1 > x0) { graphics_fill_rect(x0, y, x1 - x0, 1, color) }
+}
+
+func graphics_wallpaper_bubble(cx: int, cy: int, rx: int, ry: int) -> void {
+    if (rx < 8 or ry < 8) { return }
+    row: int = 0 - ry
+    inner_rx: int = rx - 3
+    inner_ry: int = ry - 3
+    while (row <= ry) {
+        dy: int = row
+        if (dy < 0) { dy = 0 - dy }
+        outer_root: int = graphics_isqrt(ry * ry - dy * dy)
+        outer_span: int = rx * outer_root / ry
+
+        # A faint lilac glass tint inside each sphere.
+        fill_alpha: int = 1 + (ry - dy) * 2 / ry
+        graphics_blend_rect(cx - outer_span, cy + row,
+            outer_span * 2 + 1, 1, 0xC9B5F4, fill_alpha)
+
+        # A narrow cool rim gives the sphere a glass edge; a brighter crown
+        # catches the simulated light from the top-left.
+        if (dy < inner_ry) {
+            inner_root: int = graphics_isqrt(inner_ry * inner_ry - dy * dy)
+            inner_span: int = inner_rx * inner_root / inner_ry
+            rim_alpha: int = 2
+            if (row < 0) { rim_alpha = 3 }
+            if (row < 0 - ry * 2 / 5) { rim_alpha = 5 }
+            graphics_blend_rect(cx - outer_span, cy + row,
+                outer_span - inner_span, 1, 0xF4EDFF, rim_alpha)
+            graphics_blend_rect(cx + inner_span + 1, cy + row,
+                outer_span - inner_span, 1, 0xF4EDFF, rim_alpha)
+        } else {
+            graphics_blend_rect(cx - outer_span, cy + row,
+                outer_span * 2 + 1, 1, 0xF4EDFF, 3)
+        }
+        row += 1
+    }
+}
+
+# Vertical gradient plus a soft elliptical glow, restricted to a rectangle so
+# window drags can repair just the exposed area.
+func graphics_fill_wallpaper(x: int, y: int, width: int, height: int) -> void {
+    if (width <= 0 or height <= 0) { return }
+    if (x < 0) {
+        width += x
+        x = 0
+    }
+    if (y < 0) {
+        height += y
+        y = 0
+    }
+    if (x >= g_graphics_width or y >= g_graphics_height) { return }
+    if (x + width > g_graphics_width) { width = g_graphics_width - x }
+    if (y + height > g_graphics_height) { height = g_graphics_height - y }
+    if (width <= 0 or height <= 0) { return }
+    glow_cx: int = g_graphics_width * 3 / 5
+    glow_cy: int = g_graphics_height * 7 / 10
+    glow_rx: int = g_graphics_width / 2
+    glow_ry: int = 300
+    rings: int = 24
+    row: int = 0
+    while (row < height) {
+        py: int = y + row
+        base: int = graphics_wallpaper_row_color(py)
+        graphics_fill_rect(x, py, width, 1, base)
+        dy: int = py - glow_cy
+        if (dy < 0) { dy = 0 - dy }
+        if (dy < glow_ry) {
+            inner: int = -1
+            k: int = rings - 1
+            while (k >= 0) {
+                f: int = rings - k
+                ry_k: int = glow_ry * f / rings
+                hw: int = -1
+                if (dy < ry_k) {
+                    root: int = graphics_isqrt(ry_k * ry_k - dy * dy)
+                    hw = (glow_rx * f / rings) * root / ry_k
+                }
+                if (hw >= 0) {
+                    color: int = graphics_mix(base, 0xD9B8FF,
+                        (k + 1) * 70 / rings)
+                    if (inner < 0) {
+                        graphics_wall_span(glow_cx - hw, glow_cx + hw + 1,
+                            py, color, x, x + width)
+                    } else {
+                        graphics_wall_span(glow_cx - hw, glow_cx - inner,
+                            py, color, x, x + width)
+                        graphics_wall_span(glow_cx + inner + 1,
+                            glow_cx + hw + 1, py, color, x, x + width)
+                    }
+                }
+                inner = hw
+                k -= 1
+            }
+        }
+        row += 1
+    }
+    if (g_graphics_theme == 0) {
+        graphics_wallpaper_bubble(g_graphics_width * 4 / 5,
+            g_graphics_height * 3 / 10,
+            g_graphics_width / 6, g_graphics_height / 4)
+        graphics_wallpaper_bubble(g_graphics_width * 3 / 5,
+            g_graphics_height * 9 / 10,
+            g_graphics_width / 4, g_graphics_height * 2 / 5)
+        graphics_wallpaper_bubble(g_graphics_width / 10,
+            g_graphics_height / 3,
+            g_graphics_width / 10, g_graphics_height / 7)
+    }
+    if (g_graphics_wallpaper_rgba != 0 and
+        g_graphics_wallpaper_width > 0 and g_graphics_wallpaper_height > 0) {
+        image_x: int = (g_graphics_width - g_graphics_wallpaper_width) / 2
+        image_y: int = (g_graphics_height - g_graphics_wallpaper_height) / 2
+        draw_top: int = y
+        if (draw_top < image_y) { draw_top = image_y }
+        draw_bottom: int = y + height
+        if (draw_bottom > image_y + g_graphics_wallpaper_height) {
+            draw_bottom = image_y + g_graphics_wallpaper_height
+        }
+        draw_left: int = x
+        if (draw_left < image_x) { draw_left = image_x }
+        draw_right: int = x + width
+        if (draw_right > image_x + g_graphics_wallpaper_width) {
+            draw_right = image_x + g_graphics_wallpaper_width
+        }
+        py: int = draw_top
+        while (py < draw_bottom) {
+            px: int = draw_left
+            while (px < draw_right) {
+                source: int = g_graphics_wallpaper_rgba +
+                    (((py - image_y) * g_graphics_wallpaper_width +
+                    px - image_x) * 4)
+                red: int = __peekb(source)
+                green: int = __peekb(source + 1)
+                blue: int = __peekb(source + 2)
+                alpha: int = __peekb(source + 3)
+                if (alpha >= 255) {
+                    graphics_pixel(px, py, (red << 16) | (green << 8) | blue)
+                } elif (alpha > 0) {
+                    graphics_blend_pixel(px, py,
+                        (red << 16) | (green << 8) | blue, alpha * 15 / 255)
+                }
+                px += 1
+            }
+            py += 1
+        }
+    }
+}
+
+func graphics_update_wallpaper_cache() -> bool {
+    if (not g_graphics_ready or g_graphics_backbuffer == 0 or
+        g_graphics_wallpaper_cache == 0) { return false }
+    g_graphics_clip_active = false
+    g_graphics_clip_y = 0
+    graphics_fill_wallpaper(0, 0, g_graphics_width, g_graphics_height)
+    graphics_memmove_bytes(g_graphics_wallpaper_cache,
+        g_graphics_backbuffer, g_graphics_width * g_graphics_height * 4)
+    return true
+}
+

@@ -1,4 +1,4 @@
-# fs.fl — MerlinFS: a small, custom, flat filesystem
+# fs.fl — MerlinFS: a small, custom, path-based filesystem
 #
 # This is deliberately NOT FAT32 or any existing on-disk format.
 # Parsing FAT32 correctly (BPB quirks, FAT chains, long filenames)
@@ -13,9 +13,8 @@
 # Layout, in 512-byte sectors:
 #   sector 0       : superblock
 #   sectors 1-4    : file table -- 32 fixed-size 64-byte entries
-#   sector 5+      : file data, bump-allocated (never reclaimed --
-#                    deleting a file is not implemented; another
-#                    known, documented gap rather than a silent one)
+#   sectors 5..N    : file data, allocated by a persistent sector bitmap
+#   final sectors  : sector bitmap (1 bit per disk sector)
 #
 # Superblock (sector 0), all fields 4-byte ints:
 #   +0  magic             0x4D4C4653 ('MLFS' as bytes, byte order is
@@ -25,47 +24,103 @@
 #   +8  total_sectors
 #   +12 file_table_sectors  (always 4)
 #   +16 data_start_sector   (always 5)
-#   +20 file_count
-#   +24 next_data_sector  (bump allocator cursor)
+#   +20 entry_count (files plus stored directories)
+#   +24 next_data_sector  (bitmap allocation hint)
+#   +28 bitmap_start_sector
+#   +32 bitmap_sector_count
 #
 # File table entry (64 bytes):
 #   +0  name[32]   null-padded ASCII
 #   +32 start_sector
 #   +36 size_bytes
 #   +40 used       0 or 1
-#   +44 reserved[20]
+#   +44 allocated_sectors (0 means infer from size for older images)
+#   +48 entry_type (0=file, 1=directory); remaining bytes reserved
 #
-# The filesystem is mounted lazily -- fs_ensure_mounted() is called by
-# every public entry point below, never automatically at kernel boot.
-# Touching the disk unconditionally at boot, before anything has had
-# a chance to attach one, is exactly the kind of thing that turns
-# "works on my machine" into "hangs on everyone else's" -- ata.s's
-# bounded timeouts mean a missing drive fails in a few seconds rather
-# than forever, but a few seconds of dead time on every single boot
-# for a feature nobody asked for yet is still a bad default.
+# Existing v1 entries have zeroes in the reserved area and remain regular
+# root files. Their names are treated as /<name> without rewriting the disk.
+#
+# MerlinFS mounts lazily, but the shell probes the primary-master ATA
+# device once at startup with IDENTIFY DEVICE. An unformatted disk is
+# never formatted implicitly; the user must request `format CONFIRM`.
 
-FS_MAGIC: int = 0x4D4C4653
-FS_TABLE_SECTORS: int = 4
-FS_DATA_START: int = 5
-FS_MAX_FILES: int = 32
+FS_MAGIC: int = 0
+FS_TABLE_SECTORS: int = 0
+FS_DATA_START: int = 0
+FS_MAX_FILES: int = 0
 
 g_fs_sector_buf: int = 0
 g_fs_table_buf: int = 0
+g_fs_identify_buf: int = 0
+g_ata_status: int = 0
 g_fs_mounted: bool = false
+g_fs_io_error: bool = false
+g_fs_disk_sectors: int = 0
 g_fs_total_sectors: int = 0
 g_fs_file_count: int = 0
 g_fs_next_data_sector: int = 0
+g_fs_bitmap_start: int = 0
+g_fs_bitmap_sector_count: int = 0
 
 g_fs_found_start_sector: int = 0
 g_fs_found_size: int = 0
+g_fs_found_alloc_sectors: int = 0
 g_fs_found_slot: int = 0
+g_fs_found_is_dir: bool = false
+g_fs_current_dir: int = 0
 
-func fs_init() -> void {
+func fs_init() -> bool {
+    # Freestanding Falcon drops global initializers; set format constants
+    # before any filesystem operation can use them.
+    FS_MAGIC = 0x4D4C4653
+    FS_TABLE_SECTORS = 4
+    FS_DATA_START = 5
+    FS_MAX_FILES = 32
+
     g_fs_sector_buf = kmalloc(512)
     g_fs_table_buf = kmalloc(512)
+    g_fs_identify_buf = kmalloc(512)
+    g_fs_disk_sectors = 0
+    g_fs_mounted = false
+    g_fs_io_error = false
+    g_fs_bitmap_start = 0
+    g_fs_bitmap_sector_count = 0
+    g_fs_current_dir = kmalloc(32)
+
+    if (g_fs_sector_buf == 0 or g_fs_table_buf == 0 or g_fs_identify_buf == 0 or g_fs_current_dir == 0) {
+        return false
+    }
+    i: int = 0
+    while (i < 32) {
+        __pokeb(g_fs_current_dir + i, 0)
+        i += 1
+    }
+    __pokeb(g_fs_current_dir, 47)
+    ata_identify(g_fs_identify_buf)
+    if (g_ata_status == 0) {
+        return false
+    }
+
+    # IDENTIFY word 49 bit 9 advertises LBA; words 60-61 give the
+    # device's 28-bit LBA sector count (two little-endian words).
+    capabilities: int = __peek(g_fs_identify_buf + 98)
+    if ((capabilities & 0x0200) == 0) {
+        return false
+    }
+    sectors: int = __peek(g_fs_identify_buf + 120)
+    if (sectors <= FS_DATA_START or sectors > 0x10000000) {
+        return false
+    }
+    g_fs_disk_sectors = sectors
+    return true
 }
 
-func fs_save_superblock() -> void {
+func fs_save_superblock() -> bool {
+    i: int = 0
+    while (i < 512) {
+        __pokeb(g_fs_sector_buf + i, 0)
+        i += 1
+    }
     __poke(g_fs_sector_buf + 0, FS_MAGIC)
     __poke(g_fs_sector_buf + 4, 1)
     __poke(g_fs_sector_buf + 8, g_fs_total_sectors)
@@ -73,16 +128,391 @@ func fs_save_superblock() -> void {
     __poke(g_fs_sector_buf + 16, FS_DATA_START)
     __poke(g_fs_sector_buf + 20, g_fs_file_count)
     __poke(g_fs_sector_buf + 24, g_fs_next_data_sector)
+    __poke(g_fs_sector_buf + 28, g_fs_bitmap_start)
+    __poke(g_fs_sector_buf + 32, g_fs_bitmap_sector_count)
     ata_write_sector(0, g_fs_sector_buf)
+    return g_ata_status == 1
 }
 
-func fs_format(total_sectors: int) -> void {
-    g_fs_total_sectors = total_sectors
+func fs_bitmap_sectors_for(total: int) -> int {
+    return (total + 4095) / 4096
+}
+
+# Initialize all bits as free, then reserve the boot metadata and bitmap
+# storage itself. Bits beyond the end of the disk are reserved too.
+func fs_bitmap_initialize() -> bool {
+    map_idx: int = 0
+    while (map_idx < g_fs_bitmap_sector_count) {
+        i: int = 0
+        while (i < 512) {
+            __pokeb(g_fs_sector_buf + i, 0)
+            i += 1
+        }
+        if (map_idx == 0) {
+            local_sector: int = 0
+            while (local_sector < FS_DATA_START) {
+                byte_idx: int = local_sector / 8
+                mask: int = 1 << (local_sector % 8)
+                value: int = __peekb(g_fs_sector_buf + byte_idx)
+                __pokeb(g_fs_sector_buf + byte_idx, value | mask)
+                local_sector += 1
+            }
+        }
+        map_base: int = map_idx * 4096
+        tail_start: int = g_fs_bitmap_start
+        if (tail_start < map_base) {
+            tail_start = map_base
+        }
+        local_tail: int = tail_start - map_base
+        while (local_tail < 4096) {
+            byte_idx: int = local_tail / 8
+            mask: int = 1 << (local_tail % 8)
+            value: int = __peekb(g_fs_sector_buf + byte_idx)
+            __pokeb(g_fs_sector_buf + byte_idx, value | mask)
+            local_tail += 1
+        }
+        ata_write_sector(g_fs_bitmap_start + map_idx, g_fs_sector_buf)
+        if (g_ata_status == 0) {
+            g_fs_io_error = true
+            return false
+        }
+        map_idx += 1
+    }
+    return true
+}
+
+# Set or clear a contiguous data extent. Reserved metadata sectors cannot be
+# changed through this helper.
+func fs_bitmap_change_range(start: int, count: int, used: bool) -> bool {
+    if (start < FS_DATA_START or count < 1 or start >= g_fs_bitmap_start or
+        count > g_fs_bitmap_start - start) {
+        return false
+    }
+    end: int = start + count
+    current: int = start
+    cached_idx: int = -1
+    loaded: bool = false
+    while (current < end) {
+        map_idx: int = current / 4096
+        if (map_idx != cached_idx) {
+            if (loaded) {
+                ata_write_sector(g_fs_bitmap_start + cached_idx, g_fs_sector_buf)
+                if (g_ata_status == 0) {
+                    g_fs_io_error = true
+                    return false
+                }
+            }
+            ata_read_sector(g_fs_bitmap_start + map_idx, g_fs_sector_buf)
+            if (g_ata_status == 0) {
+                g_fs_io_error = true
+                return false
+            }
+            cached_idx = map_idx
+            loaded = true
+        }
+        local_sector: int = current % 4096
+        byte_idx: int = local_sector / 8
+        mask: int = 1 << (local_sector % 8)
+        value: int = __peekb(g_fs_sector_buf + byte_idx)
+        if (used) {
+            value = value | mask
+        } else {
+            value = value & (255 ^ mask)
+        }
+        __pokeb(g_fs_sector_buf + byte_idx, value)
+        current += 1
+    }
+    if (loaded) {
+        ata_write_sector(g_fs_bitmap_start + cached_idx, g_fs_sector_buf)
+        if (g_ata_status == 0) {
+            g_fs_io_error = true
+            return false
+        }
+    }
+    return true
+}
+
+# Verify the allocation state of a range, reading each bitmap sector only
+# once. Used while mounting and when checking in-place growth.
+func fs_bitmap_range_matches(start: int, count: int, expected_used: bool) -> bool {
+    if (start < 0 or count < 1 or start >= g_fs_total_sectors or count > g_fs_total_sectors - start) {
+        return false
+    }
+    end: int = start + count
+    current: int = start
+    cached_idx: int = -1
+    while (current < end) {
+        map_idx: int = current / 4096
+        if (map_idx != cached_idx) {
+            ata_read_sector(g_fs_bitmap_start + map_idx, g_fs_sector_buf)
+            if (g_ata_status == 0) {
+                g_fs_io_error = true
+                return false
+            }
+            cached_idx = map_idx
+        }
+        local_sector: int = current % 4096
+        byte_idx: int = local_sector / 8
+        mask: int = 1 << (local_sector % 8)
+        value: int = __peekb(g_fs_sector_buf + byte_idx)
+        is_used: bool = (value & mask) != 0
+        if (is_used != expected_used) {
+            return false
+        }
+        current += 1
+    }
+    return true
+}
+
+func fs_bitmap_find_free_range(start: int, end: int, count: int) -> int {
+    if (start < FS_DATA_START or end > g_fs_bitmap_start or start >= end or count < 1) {
+        return -1
+    }
+    current: int = start
+    cached_idx: int = -1
+    run_start: int = -1
+    run_length: int = 0
+    while (current < end) {
+        map_idx: int = current / 4096
+        if (map_idx != cached_idx) {
+            ata_read_sector(g_fs_bitmap_start + map_idx, g_fs_sector_buf)
+            if (g_ata_status == 0) {
+                g_fs_io_error = true
+                return -1
+            }
+            cached_idx = map_idx
+        }
+        local_sector: int = current % 4096
+        byte_idx: int = local_sector / 8
+        mask: int = 1 << (local_sector % 8)
+        value: int = __peekb(g_fs_sector_buf + byte_idx)
+        if ((value & mask) != 0) {
+            run_start = -1
+            run_length = 0
+        } else {
+            if (run_length == 0) {
+                run_start = current
+            }
+            run_length += 1
+            if (run_length >= count) {
+                return run_start
+            }
+        }
+        current += 1
+    }
+    return -1
+}
+
+func fs_bitmap_allocate(count: int) -> int {
+    if (count < 1 or g_fs_bitmap_start <= FS_DATA_START) {
+        return -1
+    }
+    hint: int = g_fs_next_data_sector
+    if (hint < FS_DATA_START or hint >= g_fs_bitmap_start) {
+        hint = FS_DATA_START
+    }
+    start: int = fs_bitmap_find_free_range(hint, g_fs_bitmap_start, count)
+    if (start < 0 and not g_fs_io_error and hint > FS_DATA_START) {
+        start = fs_bitmap_find_free_range(FS_DATA_START, hint, count)
+    }
+    if (start < 0 and not g_fs_io_error and hint > FS_DATA_START) {
+        # The hint splits the search into two ranges; a free run may straddle
+        # that boundary, so make one complete pass before declaring ENOSPC.
+        start = fs_bitmap_find_free_range(FS_DATA_START, g_fs_bitmap_start, count)
+    }
+    if (start < 0) {
+        return -1
+    }
+    if (not fs_bitmap_change_range(start, count, true)) {
+        return -1
+    }
+    g_fs_next_data_sector = start + count
+    if (g_fs_next_data_sector >= g_fs_bitmap_start) {
+        g_fs_next_data_sector = FS_DATA_START
+    }
+    return start
+}
+
+func fs_bitmap_validate_legacy_entries() -> bool {
+    slot: int = 0
+    while (slot < FS_MAX_FILES) {
+        table_sector: int = 1 + slot / 8
+        offset: int = (slot % 8) * 64
+        if (offset == 0) {
+            ata_read_sector(table_sector, g_fs_table_buf)
+            if (g_ata_status == 0) {
+                g_fs_io_error = true
+                return false
+            }
+        }
+        entry_addr: int = g_fs_table_buf + offset
+        used: int = __peek(entry_addr + 40)
+        if (used != 0 and used != 1) {
+            return false
+        }
+        if (used == 1) {
+            entry_type: int = __peek(entry_addr + 48)
+            start: int = __peek(entry_addr + 32)
+            size: int = __peek(entry_addr + 36)
+            allocated: int = __peek(entry_addr + 44)
+            if (entry_type == 1) {
+                if (start != 0 or size != 0 or allocated != 0) {
+                    return false
+                }
+            } elif (entry_type == 0) {
+                if (size < 0 or size > 0x7FFFFE00) {
+                    return false
+                }
+                required: int = (size + 511) / 512
+                if (required == 0) { required = 1 }
+                if (allocated == 0) { allocated = required }
+                if (allocated < required or start < FS_DATA_START or
+                    start >= g_fs_bitmap_start or allocated > g_fs_bitmap_start - start) {
+                    return false
+                }
+            } else {
+                return false
+            }
+        }
+        slot += 1
+    }
+    return true
+}
+
+func fs_bitmap_mark_legacy_entries() -> bool {
+    slot: int = 0
+    while (slot < FS_MAX_FILES) {
+        table_sector: int = 1 + slot / 8
+        offset: int = (slot % 8) * 64
+        if (offset == 0) {
+            ata_read_sector(table_sector, g_fs_table_buf)
+            if (g_ata_status == 0) {
+                g_fs_io_error = true
+                return false
+            }
+        }
+        entry_addr: int = g_fs_table_buf + offset
+        if (__peek(entry_addr + 40) == 1 and __peek(entry_addr + 48) == 0) {
+            start: int = __peek(entry_addr + 32)
+            size: int = __peek(entry_addr + 36)
+            allocated: int = __peek(entry_addr + 44)
+            required: int = (size + 511) / 512
+            if (required == 0) { required = 1 }
+            if (allocated == 0) { allocated = required }
+            if (not fs_bitmap_change_range(start, allocated, true)) {
+                return false
+            }
+        }
+        slot += 1
+    }
+    return true
+}
+
+func fs_bitmap_validate_current() -> bool {
+    if (not fs_bitmap_range_matches(0, FS_DATA_START, true) or
+        not fs_bitmap_range_matches(g_fs_bitmap_start, g_fs_bitmap_sector_count, true)) {
+        return false
+    }
+    slot: int = 0
+    while (slot < FS_MAX_FILES) {
+        table_sector: int = 1 + slot / 8
+        offset: int = (slot % 8) * 64
+        if (offset == 0) {
+            ata_read_sector(table_sector, g_fs_table_buf)
+            if (g_ata_status == 0) {
+                g_fs_io_error = true
+                return false
+            }
+        }
+        entry_addr: int = g_fs_table_buf + offset
+        used: int = __peek(entry_addr + 40)
+        if (used != 0 and used != 1) { return false }
+        if (used == 1) {
+            entry_type: int = __peek(entry_addr + 48)
+            start: int = __peek(entry_addr + 32)
+            size: int = __peek(entry_addr + 36)
+            allocated: int = __peek(entry_addr + 44)
+            if (entry_type == 1) {
+                if (start != 0 or size != 0 or allocated != 0) { return false }
+            } elif (entry_type == 0) {
+                if (size < 0 or size > 0x7FFFFE00) { return false }
+                required: int = (size + 511) / 512
+                if (required == 0) { required = 1 }
+                if (allocated == 0) { allocated = required }
+                if (allocated < required or start < FS_DATA_START or
+                    start >= g_fs_bitmap_start or allocated > g_fs_bitmap_start - start or
+                    not fs_bitmap_range_matches(start, allocated, true)) {
+                    return false
+                }
+            } else {
+                return false
+            }
+        }
+        slot += 1
+    }
+    return not g_fs_io_error
+}
+
+func fs_bitmap_mount_or_migrate() -> bool {
+    stored_start: int = __peek(g_fs_sector_buf + 28)
+    stored_count: int = __peek(g_fs_sector_buf + 32)
+    expected_count: int = fs_bitmap_sectors_for(g_fs_total_sectors)
+    if (stored_start == 0 and stored_count == 0) {
+        g_fs_bitmap_sector_count = expected_count
+        g_fs_bitmap_start = g_fs_total_sectors - expected_count
+        if (g_fs_bitmap_start <= FS_DATA_START or g_fs_next_data_sector > g_fs_bitmap_start) {
+            return false
+        }
+        if (not fs_bitmap_validate_legacy_entries()) {
+            return false
+        }
+        if (not fs_bitmap_initialize() or not fs_bitmap_mark_legacy_entries()) {
+            return false
+        }
+        g_fs_next_data_sector = FS_DATA_START
+        if (not fs_save_superblock()) {
+            g_fs_io_error = true
+            return false
+        }
+        return true
+    }
+    if (stored_count != expected_count or stored_start != g_fs_total_sectors - expected_count or
+        stored_start <= FS_DATA_START or g_fs_next_data_sector > stored_start) {
+        return false
+    }
+    g_fs_bitmap_start = stored_start
+    g_fs_bitmap_sector_count = stored_count
+    return fs_bitmap_validate_current()
+}
+
+func fs_format() -> bool {
+    g_fs_io_error = false
+    if (g_fs_disk_sectors <= FS_DATA_START) {
+        return false
+    }
+
+    g_fs_mounted = false
+    g_fs_total_sectors = g_fs_disk_sectors
+    g_fs_bitmap_sector_count = fs_bitmap_sectors_for(g_fs_total_sectors)
+    g_fs_bitmap_start = g_fs_total_sectors - g_fs_bitmap_sector_count
+    if (g_fs_bitmap_start <= FS_DATA_START) {
+        return false
+    }
     g_fs_file_count = 0
     g_fs_next_data_sector = FS_DATA_START
-    fs_save_superblock()
 
     i: int = 0
+    while (i < 512) {
+        __pokeb(g_fs_sector_buf + i, 0)
+        i += 1
+    }
+    ata_write_sector(0, g_fs_sector_buf)
+    if (g_ata_status == 0) {
+        g_fs_io_error = true
+        return false
+    }
+
+    i = 0
     while (i < 512) {
         __pokeb(g_fs_table_buf + i, 0)
         i += 1
@@ -90,41 +520,236 @@ func fs_format(total_sectors: int) -> void {
     s: int = 0
     while (s < FS_TABLE_SECTORS) {
         ata_write_sector(1 + s, g_fs_table_buf)
+        if (g_ata_status == 0) {
+            g_fs_io_error = true
+            return false
+        }
         s += 1
     }
+
+    if (not fs_bitmap_initialize()) {
+        return false
+    }
+
+    # Write the magic last. An interrupted format will remain
+    # unmountable rather than looking like a complete empty filesystem.
+    if (not fs_save_superblock()) {
+        g_fs_io_error = true
+        return false
+    }
+    g_fs_mounted = true
+    return true
 }
 
 func fs_mount() -> bool {
+    g_fs_io_error = false
+    if (g_fs_disk_sectors <= FS_DATA_START) {
+        return false
+    }
     ata_read_sector(0, g_fs_sector_buf)
+    if (g_ata_status == 0) {
+        g_fs_io_error = true
+        return false
+    }
     magic: int = __peek(g_fs_sector_buf + 0)
     if (magic != FS_MAGIC) {
         return false
     }
-    g_fs_total_sectors = __peek(g_fs_sector_buf + 8)
-    g_fs_file_count = __peek(g_fs_sector_buf + 20)
-    g_fs_next_data_sector = __peek(g_fs_sector_buf + 24)
+    if (__peek(g_fs_sector_buf + 4) != 1) {
+        return false
+    }
+    if (__peek(g_fs_sector_buf + 12) != FS_TABLE_SECTORS or __peek(g_fs_sector_buf + 16) != FS_DATA_START) {
+        return false
+    }
+
+    total: int = __peek(g_fs_sector_buf + 8)
+    files: int = __peek(g_fs_sector_buf + 20)
+    next_sector: int = __peek(g_fs_sector_buf + 24)
+    if (total < FS_DATA_START + FS_TABLE_SECTORS or total > g_fs_disk_sectors) {
+        return false
+    }
+    if (files < 0 or files > FS_MAX_FILES) {
+        return false
+    }
+    if (next_sector < FS_DATA_START or next_sector > total) {
+        return false
+    }
+
+    g_fs_total_sectors = total
+    g_fs_file_count = files
+    g_fs_next_data_sector = next_sector
+    if (not fs_bitmap_mount_or_migrate()) {
+        if (not g_fs_io_error) {
+            g_fs_io_error = true
+        }
+        return false
+    }
     return true
 }
 
-func fs_ensure_mounted() -> void {
+func fs_ensure_mounted() -> bool {
     if (g_fs_mounted) {
-        return
+        return true
     }
     if (fs_mount()) {
         g_fs_mounted = true
-        return
+        return true
     }
-    vga_set_color(0x0E)
-    vga_print("no MerlinFS found -- formatting (65536 sectors, 32 MiB)\n")
-    vga_set_color(0x0F)
-    # 65536 is a guess, not a real disk-size query (that needs IDENTIFY
-    # DEVICE, ATA command 0xEC -- not implemented). If the actual disk
-    # is smaller, writes past its real end are undefined; if it's
-    # bigger, the extra space is simply never used. Worth fixing with
-    # a real IDENTIFY before this filesystem is trusted with anything
-    # that matters.
-    fs_format(65536)
-    g_fs_mounted = true
+    return false
+}
+
+func fs_string_equals(a: int, b: int) -> bool {
+    i: int = 0
+    while (__peekb(a + i) == __peekb(b + i)) {
+        if (__peekb(a + i) == 0) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func fs_is_system_directory(path: int) -> bool {
+    if (fs_string_equals(path, "/bin") or fs_string_equals(path, "/ld") or
+        fs_string_equals(path, "/boot") or fs_string_equals(path, "/home") or
+        fs_string_equals(path, "/etc") or fs_string_equals(path, "/lib")) {
+        return true
+    }
+    return false
+}
+
+# Canonicalize an absolute or cwd-relative path. The on-disk format keeps
+# paths to 31 bytes; longer user input is rejected before any disk write.
+func fs_resolve_path(path: int) -> int {
+    path_len: int = kstrlen(path)
+    if (path_len < 1 or path_len > 127 or g_fs_current_dir == 0) {
+        return 0
+    }
+    work: int = kmalloc(160)
+    result: int = kmalloc(32)
+    if (work == 0 or result == 0) {
+        if (work != 0) { kfree(work) }
+        if (result != 0) { kfree(result) }
+        return 0
+    }
+    work_len: int = 0
+    if (__peekb(path) != 47) {
+        cwd_len: int = kstrlen(g_fs_current_dir)
+        i: int = 0
+        while (i < cwd_len) {
+            __pokeb(work + work_len, __peekb(g_fs_current_dir + i))
+            work_len += 1
+            i += 1
+        }
+        if (cwd_len > 1) {
+            __pokeb(work + work_len, 47)
+            work_len += 1
+        }
+    }
+    i: int = 0
+    while (i < path_len) {
+        __pokeb(work + work_len, __peekb(path + i))
+        work_len += 1
+        i += 1
+    }
+    __pokeb(work + work_len, 0)
+    __pokeb(result, 47)
+    __pokeb(result + 1, 0)
+    result_len: int = 1
+    i = 0
+    while (i < work_len) {
+        while (i < work_len and __peekb(work + i) == 47) {
+            i += 1
+        }
+        component_start: int = i
+        while (i < work_len and __peekb(work + i) != 47) {
+            if (__peekb(work + i) == 92) {
+                kfree(work)
+                kfree(result)
+                return 0
+            }
+            i += 1
+        }
+        component_len: int = i - component_start
+        if (component_len == 0) {
+            continue
+        }
+        is_dot: bool = component_len == 1 and __peekb(work + component_start) == 46
+        is_dotdot: bool = component_len == 2 and __peekb(work + component_start) == 46 and __peekb(work + component_start + 1) == 46
+        if (is_dot) {
+            continue
+        }
+        j: int = 0
+        if (is_dotdot) {
+            if (result_len > 1) {
+                j = result_len - 1
+                while (j > 0 and __peekb(result + j) != 47) {
+                    j -= 1
+                }
+                if (j < 1) { result_len = 1 } else { result_len = j }
+                __pokeb(result + result_len, 0)
+            }
+            continue
+        }
+        separator: int = 0
+        if (result_len > 1) { separator = 1 }
+        if (result_len + separator + component_len > 31) {
+            kfree(work)
+            kfree(result)
+            return 0
+        }
+        if (separator == 1) {
+            __pokeb(result + result_len, 47)
+            result_len += 1
+        }
+        j = 0
+        while (j < component_len) {
+            __pokeb(result + result_len, __peekb(work + component_start + j))
+            result_len += 1
+            j += 1
+        }
+        __pokeb(result + result_len, 0)
+    }
+    kfree(work)
+    return result
+}
+
+func fs_path_parent(path: int) -> int {
+    path_len: int = kstrlen(path)
+    if (path_len <= 1) {
+        return 0
+    }
+    slash: int = path_len - 1
+    while (slash > 0 and __peekb(path + slash) != 47) {
+        slash -= 1
+    }
+    parent: int = kmalloc(32)
+    if (parent == 0) {
+        return 0
+    }
+    if (slash == 0) {
+        __pokeb(parent, 47)
+        __pokeb(parent + 1, 0)
+        return parent
+    }
+    i: int = 0
+    while (i < slash) {
+        __pokeb(parent + i, __peekb(path + i))
+        i += 1
+    }
+    __pokeb(parent + slash, 0)
+    return parent
+}
+
+func fs_parent_is_directory(path: int) -> bool {
+    parent: int = fs_path_parent(path)
+    if (parent == 0) {
+        return false
+    }
+    found: bool = fs_find(parent)
+    result: bool = found and g_fs_found_is_dir
+    kfree(parent)
+    return result
 }
 
 func fs_entry_name_matches(entry_addr: int, name: int) -> bool {
@@ -133,16 +758,28 @@ func fs_entry_name_matches(entry_addr: int, name: int) -> bool {
         return false
     }
     i: int = 0
+    exact_match: bool = true
     while (i < slen) {
         if (__peekb(entry_addr + i) != __peekb(name + i)) {
-            return false
+            exact_match = false
         }
         i += 1
     }
-    if (__peekb(entry_addr + slen) != 0) {
-        return false
+    if (exact_match and __peekb(entry_addr + slen) == 0) {
+        return true
     }
-    return true
+    # Legacy root entries omit the leading slash from their stored name.
+    if (__peekb(name) == 47 and slen > 1) {
+        i = 0
+        while (i < slen - 1) {
+            if (__peekb(entry_addr + i) != __peekb(name + i + 1)) {
+                return false
+            }
+            i += 1
+        }
+        return __peekb(entry_addr + i) == 0 and __peekb(name + slen) == 0
+    }
+    return false
 }
 
 # Scans the file table for `name`. On success returns true and fills
@@ -151,21 +788,79 @@ func fs_entry_name_matches(entry_addr: int, name: int) -> bool {
 # constraint), so out-params come back via globals throughout this
 # file, same as everywhere else in this kernel.
 func fs_find(name: int) -> bool {
+    g_fs_found_is_dir = false
+    if (fs_string_equals(name, "/")) {
+        g_fs_found_start_sector = 0
+        g_fs_found_size = 0
+        g_fs_found_alloc_sectors = 0
+        g_fs_found_slot = -1
+        g_fs_found_is_dir = true
+        return true
+    }
+    if (fs_is_system_directory(name)) {
+        g_fs_found_start_sector = 0
+        g_fs_found_size = 0
+        g_fs_found_alloc_sectors = 0
+        g_fs_found_slot = -1
+        g_fs_found_is_dir = true
+        return true
+    }
     slot: int = 0
     while (slot < FS_MAX_FILES) {
         table_sector: int = 1 + slot / 8
         offset: int = (slot % 8) * 64
         if (offset == 0) {
             ata_read_sector(table_sector, g_fs_table_buf)
+            if (g_ata_status == 0) {
+                g_fs_io_error = true
+                return false
+            }
         }
         entry_addr: int = g_fs_table_buf + offset
         used: int = __peek(entry_addr + 40)
         if (used == 1) {
+            entry_type: int = __peek(entry_addr + 48)
+            if (entry_type != 0 and entry_type != 1) {
+                g_fs_io_error = true
+                return false
+            }
             if (fs_entry_name_matches(entry_addr, name)) {
-                g_fs_found_start_sector = __peek(entry_addr + 32)
-                g_fs_found_size = __peek(entry_addr + 36)
-                g_fs_found_slot = slot
-                return true
+                if (entry_type == 1) {
+                    if (__peek(entry_addr + 32) != 0 or __peek(entry_addr + 36) != 0 or __peek(entry_addr + 44) != 0) {
+                        g_fs_io_error = true
+                        return false
+                    }
+                    g_fs_found_start_sector = 0
+                    g_fs_found_size = 0
+                    g_fs_found_alloc_sectors = 0
+                    g_fs_found_slot = slot
+                    g_fs_found_is_dir = true
+                    return true
+                }
+            start_sector: int = __peek(entry_addr + 32)
+            size_bytes: int = __peek(entry_addr + 36)
+            if (size_bytes < 0 or size_bytes > 0x7FFFFE00 or start_sector < FS_DATA_START or start_sector >= g_fs_bitmap_start) {
+                g_fs_io_error = true
+                return false
+            }
+            sectors: int = (size_bytes + 511) / 512
+            if (sectors == 0) {
+                sectors = 1
+            }
+            alloc_sectors: int = __peek(entry_addr + 44)
+            if (alloc_sectors == 0) {
+                alloc_sectors = sectors   # compatibility with earlier MerlinFS v1 entries
+            }
+            if (alloc_sectors < sectors or alloc_sectors > g_fs_bitmap_start - start_sector) {
+                g_fs_io_error = true
+                return false
+            }
+            g_fs_found_start_sector = start_sector
+            g_fs_found_size = size_bytes
+            g_fs_found_alloc_sectors = alloc_sectors
+            g_fs_found_slot = slot
+            g_fs_found_is_dir = false
+            return true
             }
         }
         slot += 1
@@ -173,13 +868,48 @@ func fs_find(name: int) -> bool {
     return false
 }
 
-func fs_create(name: int, size_bytes: int) -> bool {
-    fs_ensure_mounted()
-    if (kstrlen(name) > 31) {
+func fs_create_entry(name: int, size_bytes: int, is_directory: bool) -> bool {
+    g_fs_io_error = false
+    if (not fs_ensure_mounted()) {
+        return false
+    }
+    name_len: int = kstrlen(name)
+    if (name_len <= 1 or name_len > 31 or size_bytes < 0 or size_bytes > 0x7FFFFE00 or
+        not fs_parent_is_directory(name)) {
         return false
     }
     if (fs_find(name)) {
-        return false   # already exists
+        return false
+    }
+    if (g_fs_io_error) {
+        return false
+    }
+
+    entry_name: int = name
+    entry_name_len: int = name_len
+    root_child: bool = __peekb(name) == 47
+    i: int = 1
+    while (root_child and i < name_len) {
+        if (__peekb(name + i) == 47) {
+            root_child = false
+        }
+        i += 1
+    }
+    if (root_child) {
+        entry_name = name + 1
+        entry_name_len = name_len - 1
+    }
+    if (entry_name_len < 1 or entry_name_len > 31) {
+        return false
+    }
+
+    sectors_needed: int = 0
+    start_sector: int = 0
+    if (not is_directory) {
+        sectors_needed = (size_bytes + 511) / 512
+        if (sectors_needed == 0) {
+            sectors_needed = 1
+        }
     }
 
     found_slot: int = -1
@@ -189,6 +919,10 @@ func fs_create(name: int, size_bytes: int) -> bool {
         offset: int = (slot % 8) * 64
         if (offset == 0) {
             ata_read_sector(table_sector, g_fs_table_buf)
+            if (g_ata_status == 0) {
+                g_fs_io_error = true
+                return false
+            }
         }
         entry_addr: int = g_fs_table_buf + offset
         used: int = __peek(entry_addr + 40)
@@ -202,51 +936,135 @@ func fs_create(name: int, size_bytes: int) -> bool {
         return false   # file table full
     }
 
-    sectors_needed: int = (size_bytes + 511) / 512
-    if (sectors_needed == 0) {
-        sectors_needed = 1
-    }
-    start_sector: int = g_fs_next_data_sector
+    if (not is_directory) {
+        start_sector = fs_bitmap_allocate(sectors_needed)
+        if (start_sector < 0) {
+            return false
+        }
+        # Zero newly reserved sectors before publishing a file entry.
+        i: int = 0
+        while (i < 512) {
+            __pokeb(g_fs_sector_buf + i, 0)
+            i += 1
+        }
+        s: int = 0
+        while (s < sectors_needed) {
+            ata_write_sector(start_sector + s, g_fs_sector_buf)
+            if (g_ata_status == 0) {
+                g_fs_io_error = true
+                fs_bitmap_change_range(start_sector, sectors_needed, false)
+                return false
+            }
+            s += 1
+        }
 
-    # g_fs_table_buf already holds the sector `found_slot` lives in --
-    # the scan above only re-reads at the start of each group of 8, so
-    # a mid-group break leaves the right sector's data in place.
+    }
+
+    table_sector: int = 1 + found_slot / 8
+    ata_read_sector(table_sector, g_fs_table_buf)
+    if (g_ata_status == 0) {
+        g_fs_io_error = true
+        if (not is_directory) {
+            fs_bitmap_change_range(start_sector, sectors_needed, false)
+        }
+        return false
+    }
     entry_addr: int = g_fs_table_buf + (found_slot % 8) * 64
-    i: int = 0
-    while (i < 32) {
+    i = 0
+    while (i < 64) {
         __pokeb(entry_addr + i, 0)
         i += 1
     }
-    nlen: int = kstrlen(name)
     i = 0
-    while (i < nlen) {
-        __pokeb(entry_addr + i, __peekb(name + i))
+    while (i < entry_name_len) {
+        __pokeb(entry_addr + i, __peekb(entry_name + i))
         i += 1
     }
     __poke(entry_addr + 32, start_sector)
-    __poke(entry_addr + 36, size_bytes)
+    if (is_directory) {
+        __poke(entry_addr + 36, 0)
+    } else {
+        __poke(entry_addr + 36, size_bytes)
+    }
     __poke(entry_addr + 40, 1)
+    __poke(entry_addr + 44, sectors_needed)
+    if (is_directory) {
+        __poke(entry_addr + 48, 1)
+    }
 
-    table_sector: int = 1 + found_slot / 8
     ata_write_sector(table_sector, g_fs_table_buf)
-
-    g_fs_next_data_sector = start_sector + sectors_needed
+    if (g_ata_status == 0) {
+        g_fs_io_error = true
+        return false
+    }
     g_fs_file_count += 1
-    fs_save_superblock()
+    if (not fs_save_superblock()) {
+        g_fs_io_error = true
+        return false
+    }
     return true
 }
 
+func fs_create(name: int, size_bytes: int) -> bool {
+    return fs_create_entry(name, size_bytes, false)
+}
+
+func fs_mkdir(name: int) -> bool {
+    return fs_create_entry(name, 0, true)
+}
+
 func fs_write(name: int, buf: int, size_bytes: int) -> bool {
-    fs_ensure_mounted()
+    g_fs_io_error = false
+    if (not fs_ensure_mounted()) {
+        return false
+    }
     if (not fs_find(name)) {
         return false
     }
-    if (size_bytes > g_fs_found_size) {
-        return false   # no growing past what fs_create reserved
+    if (g_fs_io_error or g_fs_found_is_dir or size_bytes < 0 or size_bytes > 0x7FFFFE00) {
+        return false
     }
-    sectors: int = (size_bytes + 511) / 512
+
+    required_sectors: int = (size_bytes + 511) / 512
+    if (required_sectors == 0) {
+        required_sectors = 1
+    }
+
+    old_start_sector: int = g_fs_found_start_sector
+    old_alloc_sectors: int = g_fs_found_alloc_sectors
+    target_start_sector: int = old_start_sector
+    alloc_sectors: int = required_sectors
+    reserved_start: int = -1
+    reserved_count: int = 0
+    if (required_sectors > old_alloc_sectors) {
+        extra_sectors: int = required_sectors - old_alloc_sectors
+        adjacent_free: bool = false
+        if (old_start_sector + old_alloc_sectors <= g_fs_bitmap_start) {
+            adjacent_free = fs_bitmap_range_matches(old_start_sector + old_alloc_sectors, extra_sectors, false)
+        }
+        if (g_fs_io_error) {
+            return false
+        }
+        if (adjacent_free) {
+            reserved_start = old_start_sector + old_alloc_sectors
+            reserved_count = extra_sectors
+            if (not fs_bitmap_change_range(reserved_start, reserved_count, true)) {
+                return false
+            }
+        } else {
+            target_start_sector = fs_bitmap_allocate(required_sectors)
+            if (target_start_sector < 0) {
+                return false
+            }
+            reserved_start = target_start_sector
+            reserved_count = required_sectors
+        }
+    }
+
+    # Rewrite the content and zero the final sector's unused bytes so shorter
+    # replacements cannot reveal bytes from the previous contents.
     s: int = 0
-    while (s < sectors) {
+    while (s < required_sectors) {
         i: int = 0
         while (i < 512) {
             byte_idx: int = s * 512 + i
@@ -257,16 +1075,65 @@ func fs_write(name: int, buf: int, size_bytes: int) -> bool {
             }
             i += 1
         }
-        ata_write_sector(g_fs_found_start_sector + s, g_fs_sector_buf)
+        ata_write_sector(target_start_sector + s, g_fs_sector_buf)
+        if (g_ata_status == 0) {
+            g_fs_io_error = true
+            if (reserved_count > 0) {
+                fs_bitmap_change_range(reserved_start, reserved_count, false)
+            }
+            return false
+        }
         s += 1
     }
+
+    table_sector: int = 1 + g_fs_found_slot / 8
+    ata_read_sector(table_sector, g_fs_table_buf)
+    if (g_ata_status == 0) {
+        g_fs_io_error = true
+        if (reserved_count > 0) {
+            fs_bitmap_change_range(reserved_start, reserved_count, false)
+        }
+        return false
+    }
+    entry_addr: int = g_fs_table_buf + (g_fs_found_slot % 8) * 64
+    __poke(entry_addr + 32, target_start_sector)
+    __poke(entry_addr + 36, size_bytes)
+    __poke(entry_addr + 44, alloc_sectors)
+    ata_write_sector(table_sector, g_fs_table_buf)
+    if (g_ata_status == 0) {
+        g_fs_io_error = true
+        return false
+    }
+    if (target_start_sector != old_start_sector) {
+        if (not fs_bitmap_change_range(old_start_sector, old_alloc_sectors, false)) {
+            return false
+        }
+    } elif (old_alloc_sectors > required_sectors) {
+        if (not fs_bitmap_change_range(old_start_sector + required_sectors,
+            old_alloc_sectors - required_sectors, false)) {
+            return false
+        }
+    }
+    g_fs_next_data_sector = target_start_sector + required_sectors
+    if (g_fs_next_data_sector >= g_fs_bitmap_start) {
+        g_fs_next_data_sector = FS_DATA_START
+    }
+    g_fs_found_start_sector = target_start_sector
+    g_fs_found_size = size_bytes
+    g_fs_found_alloc_sectors = alloc_sectors
     return true
 }
 
 # Returns bytes read, or -1 if the file doesn't exist.
 func fs_read(name: int, buf: int, max_size: int) -> int {
-    fs_ensure_mounted()
+    g_fs_io_error = false
+    if (not fs_ensure_mounted()) {
+        return -1
+    }
     if (not fs_find(name)) {
+        return -1
+    }
+    if (g_fs_io_error or g_fs_found_is_dir) {
         return -1
     }
     n: int = g_fs_found_size
@@ -277,6 +1144,10 @@ func fs_read(name: int, buf: int, max_size: int) -> int {
     s: int = 0
     while (s < sectors) {
         ata_read_sector(g_fs_found_start_sector + s, g_fs_sector_buf)
+        if (g_ata_status == 0) {
+            g_fs_io_error = true
+            return -1
+        }
         i: int = 0
         while (i < 512) {
             byte_idx: int = s * 512 + i
@@ -290,39 +1161,644 @@ func fs_read(name: int, buf: int, max_size: int) -> int {
     return n
 }
 
-func fs_list() -> void {
-    fs_ensure_mounted()
-    vga_print("files:\n")
+func fs_entry_is_below_directory(entry_addr: int, directory: int) -> bool {
+    name_len: int = 0
+    while (name_len < 32 and __peekb(entry_addr + name_len) != 0) {
+        name_len += 1
+    }
+    if (name_len == 0 or name_len >= 32) {
+        return false
+    }
+    if (__peekb(entry_addr) != 47) {
+        return fs_string_equals(directory, "/")
+    }
+    dir_len: int = kstrlen(directory)
+    if (fs_string_equals(directory, "/")) {
+        return name_len > 1
+    }
+    if (name_len <= dir_len + 1) {
+        return false
+    }
+    i: int = 0
+    while (i < dir_len) {
+        if (__peekb(entry_addr + i) != __peekb(directory + i)) {
+            return false
+        }
+        i += 1
+    }
+    return __peekb(entry_addr + dir_len) == 47
+}
+
+func fs_entry_is_direct_child(entry_addr: int, directory: int) -> bool {
+    if (not fs_entry_is_below_directory(entry_addr, directory)) {
+        return false
+    }
+    name_len: int = 0
+    while (name_len < 32 and __peekb(entry_addr + name_len) != 0) {
+        name_len += 1
+    }
+    start: int = 0
+    if (__peekb(entry_addr) == 47) {
+        if (fs_string_equals(directory, "/")) {
+            start = 1
+        } else {
+            start = kstrlen(directory) + 1
+        }
+    }
+    i: int = start
+    while (i < name_len) {
+        if (__peekb(entry_addr + i) == 47) {
+            return false
+        }
+        i += 1
+    }
+    return start < name_len
+}
+
+func fs_print_entry_child_name(entry_addr: int, directory: int) -> void {
+    name_len: int = 0
+    while (name_len < 32 and __peekb(entry_addr + name_len) != 0) {
+        name_len += 1
+    }
+    start: int = 0
+    if (__peekb(entry_addr) == 47) {
+        if (fs_string_equals(directory, "/")) {
+            start = 1
+        } else {
+            start = kstrlen(directory) + 1
+        }
+    }
+    i: int = start
+    while (i < name_len) {
+        vga_putc(__peekb(entry_addr + i))
+        i += 1
+    }
+}
+
+# Copy a directory's direct children into fixed 40-byte records for ring-3
+# file managers. Record layout: name[32], byte size, flags (bit 0 = directory).
+# System directories are synthesized in the root, just as fs_list() displays
+# them, and never consume file-table slots.
+func fs_list_entries(path: int, output: int, capacity: int) -> int {
+    const FS_LIST_ENTRY_BYTES: int = 40
+    if (output == 0 or capacity < 0 or capacity > 40) { return -1 }
+    g_fs_io_error = false
+    if (not fs_ensure_mounted() or not fs_find(path) or not g_fs_found_is_dir) {
+        return -1
+    }
+    count: int = 0
+    if (fs_string_equals(path, "/")) {
+        if (count < capacity) { count = fs_write_list_entry(output, count, "bin", 0, 1) }
+        if (count < capacity) { count = fs_write_list_entry(output, count, "ld", 0, 1) }
+        if (count < capacity) { count = fs_write_list_entry(output, count, "boot", 0, 1) }
+        if (count < capacity) { count = fs_write_list_entry(output, count, "home", 0, 1) }
+        if (count < capacity) { count = fs_write_list_entry(output, count, "etc", 0, 1) }
+        if (count < capacity) { count = fs_write_list_entry(output, count, "lib", 0, 1) }
+    }
     slot: int = 0
-    any_found: bool = false
+    while (slot < FS_MAX_FILES and count < capacity) {
+        table_sector: int = 1 + slot / 8
+        offset: int = (slot % 8) * 64
+        if (offset == 0) {
+            ata_read_sector(table_sector, g_fs_table_buf)
+            if (g_ata_status == 0) {
+                g_fs_io_error = true
+                return -1
+            }
+        }
+        entry_addr: int = g_fs_table_buf + offset
+        if (__peek(entry_addr + 40) == 1 and fs_entry_is_direct_child(entry_addr, path)) {
+            record: int = output + count * FS_LIST_ENTRY_BYTES
+            name_len: int = 0
+            while (name_len < 31 and __peekb(entry_addr + name_len) != 0) {
+                name_len += 1
+            }
+            start: int = 0
+            if (__peekb(entry_addr) == 47) {
+                if (fs_string_equals(path, "/")) { start = 1 }
+                else { start = kstrlen(path) + 1 }
+            }
+            i: int = 0
+            while (i < 32) {
+                value: int = 0
+                if (start + i < name_len) { value = __peekb(entry_addr + start + i) }
+                __pokeb(record + i, value)
+                i += 1
+            }
+            __poke(record + 32, __peek(entry_addr + 36))
+            __poke(record + 36, __peek(entry_addr + 48))
+            count += 1
+        }
+        slot += 1
+    }
+    return count
+}
+
+func fs_write_list_entry(output: int, index: int, name: int,
+    size_bytes: int, flags: int) -> int {
+    record: int = output + index * 40
+    i: int = 0
+    terminated: bool = false
+    while (i < 32) {
+        value: int = 0
+        if (not terminated) {
+            value = __peekb(name + i)
+            if (value == 0) { terminated = true }
+        }
+        __pokeb(record + i, value)
+        i += 1
+    }
+    __poke(record + 32, size_bytes)
+    __poke(record + 36, flags)
+    return index + 1
+}
+
+func fs_directory_empty(path: int) -> bool {
+    slot: int = 0
     while (slot < FS_MAX_FILES) {
         table_sector: int = 1 + slot / 8
         offset: int = (slot % 8) * 64
         if (offset == 0) {
             ata_read_sector(table_sector, g_fs_table_buf)
+            if (g_ata_status == 0) {
+                g_fs_io_error = true
+                return false
+            }
+        }
+        entry_addr: int = g_fs_table_buf + offset
+        if (__peek(entry_addr + 40) == 1 and fs_entry_is_below_directory(entry_addr, path)) {
+            return false
+        }
+        slot += 1
+    }
+    return true
+}
+
+func fs_path_contains_directory(path: int, directory: int) -> bool {
+    if (fs_string_equals(path, directory)) {
+        return true
+    }
+    if (fs_string_equals(directory, "/")) {
+        return __peekb(path) == 47
+    }
+    dir_len: int = kstrlen(directory)
+    i: int = 0
+    while (i < dir_len) {
+        if (__peekb(path + i) != __peekb(directory + i)) {
+            return false
+        }
+        i += 1
+    }
+    return __peekb(path + dir_len) == 47
+}
+
+func fs_remove(path: int, remove_directory: bool) -> bool {
+    g_fs_io_error = false
+    if (not fs_ensure_mounted() or fs_string_equals(path, "/") or fs_is_system_directory(path)) {
+        return false
+    }
+    if (not fs_find(path)) {
+        return false
+    }
+    if (g_fs_found_slot < 0 or g_fs_found_is_dir != remove_directory) {
+        return false
+    }
+    if (remove_directory) {
+        if (fs_path_contains_directory(g_fs_current_dir, path) or not fs_directory_empty(path)) {
+            return false
+        }
+    }
+    entry_slot: int = g_fs_found_slot
+    removed_start: int = g_fs_found_start_sector
+    removed_alloc: int = g_fs_found_alloc_sectors
+    table_sector: int = 1 + entry_slot / 8
+    ata_read_sector(table_sector, g_fs_table_buf)
+    if (g_ata_status == 0) {
+        g_fs_io_error = true
+        return false
+    }
+    entry_addr: int = g_fs_table_buf + (entry_slot % 8) * 64
+    i: int = 0
+    while (i < 64) {
+        __pokeb(entry_addr + i, 0)
+        i += 1
+    }
+    ata_write_sector(table_sector, g_fs_table_buf)
+    if (g_ata_status == 0) {
+        g_fs_io_error = true
+        return false
+    }
+    extent_freed: bool = true
+    if (not remove_directory) {
+        extent_freed = fs_bitmap_change_range(removed_start, removed_alloc, false)
+        g_fs_next_data_sector = removed_start
+    }
+    if (g_fs_file_count > 0) {
+        g_fs_file_count -= 1
+    }
+    if (not fs_save_superblock()) {
+        g_fs_io_error = true
+        return false
+    }
+    return extent_freed
+}
+
+func fs_touch(path: int) -> bool {
+    g_fs_io_error = false
+    if (not fs_ensure_mounted()) {
+        return false
+    }
+    if (fs_find(path)) {
+        return not g_fs_found_is_dir
+    }
+    if (g_fs_io_error) {
+        return false
+    }
+    return fs_create(path, 0)
+}
+
+func fs_chdir(path: int) -> bool {
+    if (g_fs_current_dir == 0 or not fs_ensure_mounted() or not fs_find(path) or not g_fs_found_is_dir) {
+        return false
+    }
+    path_len: int = kstrlen(path)
+    if (path_len < 1 or path_len > 31) {
+        return false
+    }
+    i: int = 0
+    while (i <= path_len) {
+        __pokeb(g_fs_current_dir + i, __peekb(path + i))
+        i += 1
+    }
+    return true
+}
+
+func fs_destination_path(source: int, destination: int) -> int {
+    result: int = 0
+    i: int = 0
+    if (fs_find(destination)) {
+        if (not g_fs_found_is_dir) {
+            return 0
+        }
+        source_len: int = kstrlen(source)
+        base_start: int = source_len
+        while (base_start > 0 and __peekb(source + base_start - 1) != 47) {
+            base_start -= 1
+        }
+        base_len: int = source_len - base_start
+        dest_len: int = kstrlen(destination)
+        separator: int = 1
+        if (fs_string_equals(destination, "/")) {
+            separator = 0
+        }
+        if (dest_len + separator + base_len > 31) {
+            return 0
+        }
+        result = kmalloc(32)
+        if (result == 0) {
+            return 0
+        }
+        i = 0
+        while (i < dest_len) {
+            __pokeb(result + i, __peekb(destination + i))
+            i += 1
+        }
+        if (separator == 1) {
+            __pokeb(result + i, 47)
+            i += 1
+        }
+        j: int = 0
+        while (j < base_len) {
+            __pokeb(result + i, __peekb(source + base_start + j))
+            i += 1
+            j += 1
+        }
+        __pokeb(result + i, 0)
+        return result
+    }
+    if (g_fs_io_error) {
+        return 0
+    }
+    result = kmalloc(32)
+    if (result == 0) {
+        return 0
+    }
+    i = 0
+    while (i <= kstrlen(destination)) {
+        __pokeb(result + i, __peekb(destination + i))
+        i += 1
+    }
+    return result
+}
+
+func fs_copy_discard_partial(path: int) -> void {
+    had_io_error: bool = g_fs_io_error
+    fs_remove(path, false)
+    if (had_io_error) {
+        g_fs_io_error = true
+    }
+}
+
+func fs_copy_file(source: int, destination: int) -> bool {
+    g_fs_io_error = false
+    if (not fs_ensure_mounted() or not fs_find(source) or g_fs_found_is_dir) {
+        return false
+    }
+    source_start: int = g_fs_found_start_sector
+    source_size: int = g_fs_found_size
+    target: int = fs_destination_path(source, destination)
+    if (target == 0) {
+        return false
+    }
+    if (fs_string_equals(source, target)) {
+        kfree(target)
+        return true
+    }
+    if (fs_find(target) or g_fs_io_error or not fs_parent_is_directory(target)) {
+        kfree(target)
+        return false
+    }
+    if (not fs_create(target, source_size)) {
+        fs_copy_discard_partial(target)
+        kfree(target)
+        return false
+    }
+    if (not fs_find(target)) {
+        fs_copy_discard_partial(target)
+        kfree(target)
+        return false
+    }
+    target_start: int = g_fs_found_start_sector
+    sectors: int = (source_size + 511) / 512
+    s: int = 0
+    while (s < sectors) {
+        ata_read_sector(source_start + s, g_fs_sector_buf)
+        if (g_ata_status == 0) {
+            g_fs_io_error = true
+            fs_copy_discard_partial(target)
+            kfree(target)
+            return false
+        }
+        ata_write_sector(target_start + s, g_fs_sector_buf)
+        if (g_ata_status == 0) {
+            g_fs_io_error = true
+            fs_copy_discard_partial(target)
+            kfree(target)
+            return false
+        }
+        s += 1
+    }
+    kfree(target)
+    return true
+}
+
+func fs_move_file(source: int, destination: int) -> int {
+    g_fs_io_error = false
+    if (not fs_ensure_mounted()) {
+        return -7
+    }
+    source_found: bool = fs_find(source)
+    # Legacy root files are stored without the leading slash. fs_find
+    # normally accepts both forms, but retry the exact on-disk root name
+    # explicitly for a one-component absolute source path.
+    if (not source_found and not g_fs_io_error and __peekb(source) == 47) {
+        root_child: bool = true
+        source_len: int = kstrlen(source)
+        i: int = 1
+        while (i < source_len) {
+            if (__peekb(source + i) == 47) {
+                root_child = false
+            }
+            i += 1
+        }
+        if (root_child) {
+            source_found = fs_find(source + 1)
+        }
+    }
+    if (not source_found) {
+        if (g_fs_io_error) { return -7 }
+        return -2
+    }
+    if (g_fs_found_is_dir or g_fs_found_slot < 0) {
+        return -3
+    }
+    source_slot: int = g_fs_found_slot
+    target: int = fs_destination_path(source, destination)
+    if (target == 0) {
+        return -4
+    }
+    if (fs_string_equals(source, target)) {
+        kfree(target)
+        return true
+    }
+    if (fs_find(target)) {
+        kfree(target)
+        return -5
+    }
+    if (g_fs_io_error) {
+        kfree(target)
+        return -7
+    }
+    if (not fs_parent_is_directory(target)) {
+        kfree(target)
+        return -6
+    }
+    target_len: int = kstrlen(target)
+    stored_name: int = target
+    stored_len: int = target_len
+    root_child: bool = __peekb(target) == 47
+    i: int = 1
+    while (root_child and i < target_len) {
+        if (__peekb(target + i) == 47) {
+            root_child = false
+        }
+        i += 1
+    }
+    if (root_child) {
+        stored_name = target + 1
+        stored_len = target_len - 1
+    }
+    table_sector: int = 1 + source_slot / 8
+    ata_read_sector(table_sector, g_fs_table_buf)
+    if (g_ata_status == 0) {
+        g_fs_io_error = true
+        kfree(target)
+        return -7
+    }
+    entry_addr: int = g_fs_table_buf + (source_slot % 8) * 64
+    i = 0
+    while (i < 32) {
+        __pokeb(entry_addr + i, 0)
+        i += 1
+    }
+    i = 0
+    while (i < stored_len) {
+        __pokeb(entry_addr + i, __peekb(stored_name + i))
+        i += 1
+    }
+    ata_write_sector(table_sector, g_fs_table_buf)
+    kfree(target)
+    if (g_ata_status == 0) {
+        g_fs_io_error = true
+        return -7
+    }
+    return 1
+}
+
+func fs_list(path: int) -> void {
+    g_fs_io_error = false
+    if (not fs_ensure_mounted()) {
+        vga_set_color(0x0E)
+        if (g_fs_io_error or g_fs_disk_sectors == 0) {
+            vga_print("filesystem disk unavailable\n")
+        } else {
+            vga_print("no MerlinFS found; type 'format CONFIRM' to format this disk\n")
+        }
+        vga_set_color(0x0F)
+        return
+    }
+    if (not fs_find(path) or not g_fs_found_is_dir) {
+        vga_set_color(0x0E)
+        vga_print("ls: directory not found\n")
+        vga_set_color(0x0F)
+        return
+    }
+    vga_print("directory: ")
+    vga_print(path)
+    vga_print("\n")
+    slot: int = 0
+    any_found: bool = false
+    if (fs_string_equals(path, "/")) {
+        vga_print("  bin/\n  ld/\n  boot/\n  home/\n  etc/\n  lib/\n")
+        any_found = true
+    }
+    while (slot < FS_MAX_FILES) {
+        table_sector: int = 1 + slot / 8
+        offset: int = (slot % 8) * 64
+        if (offset == 0) {
+            ata_read_sector(table_sector, g_fs_table_buf)
+            if (g_ata_status == 0) {
+                vga_set_color(0x0E)
+                vga_print("disk read failed while listing files\n")
+                vga_set_color(0x0F)
+                g_fs_io_error = true
+                return
+            }
         }
         entry_addr: int = g_fs_table_buf + offset
         used: int = __peek(entry_addr + 40)
-        if (used == 1) {
+        if (used == 1 and fs_entry_is_direct_child(entry_addr, path)) {
             any_found = true
             vga_print("  ")
-            i: int = 0
-            while (i < 32) {
-                c: int = __peekb(entry_addr + i)
-                if (c == 0) {
-                    break
-                }
-                vga_putc(c)
-                i += 1
+            fs_print_entry_child_name(entry_addr, path)
+            if (__peek(entry_addr + 48) == 1) {
+                vga_print("/\n")
+            } else {
+                size: int = __peek(entry_addr + 36)
+                vga_print("  (")
+                vga_print_dec(size)
+                vga_print(" bytes)\n")
             }
-            size: int = __peek(entry_addr + 36)
-            vga_print("  (")
-            vga_print_dec(size)
-            vga_print(" bytes)\n")
         }
         slot += 1
     }
     if (not any_found) {
         vga_print("  (empty)\n")
     }
+}
+
+# Write data capacity, allocated data sectors, and regular file count to
+# a three-word kernel buffer. This is used by the ring-3 `df` command.
+func fs_disk_stats(stats: int) -> bool {
+    g_fs_io_error = false
+    if (stats == 0 or not fs_ensure_mounted()) { return false }
+    capacity: int = g_fs_bitmap_start - FS_DATA_START
+    if (capacity <= 0) { return false }
+    used_sectors: int = 0
+    file_count: int = 0
+    slot: int = 0
+    while (slot < FS_MAX_FILES) {
+        table_sector: int = 1 + slot / 8
+        offset: int = (slot % 8) * 64
+        if (offset == 0) {
+            ata_read_sector(table_sector, g_fs_table_buf)
+            if (g_ata_status == 0) {
+                g_fs_io_error = true
+                return false
+            }
+        }
+        entry: int = g_fs_table_buf + offset
+        if (__peek(entry + 40) == 1 and __peek(entry + 48) == 0) {
+            size: int = __peek(entry + 36)
+            allocated: int = __peek(entry + 44)
+            if (size < 0 or size > 0x7FFFFE00) {
+                g_fs_io_error = true
+                return false
+            }
+            required: int = (size + 511) / 512
+            if (required == 0) { required = 1 }
+            if (allocated == 0) { allocated = required }
+            if (allocated < required or allocated > capacity - used_sectors) {
+                g_fs_io_error = true
+                return false
+            }
+            used_sectors += allocated
+            file_count += 1
+        }
+        slot += 1
+    }
+    __poke(stats, capacity)
+    __poke(stats + 4, used_sectors)
+    __poke(stats + 8, file_count)
+    return true
+}
+
+# Return allocated disk bytes below a file or directory path, or -1 when
+# the path is missing or the directory table cannot be read.
+func fs_usage_bytes(path: int) -> int {
+    g_fs_io_error = false
+    if (not fs_ensure_mounted() or not fs_find(path)) { return -1 }
+    if (not g_fs_found_is_dir) { return g_fs_found_alloc_sectors * 512 }
+    total_bytes: int = 0
+    slot: int = 0
+    while (slot < FS_MAX_FILES) {
+        table_sector: int = 1 + slot / 8
+        offset: int = (slot % 8) * 64
+        if (offset == 0) {
+            ata_read_sector(table_sector, g_fs_table_buf)
+            if (g_ata_status == 0) {
+                g_fs_io_error = true
+                return -1
+            }
+        }
+        entry: int = g_fs_table_buf + offset
+        if (__peek(entry + 40) == 1 and __peek(entry + 48) == 0 and
+            fs_entry_is_below_directory(entry, path)) {
+            size: int = __peek(entry + 36)
+            allocated: int = __peek(entry + 44)
+            if (size < 0 or size > 0x7FFFFE00 or allocated < 0) {
+                g_fs_io_error = true
+                return -1
+            }
+            if (allocated == 0) {
+                allocated = (size + 511) / 512
+                if (allocated == 0) { allocated = 1 }
+            }
+            if (allocated > (0x7FFFFE00 - total_bytes) / 512) {
+                g_fs_io_error = true
+                return -1
+            }
+            total_bytes += allocated * 512
+        }
+        slot += 1
+    }
+    return total_bytes
+}
+
+# Return 1 for a regular file, 2 for a directory, or -1 on failure.
+func fs_path_type(path: int) -> int {
+    g_fs_io_error = false
+    if (not fs_ensure_mounted() or not fs_find(path)) { return -1 }
+    if (g_fs_found_is_dir) { return 2 }
+    return 1
 }

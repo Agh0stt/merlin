@@ -4,21 +4,49 @@
 # g_vga_row/g_vga_col/g_vga_attr are reset explicitly by vga_clear(),
 # which must be called once before any other vga_* function.
 
+import "graphics"
+
 g_vga_row: int = 0
 g_vga_col: int = 0
 g_vga_attr: int = 0
+g_serial_ready: bool = false
+
+func serial_init() -> void {
+    g_serial_ready = false
+    __outb(0x3F9, 0)
+    __outb(0x3FB, 0x80)
+    __outb(0x3F8, 1)
+    __outb(0x3F9, 0)
+    __outb(0x3FB, 3)
+    __outb(0x3FA, 0xC7)
+    __outb(0x3FC, 0x0B)
+    g_serial_ready = true
+}
+
+func serial_putc(value: int) -> void {
+    if (not g_serial_ready) { return }
+    timeout: int = 100000
+    while ((__inb(0x3FD) & 0x20) == 0 and timeout > 0) {
+        timeout -= 1
+    }
+    if (timeout > 0) { __outb(0x3F8, value) }
+}
 
 func vga_set_color(attr: int) -> void {
     g_vga_attr = attr
 }
 
 func vga_clear() -> void {
-    cell: int = 0xB8000
-    end: int = 0xB8000 + 80 * 25 * 2
-    while (cell < end) {
-        __pokeb(cell, 0x20)
-        __pokeb(cell + 1, 0x0F)
-        cell += 2
+    if (g_graphics_console_active) {
+        graphics_console_clear(0x0F)
+    } else {
+        cell: int = 0xB8000
+        end: int = 0xB8000 + 80 * 25 * 2
+        while (cell < end) {
+            __pokeb(cell, 0x20)
+            __pokeb(cell + 1, 0x0F)
+            cell += 2
+        }
     }
     g_vga_row = 0
     g_vga_col = 0
@@ -26,6 +54,11 @@ func vga_clear() -> void {
 }
 
 func vga_scroll() -> void {
+    if (g_graphics_console_active) {
+        graphics_console_scroll()
+        g_vga_row = 24
+        return
+    }
     row_bytes: int = 80 * 2
     src: int = 0xB8000 + row_bytes
     dst: int = 0xB8000
@@ -52,14 +85,20 @@ func vga_newline() -> void {
 }
 
 func vga_putc(c: int) -> void {
+    if (c == 10) { serial_putc(13) }
+    serial_putc(c)
     if (c == 10) {
         vga_newline()
         return
     }
     offset: int = (g_vga_row * 80 + g_vga_col) * 2
     cell: int = 0xB8000 + offset
-    __pokeb(cell, c)
-    __pokeb(cell + 1, g_vga_attr)
+    if (g_graphics_console_active) {
+        graphics_console_putc(c, g_vga_row, g_vga_col, g_vga_attr)
+    } else {
+        __pokeb(cell, c)
+        __pokeb(cell + 1, g_vga_attr)
+    }
     g_vga_col += 1
     if (g_vga_col >= 80) {
         vga_newline()
@@ -77,8 +116,15 @@ func vga_backspace() -> void {
     g_vga_col -= 1
     offset: int = (g_vga_row * 80 + g_vga_col) * 2
     cell: int = 0xB8000 + offset
-    __pokeb(cell, 0x20)
-    __pokeb(cell + 1, g_vga_attr)
+    if (g_graphics_console_active) {
+        graphics_console_putc(32, g_vga_row, g_vga_col, g_vga_attr)
+    } else {
+        __pokeb(cell, 0x20)
+        __pokeb(cell + 1, g_vga_attr)
+    }
+    serial_putc(8)
+    serial_putc(32)
+    serial_putc(8)
 }
 
 func vga_print(s: int) -> void {
@@ -116,22 +162,20 @@ func vga_print_dec(n: int) -> void {
         return
     }
     neg: bool = false
-    v: int = n
-    if (v < 0) {
+    if (n < 0) {
         neg = true
-        v = 0 - v
+        vga_putc(45)
     }
-    buf: [int] = [0,0,0,0,0,0,0,0,0,0,0,0]
-    len: int = 0
-    while (v > 0) {
-        buf[len] = v % 10
-        v = v / 10
-        len += 1
-    }
-    if (neg) { vga_putc(45) }
-    i: int = len - 1
-    while (i >= 0) {
-        vga_putc(48 + buf[i])
-        i -= 1
+    divisor: int = 1000000000
+    started: bool = false
+    while (divisor > 0) {
+        digit: int = n / divisor
+        if (digit != 0 or started or divisor == 1) {
+            started = true
+            if (neg) { digit = 0 - digit }
+            vga_putc(48 + digit)
+        }
+        n = n % divisor
+        divisor = divisor / 10
     }
 }

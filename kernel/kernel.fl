@@ -11,15 +11,32 @@ import "vga"
 import "interrupts"
 import "pic"
 import "keyboard"
+import "mouse"
 import "pmm"
 import "vmm"
+import "graphics"
 import "fs"
 import "pci"
+import "net"
 import "syscall"
 import "shell"
+import "tasking"
+
+# These routines are implemented in the boot assembly files.
+extern func ata_identify(buffer: int) -> void
+extern func ata_read_sector(lba: int, buffer: int) -> void
+extern func ata_write_sector(lba: int, buffer: int) -> void
+extern func invlpg(address: int) -> void
+extern func get_user_shell_blob_info() -> void
+extern func gdt_init() -> void
+extern func idt_init() -> void
+extern func tss_init() -> void
+extern func idt_set_syscall_gate() -> void
+extern func paging_init() -> void
 
 func main(mb_magic: int, mb_info: int) -> void {
     kheap_init()
+    serial_init()
     vga_clear()
     interrupts_init()
     keyboard_init()
@@ -28,6 +45,7 @@ func main(mb_magic: int, mb_info: int) -> void {
     vga_print("MerlinOS\n")
     vga_set_color(0x07)
     vga_print("Kestrel kernel -- stage 8\n\n")
+    vga_print("[ok] COM1 serial logging enabled\n")
 
     vga_set_color(0x0A)
     vga_print("[ok] VGA text driver\n")
@@ -100,6 +118,12 @@ func main(mb_magic: int, mb_info: int) -> void {
     }
 
     highest: int = pmm_init(mb_info)
+    if (highest < 0) {
+        vga_set_color(0x0C)
+        vga_print("[!!] PMM initialisation failed\n")
+        __cli()
+        while (true) { __hlt() }
+    }
     vga_set_color(0x0A)
     if (highest == 0) {
         vga_set_color(0x0E)
@@ -121,14 +145,40 @@ func main(mb_magic: int, mb_info: int) -> void {
     # this point -- see vmm.fl). Only then is it safe to let
     # pmm_alloc_frame() hand out anything past 16 MiB.
     true_highest: int = g_pmm_total_pages * 4096
+    identity_map_ok: bool = true
     if (true_highest > 0x01000000) {
-        vmm_identity_map_region(0x01000000, true_highest - 0x01000000)
-        g_pmm_map_limit_pages = g_pmm_total_pages
-        vga_print("[ok] VMM extended identity map to ")
-        vga_print_dec(true_highest / 1024 / 1024)
-        vga_print(" MiB, ")
-        vga_print_dec(g_pmm_map_limit_pages)
-        vga_print(" pages now allocatable\n")
+        identity_map_ok = vmm_identity_map_region(0x01000000, true_highest - 0x01000000)
+        if (identity_map_ok) {
+            g_pmm_map_limit_pages = g_pmm_total_pages
+            vga_print("[ok] VMM extended identity map to ")
+            vga_print_dec(true_highest / 1024 / 1024)
+            vga_print(" MiB, ")
+            vga_print_dec(g_pmm_map_limit_pages)
+            vga_print(" pages now allocatable\n")
+            if (pmm_scan_highest(mb_info) > 0x40000000) {
+                vga_print("[ok] RAM above 1 GiB ignored by MerlinOS\n")
+            }
+        } else {
+            vga_set_color(0x0E)
+            vga_print("[!!] VMM map extension ran out of page-table frames; allocations remain below 16 MiB\n")
+            vga_set_color(0x0A)
+        }
+    }
+
+    if (net_init()) {
+        vga_set_color(0x0A)
+        vga_print("[ok] RTL8139 network adapter initialised\n")
+        if (net_dhcp_auto()) {
+            vga_print("[ok] automatic DHCP configuration complete\n")
+        } else {
+            vga_set_color(0x0E)
+            vga_print("[--] automatic DHCP failed; run dhcp to retry\n")
+            vga_set_color(0x0A)
+        }
+    } else {
+        vga_set_color(0x0E)
+        vga_print("[--] RTL8139 network adapter not found or unavailable\n")
+        vga_set_color(0x0A)
     }
 
     # sanity check: alloc a couple of frames, confirm they're distinct
@@ -141,14 +191,20 @@ func main(mb_magic: int, mb_info: int) -> void {
     vga_print(", ")
     vga_print_hex(f2)
     vga_print("\n")
-    pmm_free_frame(f1)
+    if (f1 >= 0) {
+        pmm_free_frame(f1)
+    } else {
+        vga_set_color(0x0E)
+        vga_print("[!!] PMM frame sanity check could not allocate a frame\n")
+        vga_set_color(0x0F)
+    }
 
     # prove the extended mapping is real, not just "trust me" -- test
     # a specific address well above the old 16 MiB ceiling directly.
     # (pmm_alloc_frame() is first-fit from page 0, so with this much
     # free low memory it would essentially never wander up here on
     # its own to exercise this path.)
-    if (true_highest > 0x02100000) {
+    if (identity_map_ok and true_highest > 0x02100000) {
         probe: int = 0x02000000   # 32 MiB
         __poke(probe, 0xDEADBEEF)
         readback: int = __peek(probe)
@@ -159,20 +215,90 @@ func main(mb_magic: int, mb_info: int) -> void {
         vga_print("\n")
     }
 
+    if (not task_process_init()) {
+        vga_set_color(0x0C)
+        vga_print("[!!] process table allocation failed\n")
+        __cli()
+        while (true) { __hlt() }
+    }
+
+    if (graphics_init(mb_magic, mb_info)) {
+        vga_clear()
+        vga_set_color(0x0A)
+        vga_print("[ok] 1024x768 MerlinOS graphical desktop ready\n")
+        if (mouse_init()) {
+            vga_print("[ok] PS/2 mouse enabled\n")
+        } else {
+            vga_set_color(0x0E)
+            vga_print("[--] PS/2 mouse unavailable; keyboard controls remain active\n")
+        }
+        if (g_net_ip != 0) {
+            vga_print("[ok] network configured automatically by DHCP\n")
+        } elif (g_net_ready) {
+            vga_set_color(0x0E)
+            vga_print("[--] network ready; run dhcp to retry configuration\n")
+            vga_set_color(0x0A)
+        } else {
+            vga_set_color(0x0E)
+            vga_print("[--] RTL8139 network adapter unavailable\n")
+            vga_set_color(0x0A)
+        }
+        vga_set_color(0x0F)
+    } else {
+        vga_set_color(0x0E)
+        vga_print("[--] framebuffer unavailable; VGA text fallback active\n")
+        vga_print("[--] framebuffer init stage=")
+        vga_print_dec(g_graphics_error_stage)
+        vga_print("\n")
+        if (mb_info > 0) {
+            vga_print("[--] Multiboot flags=")
+            vga_print_hex(__peek(mb_info))
+            vga_print(" framebuffer=")
+            vga_print_hex(__peek(mb_info + 88))
+            vga_print(" high=")
+            vga_print_hex(__peek(mb_info + 92))
+            vga_print(" pitch=")
+            vga_print_dec(__peek(mb_info + 96))
+            vga_print(" size=")
+            vga_print_dec(__peek(mb_info + 100))
+            vga_putc(120)
+            vga_print_dec(__peek(mb_info + 104))
+            vga_print(" bpp=")
+            vga_print_dec(__peekb(mb_info + 108))
+            vga_print(" type=")
+            vga_print_dec(__peekb(mb_info + 109))
+            vga_print(" rgb=")
+            vga_print_dec(__peekb(mb_info + 112))
+            vga_putc(47)
+            vga_print_dec(__peekb(mb_info + 114))
+            vga_putc(47)
+            vga_print_dec(__peekb(mb_info + 116))
+            vga_print(" masks=")
+            vga_print_dec(__peekb(mb_info + 113))
+            vga_putc(47)
+            vga_print_dec(__peekb(mb_info + 115))
+            vga_putc(47)
+            vga_print_dec(__peekb(mb_info + 117))
+            vga_print("\n")
+        }
+        vga_set_color(0x0F)
+    }
+
     vga_set_color(0x0A)
-    vga_print("[ok] scheduler + shell starting\n")
+    vga_print("[ok] creating the ring-3 shell process\n")
     shell_init()
 
     vga_set_color(0x08)
     vga_print("\n")
     vga_set_color(0x0F)
 
-    # main() is task 0 from here on -- an idle loop that yields to the
-    # shell whenever it has nothing else to do, and hlts between
-    # yields so the CPU actually sleeps rather than spinning while
-    # waiting for the next keystroke or timer tick.
+    # The boot context becomes PID 0, the scheduler's idle task. Its
+    # identity-mapped stack remains valid in every process directory.
+    task_start_scheduler()
     while (true) {
-        yield()
-        __hlt()
+        syscall_desktop_service()
+        graphics_service()
+        task_schedule()
+        task_idle_halt()
     }
 }

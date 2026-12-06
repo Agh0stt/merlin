@@ -1,0 +1,5 @@
+# ERROR: use `generic` for a parameter
+func f(a: auto) -> void {
+}
+func main() -> void {
+}

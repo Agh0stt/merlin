@@ -1,0 +1,2 @@
+# Stable graphics import used by kernel modules.
+import "gfx/core"

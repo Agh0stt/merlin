@@ -3,5 +3,6 @@
 kernel/kernel.s
 kestrel.elf
 merlinos.iso
+*.img
 iso/
 falcon/falconc

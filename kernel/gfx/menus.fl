@@ -1,0 +1,157 @@
+# Start menu, desktop context menu, and About dialog.
+
+func graphics_draw_start_menu() -> void {
+    menu_x: int = 12
+    menu_h: int = 300
+    menu_y: int = g_graphics_height - g_graphics_taskbar_height - menu_h
+    graphics_theme_draw_menu_panel(menu_x, menu_y, 330, menu_h)
+    graphics_draw_logo(menu_x + 18, menu_y + 18)
+    graphics_draw_text_literal(menu_x + 48, menu_y + 13,
+        0x2E333C, 0xF5F6F8, "MerlinOS")
+    graphics_draw_text_literal(menu_x + 18, menu_y + 42,
+        0x686E79, 0xF5F6F8, "Quick launch")
+    graphics_fill_rect(menu_x + 16, menu_y + 70, 298, 1, 0xD5D6DE)
+
+    row: int = 0
+    while (row < 5) {
+        item_y: int = menu_y + 78 + row * 36
+        row_background: int = 0xF1F0F4
+        if (row == g_graphics_start_selection) {
+            graphics_fill_round_rect(menu_x + 10, item_y, 310, 32,
+                4, 0xDCE7F7, 15)
+            row_background = 0xDFE9F7
+        }
+        icon_kind: int = row
+        if (icon_kind > 3) { icon_kind = 3 }
+        if (row == 0) { icon_kind = 1 }
+        if (row == 1) { icon_kind = 0 }
+        graphics_draw_icon(icon_kind, menu_x + 15, item_y + 3,
+            26, 0x7873B2)
+        if (row == 0) {
+            graphics_draw_text_literal(menu_x + 54, item_y + 6,
+                0x2E333C, row_background, "Terminal")
+        } elif (row == 1) {
+            graphics_draw_text_literal(menu_x + 54, item_y + 6,
+                0x2E333C, row_background, "Files")
+        } elif (row == 2) {
+            graphics_draw_text_literal(menu_x + 54, item_y + 6,
+                0x2E333C, row_background, "Notepad")
+        } elif (row == 3) {
+            graphics_draw_text_literal(menu_x + 54, item_y + 6,
+                0x2E333C, row_background, "Processes")
+        } else {
+            graphics_draw_text_literal(menu_x + 54, item_y + 6,
+                0x2E333C, row_background, "About MerlinOS")
+        }
+        row += 1
+    }
+    graphics_fill_rect(menu_x + 16, menu_y + menu_h - 36, 298, 1, 0xD5D6DE)
+    graphics_draw_text_literal(menu_x + 18, menu_y + menu_h - 27,
+        0x686E79, 0xF5F6F8, "click / arrows / enter")
+}
+
+func graphics_draw_context_menu() -> void {
+    if (not g_graphics_context_open) { return }
+    menu_x: int = g_graphics_context_x
+    menu_y: int = g_graphics_context_y
+    menu_w: int = 224
+    menu_h: int = 132
+    if (menu_x + menu_w > g_graphics_width) { menu_x = g_graphics_width - menu_w }
+    if (menu_y + menu_h > g_graphics_height - g_graphics_taskbar_height) {
+        menu_y = g_graphics_height - g_graphics_taskbar_height - menu_h
+    }
+    if (menu_x < 4) { menu_x = 4 }
+    if (menu_y < 4) { menu_y = 4 }
+    graphics_theme_draw_menu_panel(menu_x, menu_y, menu_w, menu_h)
+    if (g_graphics_context_icon >= 3 and
+        g_graphics_context_icon - 3 < g_graphics_icon_count) {
+        icon_index: int = g_graphics_context_icon - 3
+        icon_path: int = g_graphics_icon_paths + icon_index * 32
+        name_start: int = 0
+        name_len: int = 0
+        while (__peekb(icon_path + name_len) != 0 and name_len < 31) {
+            if (__peekb(icon_path + name_len) == 47) { name_start = name_len + 1 }
+            name_len += 1
+        }
+        title_len: int = name_len - name_start
+        if (title_len > 17) { title_len = 17 }
+        if (title_len > 0) {
+            graphics_draw_text_bytes_on(menu_x + 14, menu_y + 9,
+                0x73798A, 0xF5F6FA, icon_path + name_start, title_len)
+        } else {
+            graphics_draw_text_literal(menu_x + 14, menu_y + 9,
+                0x73798A, 0xF5F6FA, "Program")
+        }
+        graphics_fill_rect(menu_x + 12, menu_y + 34, menu_w - 24, 1, 0xD8DAE2)
+        graphics_draw_text_literal(menu_x + 14, menu_y + 43,
+            0x252B3B, 0xF5F6FA, "Run")
+        graphics_draw_text_literal(menu_x + 14, menu_y + 71,
+            0x252B3B, 0xF5F6FA, "Remove from desktop")
+        if (graphics_desktop_icon_can_uninstall(icon_index)) {
+            graphics_draw_text_literal(menu_x + 14, menu_y + 99,
+                0x252B3B, 0xF5F6FA, "Uninstall program")
+        } else {
+            graphics_draw_text_literal(menu_x + 14, menu_y + 99,
+                0xA0A4AE, 0xF5F6FA, "Uninstall program")
+        }
+        return
+    } elif (g_graphics_context_icon >= 0) {
+        if (g_graphics_context_icon == 0) {
+            graphics_draw_text_literal(menu_x + 14, menu_y + 9,
+                0x73798A, 0xF5F6FA, "Files")
+        } elif (g_graphics_context_icon == 1) {
+            graphics_draw_text_literal(menu_x + 14, menu_y + 9,
+                0x73798A, 0xF5F6FA, "Terminal")
+        } else {
+            graphics_draw_text_literal(menu_x + 14, menu_y + 9,
+                0x73798A, 0xF5F6FA, "Network")
+        }
+        graphics_fill_rect(menu_x + 12, menu_y + 34, menu_w - 24, 1, 0xD8DAE2)
+        graphics_draw_text_literal(menu_x + 14, menu_y + 43,
+            0x252B3B, 0xF5F6FA, "Run")
+        graphics_draw_text_literal(menu_x + 14, menu_y + 71,
+            0xA0A4AE, 0xF5F6FA, "System shortcut")
+        graphics_draw_text_literal(menu_x + 14, menu_y + 99,
+            0xA0A4AE, 0xF5F6FA, "Cannot uninstall")
+        return
+    }
+    graphics_draw_text_literal(menu_x + 14, menu_y + 9,
+        0x73798A, 0xF5F6FA, "Desktop")
+    graphics_fill_rect(menu_x + 12, menu_y + 34, menu_w - 24, 1, 0xD8DAE2)
+    graphics_draw_text_literal(menu_x + 14, menu_y + 43,
+        0x252B3B, 0xF5F6FA, "Change wallpaper")
+    graphics_draw_text_literal(menu_x + 14, menu_y + 71,
+        0x252B3B, 0xF5F6FA, "Change theme")
+    graphics_draw_text_literal(menu_x + 14, menu_y + 99,
+        0x252B3B, 0xF5F6FA, "Add new icon")
+}
+
+func graphics_draw_about_dialog() -> void {
+    dialog_w: int = 470
+    dialog_h: int = 236
+    x: int = (g_graphics_width - dialog_w) / 2
+    y: int = (g_graphics_height - dialog_h) / 2
+    graphics_draw_shadow(x, y, dialog_w, dialog_h)
+    graphics_fill_round_rect(x, y, dialog_w, dialog_h, 5,
+        g_gfx_window_frame, 15)
+    graphics_fill_round_rect(x + 1, y + 1, dialog_w - 2, dialog_h - 2,
+        4, 0xF4F3F6, 15)
+    graphics_theme_draw_window_titlebar(x + 1, y + 1,
+        dialog_w - 2, true)
+    graphics_fill_rect(x + 1, y + g_graphics_window_titlebar_height,
+        dialog_w - 2, 1, g_gfx_window_frame)
+    graphics_draw_text_literal(x + 14, y + 2, g_gfx_window_title_text,
+        g_gfx_window_title_active, "About MerlinOS")
+    graphics_draw_logo(x + 22, y + 72)
+    graphics_draw_text_literal(x + 68, y + 70, 0x303640,
+        0xF4F5F7, "MerlinOS / Kestrel")
+    graphics_draw_text_literal(x + 68, y + 101, 0x5C626D,
+        0xF4F5F7, "A small operating system built in Falcon.")
+    graphics_draw_text_literal(x + 68, y + 131, 0x5C626D,
+        0xF4F5F7, "Shell and programs run in ring 3.")
+    graphics_fill_rect(x + dialog_w - 146, y + dialog_h - 48,
+        124, 32, 0xE0E5EF)
+    graphics_draw_text_literal(x + dialog_w - 128, y + dialog_h - 42,
+        0x303640, 0xE0E5EF, "Close  Enter")
+}
+

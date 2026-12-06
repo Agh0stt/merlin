@@ -1,0 +1,635 @@
+# Minimal polled RTL8139 + Ethernet/ARP/IPv4 ICMP/UDP-DHCP networking.
+# DMA buffers live in the identity-mapped kernel heap. No NIC IRQ is used.
+
+import "kmalloc"
+import "pci"
+import "interrupts"
+
+extern func net_io_in8(port: int) -> int
+extern func net_io_in16(port: int) -> int
+extern func net_io_in32(port: int) -> int
+extern func net_io_out8(port: int, value: int) -> void
+extern func net_io_out16(port: int, value: int) -> void
+extern func net_io_out32(port: int, value: int) -> void
+
+g_net_ready: bool = false
+g_net_io: int = 0
+g_net_rx_alloc: int = 0
+g_net_rx: int = 0
+g_net_tx_alloc: int = 0
+g_net_tx: int = 0
+g_net_tx_desc: int = 0
+g_net_frame: int = 0
+g_net_proto: int = 0
+g_net_mac: int = 0
+g_net_broadcast_mac: int = 0
+g_net_arp_mac: int = 0
+g_net_rx_pos: int = 0
+g_net_ip: int = 0
+g_net_mask: int = 0
+g_net_gateway: int = 0
+g_net_dns: int = 0
+g_net_arp_ip: int = 0
+g_net_ip_id: int = 0
+g_net_dhcp_xid: int = 0
+g_net_dhcp_state: int = 0
+g_net_dhcp_offer_ip: int = 0
+g_net_dhcp_server: int = 0
+g_net_dhcp_mask: int = 0
+g_net_dhcp_gateway: int = 0
+g_net_dhcp_dns: int = 0
+g_net_ping_target: int = 0
+g_net_ping_sequence: int = 0
+g_net_ping_reply: bool = false
+g_net_ping_reply_bytes: int = 0
+g_net_ping_reply_ttl: int = 0
+g_net_ping_reply_ticks: int = 0
+g_net_ping_start_ticks: int = 0
+
+func net_read_be16(ptr: int) -> int {
+    return (__peekb(ptr) << 8) | __peekb(ptr + 1)
+}
+
+func net_read_be32(ptr: int) -> int {
+    return (__peekb(ptr) << 24) | (__peekb(ptr + 1) << 16) |
+        (__peekb(ptr + 2) << 8) | __peekb(ptr + 3)
+}
+
+func net_write_be16(ptr: int, value: int) -> void {
+    __pokeb(ptr, (value >> 8) & 255)
+    __pokeb(ptr + 1, value & 255)
+}
+
+func net_write_be32(ptr: int, value: int) -> void {
+    __pokeb(ptr, (value >> 24) & 255)
+    __pokeb(ptr + 1, (value >> 16) & 255)
+    __pokeb(ptr + 2, (value >> 8) & 255)
+    __pokeb(ptr + 3, value & 255)
+}
+
+func net_copy_bytes(destination: int, source: int, count: int) -> void {
+    i: int = 0
+    while (i < count) {
+        __pokeb(destination + i, __peekb(source + i))
+        i += 1
+    }
+}
+
+func net_zero_bytes(destination: int, count: int) -> void {
+    i: int = 0
+    while (i < count) {
+        __pokeb(destination + i, 0)
+        i += 1
+    }
+}
+
+func net_checksum(data: int, length: int) -> int {
+    sum: int = 0
+    i: int = 0
+    while (i + 1 < length) {
+        sum += (__peekb(data + i) << 8) | __peekb(data + i + 1)
+        i += 2
+    }
+    if (i < length) { sum += __peekb(data + i) << 8 }
+    while ((sum >> 16) != 0) {
+        sum = (sum & 0xFFFF) + (sum >> 16)
+    }
+    return (~sum) & 0xFFFF
+}
+
+func net_send_raw(destination_mac: int, ether_type: int, payload: int, length: int) -> bool {
+    if (not g_net_ready or destination_mac == 0 or payload == 0 or length < 0 or length > 1500) {
+        return false
+    }
+    net_copy_bytes(g_net_tx, destination_mac, 6)
+    net_copy_bytes(g_net_tx + 6, g_net_mac, 6)
+    net_write_be16(g_net_tx + 12, ether_type)
+    net_copy_bytes(g_net_tx + 14, payload, length)
+    frame_length: int = length + 14
+    if (frame_length < 60) {
+        net_zero_bytes(g_net_tx + frame_length, 60 - frame_length)
+        frame_length = 60
+    }
+    # Rotate through the RTL8139's four transmit descriptors. Some devices
+    # and emulators do not reliably restart a completed descriptor in place.
+    tx_desc: int = g_net_tx_desc
+    tx_status_reg: int = g_net_io + 0x10 + tx_desc * 4
+    net_io_out32(g_net_io + 0x20 + tx_desc * 4, g_net_tx)
+    net_io_out32(tx_status_reg, frame_length)
+    spins: int = 0
+    while (spins < 300000) {
+        status: int = net_io_in32(tx_status_reg)
+        if ((status & 0x8000) != 0) {
+            g_net_tx_desc = (tx_desc + 1) & 3
+            return true
+        }
+        if ((status & 0x40000000) != 0) {
+            g_net_tx_desc = (tx_desc + 1) & 3
+            return false
+        }
+        spins += 1
+    }
+    g_net_tx_desc = (tx_desc + 1) & 3
+    return false
+}
+
+func net_send_ipv4(destination_mac: int, destination_ip: int, protocol: int,
+    payload: int, payload_length: int, source_ip: int) -> bool {
+    if (payload_length < 0 or payload_length > 1460) { return false }
+    ip: int = g_net_tx + 14
+    net_zero_bytes(ip, 20)
+    __pokeb(ip, 0x45)
+    net_write_be16(ip + 2, payload_length + 20)
+    net_write_be16(ip + 4, g_net_ip_id)
+    g_net_ip_id += 1
+    __pokeb(ip + 8, 64)
+    __pokeb(ip + 9, protocol)
+    net_write_be32(ip + 12, source_ip)
+    net_write_be32(ip + 16, destination_ip)
+    net_write_be16(ip + 10, net_checksum(ip, 20))
+    net_copy_bytes(ip + 20, payload, payload_length)
+    return net_send_raw(destination_mac, 0x0800, ip, payload_length + 20)
+}
+
+func net_ring_byte(offset: int) -> int {
+    return __peekb(g_net_rx + (offset & 8191))
+}
+
+func net_ring_word(offset: int) -> int {
+    return net_ring_byte(offset) | (net_ring_byte(offset + 1) << 8)
+}
+
+func net_poll_frame() -> int {
+    if (not g_net_ready) { return 0 }
+    cbr: int = net_io_in16(g_net_io + 0x3A) & 8191
+    loops: int = 0
+    while (g_net_rx_pos != cbr and loops < 32) {
+        status: int = net_ring_word(g_net_rx_pos)
+        packet_length: int = net_ring_word(g_net_rx_pos + 2)
+        if (packet_length < 4 or packet_length > 1522) {
+            g_net_rx_pos = cbr
+            net_io_out16(g_net_io + 0x38, (g_net_rx_pos - 16) & 0xFFFF)
+            return 0
+        }
+        frame_length: int = packet_length - 4 # the receive length includes CRC
+        if ((status & 1) != 0 and frame_length <= 1518) {
+            i: int = 0
+            while (i < frame_length) {
+                __pokeb(g_net_frame + i, net_ring_byte(g_net_rx_pos + 4 + i))
+                i += 1
+            }
+            g_net_rx_pos = (g_net_rx_pos + packet_length + 4 + 3) & ~3
+            g_net_rx_pos = g_net_rx_pos & 8191
+            net_io_out16(g_net_io + 0x38, (g_net_rx_pos - 16) & 0xFFFF)
+            return frame_length
+        }
+        g_net_rx_pos = (g_net_rx_pos + packet_length + 4 + 3) & ~3
+        g_net_rx_pos = g_net_rx_pos & 8191
+        net_io_out16(g_net_io + 0x38, (g_net_rx_pos - 16) & 0xFFFF)
+        loops += 1
+    }
+    return 0
+}
+
+func net_arp_reply(frame: int) -> void {
+    if (g_net_proto == 0 or g_net_ip == 0) { return }
+    net_zero_bytes(g_net_proto, 28)
+    net_write_be16(g_net_proto, 1)
+    net_write_be16(g_net_proto + 2, 0x0800)
+    __pokeb(g_net_proto + 4, 6)
+    __pokeb(g_net_proto + 5, 4)
+    net_write_be16(g_net_proto + 6, 2)
+    net_copy_bytes(g_net_proto + 8, g_net_mac, 6)
+    net_write_be32(g_net_proto + 14, g_net_ip)
+    net_copy_bytes(g_net_proto + 18, frame + 22, 6)
+    net_write_be32(g_net_proto + 24, net_read_be32(frame + 28))
+    net_send_raw(frame + 6, 0x0806, g_net_proto, 28)
+}
+
+func net_handle_dhcp(payload: int, length: int) -> void {
+    if (length < 240 or net_read_be32(payload + 4) != g_net_dhcp_xid or
+        net_read_be32(payload + 236) != 0x63825363) { return }
+    i: int = 0
+    while (i < 6) {
+        if (__peekb(payload + 28 + i) != __peekb(g_net_mac + i)) { return }
+        i += 1
+    }
+    message_type: int = 0
+    yiaddr: int = net_read_be32(payload + 16)
+    mask: int = 0
+    router: int = 0
+    dns: int = 0
+    server: int = 0
+    pos: int = 240
+    while (pos < length) {
+        option: int = __peekb(payload + pos)
+        pos += 1
+        if (option == 255) { break }
+        if (option == 0) { continue }
+        if (pos >= length) { break }
+        option_length: int = __peekb(payload + pos)
+        pos += 1
+        if (option_length > length - pos) { break }
+        if (option == 53 and option_length == 1) {
+            message_type = __peekb(payload + pos)
+        } elif (option == 1 and option_length >= 4) {
+            mask = net_read_be32(payload + pos)
+        } elif (option == 3 and option_length >= 4) {
+            router = net_read_be32(payload + pos)
+        } elif (option == 6 and option_length >= 4) {
+            dns = net_read_be32(payload + pos)
+        } elif (option == 54 and option_length >= 4) {
+            server = net_read_be32(payload + pos)
+        }
+        pos += option_length
+    }
+    if (message_type == 2 and g_net_dhcp_state == 1 and yiaddr != 0) {
+        g_net_dhcp_offer_ip = yiaddr
+        g_net_dhcp_server = server
+        g_net_dhcp_mask = mask
+        g_net_dhcp_gateway = router
+        g_net_dhcp_dns = dns
+        g_net_dhcp_state = 2
+    } elif (message_type == 5 and g_net_dhcp_state == 3 and yiaddr != 0) {
+        g_net_ip = yiaddr
+        g_net_mask = mask
+        if (g_net_mask == 0) { g_net_mask = g_net_dhcp_mask }
+        if (g_net_mask == 0) { g_net_mask = 0xFFFFFF00 }
+        g_net_gateway = router
+        if (g_net_gateway == 0) { g_net_gateway = g_net_dhcp_gateway }
+        g_net_dns = dns
+        if (g_net_dns == 0) { g_net_dns = g_net_dhcp_dns }
+        g_net_dhcp_state = 5
+    }
+}
+
+func net_handle_ipv4(frame: int, frame_length: int) -> void {
+    if (frame_length < 34) { return }
+    ip: int = frame + 14
+    version_ihl: int = __peekb(ip)
+    if ((version_ihl >> 4) != 4) { return }
+    ihl: int = (version_ihl & 15) * 4
+    total_length: int = net_read_be16(ip + 2)
+    if (ihl < 20 or total_length < ihl or total_length > frame_length - 14) { return }
+    protocol: int = __peekb(ip + 9)
+    source_ip: int = net_read_be32(ip + 12)
+    destination_ip: int = net_read_be32(ip + 16)
+    if (protocol == 17 and total_length >= ihl + 8) {
+        udp: int = ip + ihl
+        udp_length: int = net_read_be16(udp + 4)
+        if (udp_length >= 8 and udp_length <= total_length - ihl and
+            net_read_be16(udp + 2) == 68) {
+            net_handle_dhcp(udp + 8, udp_length - 8)
+        }
+    } elif (protocol == 1 and total_length >= ihl + 8) {
+        icmp: int = ip + ihl
+        icmp_length: int = total_length - ihl
+        icmp_type: int = __peekb(icmp)
+        if (icmp_type == 0 and __peekb(icmp + 1) == 0 and
+            net_read_be16(icmp + 4) == 0x4D52 and
+            net_read_be16(icmp + 6) == g_net_ping_sequence and
+            source_ip == g_net_ping_target) {
+            g_net_ping_reply = true
+            g_net_ping_reply_bytes = icmp_length
+            g_net_ping_reply_ttl = __peekb(ip + 8)
+            g_net_ping_reply_ticks = interrupt_ticks() - g_net_ping_start_ticks
+        } elif (icmp_type == 8 and __peekb(icmp + 1) == 0 and destination_ip == g_net_ip) {
+            __pokeb(icmp, 0)
+            net_write_be16(icmp + 2, 0)
+            net_write_be16(icmp + 2, net_checksum(icmp, icmp_length))
+            net_send_ipv4(frame + 6, source_ip, 1, icmp, icmp_length, g_net_ip)
+        }
+    }
+}
+
+func net_handle_frame() -> void {
+    frame_length: int = net_poll_frame()
+    if (frame_length < 14) { return }
+    ether_type: int = net_read_be16(g_net_frame + 12)
+    if (ether_type == 0x0806 and frame_length >= 42) {
+        arp: int = g_net_frame + 14
+        if (net_read_be16(arp) == 1 and net_read_be16(arp + 2) == 0x0800 and
+            __peekb(arp + 4) == 6 and __peekb(arp + 5) == 4) {
+            sender_ip: int = net_read_be32(arp + 14)
+            if (sender_ip != 0) {
+                g_net_arp_ip = sender_ip
+                net_copy_bytes(g_net_arp_mac, arp + 8, 6)
+            }
+            if (net_read_be16(arp + 6) == 1 and net_read_be32(arp + 24) == g_net_ip) {
+                net_arp_reply(g_net_frame)
+            }
+        }
+    } elif (ether_type == 0x0800) {
+        net_handle_ipv4(g_net_frame, frame_length)
+    }
+}
+
+func net_send_arp_request(target_ip: int) -> bool {
+    net_zero_bytes(g_net_proto, 28)
+    net_write_be16(g_net_proto, 1)
+    net_write_be16(g_net_proto + 2, 0x0800)
+    __pokeb(g_net_proto + 4, 6)
+    __pokeb(g_net_proto + 5, 4)
+    net_write_be16(g_net_proto + 6, 1)
+    net_copy_bytes(g_net_proto + 8, g_net_mac, 6)
+    net_write_be32(g_net_proto + 14, g_net_ip)
+    net_write_be32(g_net_proto + 24, target_ip)
+    return net_send_raw(g_net_broadcast_mac, 0x0806, g_net_proto, 28)
+}
+
+func net_resolve_arp(target_ip: int) -> bool {
+    if (g_net_arp_ip == target_ip) { return true }
+    __sti()
+    attempt: int = 0
+    while (attempt < 3) {
+        g_net_arp_ip = 0
+        if (not net_send_arp_request(target_ip)) { return false }
+        start_ticks: int = interrupt_ticks()
+        while ((interrupt_ticks() - start_ticks) < 100 and g_net_arp_ip != target_ip) {
+            net_handle_frame()
+        }
+        if (g_net_arp_ip == target_ip) { return true }
+        attempt += 1
+    }
+    return false
+}
+
+func net_send_udp(destination_mac: int, destination_ip: int, source_ip: int,
+    source_port: int, destination_port: int, data_length: int) -> bool {
+    udp: int = g_net_proto
+    net_write_be16(udp, source_port)
+    net_write_be16(udp + 2, destination_port)
+    net_write_be16(udp + 4, data_length + 8)
+    net_write_be16(udp + 6, 0) # IPv4 permits an omitted UDP checksum.
+    return net_send_ipv4(destination_mac, destination_ip, 17, udp, data_length + 8, source_ip)
+}
+
+func net_send_dhcp(message_type: int, request_ip: int, server_ip: int) -> bool {
+    dhcp: int = g_net_proto + 8
+    net_zero_bytes(dhcp, 320)
+    __pokeb(dhcp, 1)
+    __pokeb(dhcp + 1, 1)
+    __pokeb(dhcp + 2, 6)
+    net_write_be32(dhcp + 4, g_net_dhcp_xid)
+    net_write_be16(dhcp + 10, 0x8000)
+    net_copy_bytes(dhcp + 28, g_net_mac, 6)
+    net_write_be32(dhcp + 236, 0x63825363)
+    pos: int = 240
+    __pokeb(dhcp + pos, 53)
+    __pokeb(dhcp + pos + 1, 1)
+    __pokeb(dhcp + pos + 2, message_type)
+    pos += 3
+    if (message_type == 3) {
+        __pokeb(dhcp + pos, 50)
+        __pokeb(dhcp + pos + 1, 4)
+        net_write_be32(dhcp + pos + 2, request_ip)
+        pos += 6
+        __pokeb(dhcp + pos, 54)
+        __pokeb(dhcp + pos + 1, 4)
+        net_write_be32(dhcp + pos + 2, server_ip)
+        pos += 6
+    }
+    __pokeb(dhcp + pos, 61)
+    __pokeb(dhcp + pos + 1, 7)
+    __pokeb(dhcp + pos + 2, 1)
+    net_copy_bytes(dhcp + pos + 3, g_net_mac, 6)
+    pos += 9
+    __pokeb(dhcp + pos, 55)
+    __pokeb(dhcp + pos + 1, 4)
+    __pokeb(dhcp + pos + 2, 1)
+    __pokeb(dhcp + pos + 3, 3)
+    __pokeb(dhcp + pos + 4, 6)
+    __pokeb(dhcp + pos + 5, 51)
+    pos += 6
+    __pokeb(dhcp + pos, 255)
+    pos += 1
+    return net_send_udp(g_net_broadcast_mac, 0xFFFFFFFF, 0, 68, 67, pos)
+}
+
+func net_dhcp_with_timeout(timeout_ticks: int) -> bool {
+    if (not g_net_ready) { return false }
+    if (timeout_ticks < 1) { return false }
+    g_net_ip = 0
+    g_net_mask = 0
+    g_net_gateway = 0
+    g_net_dns = 0
+    g_net_dhcp_offer_ip = 0
+    g_net_dhcp_server = 0
+    g_net_dhcp_mask = 0
+    g_net_dhcp_gateway = 0
+    g_net_dhcp_dns = 0
+    g_net_dhcp_state = 1
+    g_net_dhcp_xid += 1
+    if (g_net_dhcp_xid == 0) { g_net_dhcp_xid = 0x4D524C31 }
+    # int 0x80 is an interrupt gate and enters with IF clear. Let timer and
+    # device work run while polling so QEMU's user-mode network can answer.
+    __sti()
+    if (not net_send_dhcp(1, 0, 0)) {
+        g_net_dhcp_state = 0
+        return false
+    }
+    start_ticks: int = interrupt_ticks()
+    while ((interrupt_ticks() - start_ticks) < timeout_ticks and g_net_dhcp_state == 1) {
+        net_handle_frame()
+    }
+    if (g_net_dhcp_state != 2) {
+        g_net_dhcp_state = 0
+        return false
+    }
+    g_net_dhcp_state = 3
+    if (not net_send_dhcp(3, g_net_dhcp_offer_ip, g_net_dhcp_server)) {
+        g_net_dhcp_state = 0
+        return false
+    }
+    start_ticks = interrupt_ticks()
+    while ((interrupt_ticks() - start_ticks) < timeout_ticks and g_net_dhcp_state == 3) {
+        net_handle_frame()
+    }
+    if (g_net_dhcp_state != 5) {
+        g_net_dhcp_state = 0
+        return false
+    }
+    return true
+}
+
+func net_dhcp() -> bool {
+    return net_dhcp_with_timeout(500)
+}
+
+func net_dhcp_auto() -> bool {
+    # Bound boot delay if a NIC exists but no DHCP server answers.
+    return net_dhcp_with_timeout(150)
+}
+
+func net_parse_ipv4(text: int) -> int {
+    value: int = 0
+    pos: int = 0
+    part: int = 0
+    digits: int = 0
+    separators: int = 0
+    while (pos < 16 and __peekb(text + pos) != 0) {
+        c: int = __peekb(text + pos)
+        if (c >= 48 and c <= 57) {
+            part = part * 10 + c - 48
+            digits += 1
+            if (part > 255 or digits > 3) { return 0 }
+        } elif (c == 46 and digits > 0 and pos < 15) {
+            separators += 1
+            if (separators > 3) { return 0 }
+            value = (value << 8) | part
+            part = 0
+            digits = 0
+        } else {
+            return 0
+        }
+        pos += 1
+    }
+    if (__peekb(text + pos) != 0 or pos >= 16 or digits == 0 or separators != 3) { return 0 }
+    value = (value << 8) | part
+    if (value == 0 or value == 0xFFFFFFFF) { return 0 }
+    return value
+}
+
+func net_ping_ip(target_ip: int, result: int) -> int {
+    if (not g_net_ready or g_net_ip == 0) { return -1 }
+    if (result == 0) { return -1 }
+    next_hop: int = target_ip
+    if ((target_ip & g_net_mask) != (g_net_ip & g_net_mask)) {
+        next_hop = g_net_gateway
+        if (next_hop == 0) { return -1 }
+    }
+    if (not net_resolve_arp(next_hop)) { return -3 }
+    net_zero_bytes(g_net_proto, 40)
+    __pokeb(g_net_proto, 8)
+    net_write_be16(g_net_proto + 4, 0x4D52)
+    g_net_ping_sequence += 1
+    g_net_ping_sequence = g_net_ping_sequence & 0xFFFF
+    if (g_net_ping_sequence == 0) { g_net_ping_sequence = 1 }
+    net_write_be16(g_net_proto + 6, g_net_ping_sequence)
+    net_write_be32(g_net_proto + 8, 0x4D65726C) # "Merl"
+    net_write_be32(g_net_proto + 12, 0x696E4F53) # "inOS"
+    net_write_be32(g_net_proto + 16, 0x2070696E) # " pin"
+    net_write_be32(g_net_proto + 20, 0x67207265) # "g re"
+    net_write_be32(g_net_proto + 24, 0x71756573) # "ques"
+    __pokeb(g_net_proto + 28, 116) # "t"
+    net_write_be16(g_net_proto + 2, net_checksum(g_net_proto, 29))
+    g_net_ping_target = target_ip
+    g_net_ping_reply = false
+    g_net_ping_reply_bytes = 0
+    g_net_ping_reply_ttl = 0
+    g_net_ping_reply_ticks = 0
+    __poke(result, 0)
+    __poke(result + 4, g_net_ping_sequence)
+    __poke(result + 8, 0)
+    __poke(result + 12, 0)
+    __sti()
+    g_net_ping_start_ticks = interrupt_ticks()
+    if (not net_send_ipv4(g_net_arp_mac, target_ip, 1, g_net_proto, 29, g_net_ip)) { return -3 }
+    start_ticks: int = interrupt_ticks()
+    while ((interrupt_ticks() - start_ticks) < 200 and not g_net_ping_reply) {
+        net_handle_frame()
+    }
+    if (g_net_ping_reply) {
+        __poke(result, g_net_ping_reply_bytes)
+        __poke(result + 8, g_net_ping_reply_ttl)
+        __poke(result + 12, g_net_ping_reply_ticks * 10)
+        return 1
+    }
+    return 0
+}
+
+func net_ping_text(text: int, result: int) -> int {
+    target_ip: int = net_parse_ipv4(text)
+    if (target_ip == 0) { return -2 }
+    return net_ping_ip(target_ip, result)
+}
+
+func net_copy_info(values: int) -> bool {
+    if (values == 0) { return false }
+    __poke(values, 0)
+    if (g_net_ready) { __poke(values, 1) }
+    if (g_net_ip != 0) { __poke(values + 4, 1) }
+    i: int = 0
+    if (g_net_mac != 0) {
+        while (i < 6) {
+            __poke(values + (2 + i) * 4, __peekb(g_net_mac + i))
+            i += 1
+        }
+    }
+    i = 0
+    while (i < 4) {
+        shift: int = (3 - i) * 8
+        __poke(values + (8 + i) * 4, (g_net_ip >> shift) & 255)
+        __poke(values + (12 + i) * 4, (g_net_mask >> shift) & 255)
+        __poke(values + (16 + i) * 4, (g_net_gateway >> shift) & 255)
+        i += 1
+    }
+    return true
+}
+
+func net_init() -> bool {
+    g_net_ready = false
+    g_net_io = 0
+    g_net_rx_pos = 0
+    g_net_ip = 0
+    g_net_mask = 0
+    g_net_gateway = 0
+    g_net_dns = 0
+    g_net_arp_ip = 0
+    g_net_ip_id = 1
+    g_net_dhcp_xid = 0x4D524C30
+    g_net_dhcp_state = 0
+    g_net_ping_sequence = 0
+    g_net_ping_reply = false
+    g_net_ping_reply_bytes = 0
+    g_net_ping_reply_ttl = 0
+    g_net_ping_reply_ticks = 0
+    g_net_ping_start_ticks = 0
+    device: int = pci_find_device(0x10EC, 0x8139)
+    if (device < 0) { return false }
+    bus: int = device / 256
+    dev: int = (device % 256) / 8
+    fn: int = device % 8
+    bar0: int = pci_config_read32(bus, dev, fn, 0x10)
+    if ((bar0 & 1) == 0) { return false }
+    g_net_io = bar0 & 0xFFFFFFFC
+    if (g_net_io <= 0 or g_net_io > 0xFFFF) { return false }
+    command: int = pci_config_read32(bus, dev, fn, 4) & 0xFFFF
+    pci_config_write32(bus, dev, fn, 4, command | 5)
+    g_net_rx_alloc = kmalloc(8192 + 512)
+    g_net_tx_alloc = kmalloc(2048 + 64)
+    g_net_frame = kmalloc(1536)
+    g_net_proto = kmalloc(512)
+    g_net_mac = kmalloc(8)
+    g_net_arp_mac = kmalloc(8)
+    g_net_broadcast_mac = kmalloc(8)
+    if (g_net_rx_alloc == 0 or g_net_tx_alloc == 0 or g_net_frame == 0 or
+        g_net_proto == 0 or g_net_mac == 0 or g_net_arp_mac == 0 or g_net_broadcast_mac == 0) {
+        return false
+    }
+    g_net_rx = (g_net_rx_alloc + 255) & ~255
+    g_net_tx = (g_net_tx_alloc + 15) & ~15
+    g_net_tx_desc = 0
+    net_zero_bytes(g_net_mac, 8)
+    net_zero_bytes(g_net_arp_mac, 8)
+    i: int = 0
+    while (i < 6) {
+        __pokeb(g_net_broadcast_mac + i, 255)
+        __pokeb(g_net_mac + i, net_io_in8(g_net_io + i))
+        i += 1
+    }
+    net_io_out8(g_net_io + 0x37, 0x10)
+    spins: int = 0
+    while (spins < 1000000 and (net_io_in8(g_net_io + 0x37) & 0x10) != 0) { spins += 1 }
+    if ((net_io_in8(g_net_io + 0x37) & 0x10) != 0) { return false }
+    net_io_out8(g_net_io + 0x52, 0)
+    net_io_out32(g_net_io + 0x30, g_net_rx)
+    net_io_out16(g_net_io + 0x38, 0xFFF0)
+    net_io_out32(g_net_io + 0x08, 0)
+    net_io_out32(g_net_io + 0x0C, 0)
+    net_io_out16(g_net_io + 0x3C, 0)  # polling mode
+    net_io_out32(g_net_io + 0x44, 0x0000000A) # own unicast + broadcast, 8 KiB ring
+    net_io_out8(g_net_io + 0x37, 0x0C) # receiver and transmitter enabled
+    g_net_ready = true
+    return true
+}

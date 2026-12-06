@@ -13,7 +13,8 @@
 .set MAGIC,    0x1BADB002
 .set ALIGN,    1<<0            # align loaded modules on page boundaries
 .set MEMINFO,  1<<1            # provide memory map
-.set FLAGS,    ALIGN | MEMINFO
+.set VIDEO,    1<<2            # request framebuffer information
+.set FLAGS,    ALIGN | MEMINFO | VIDEO
 .set CHECKSUM, -(MAGIC + FLAGS)
 
     .section .multiboot
@@ -21,6 +22,15 @@
     .long MAGIC
     .long FLAGS
     .long CHECKSUM
+    .long 0                    # reserved address fields: header_addr
+    .long 0                    # reserved address fields: load_addr
+    .long 0                    # reserved address fields: load_end_addr
+    .long 0                    # reserved address fields: bss_end_addr
+    .long 0                    # reserved address fields: entry_addr
+    .long 0                    # linear graphics mode
+    .long 1024                 # preferred width
+    .long 768                  # preferred height
+    .long 32                   # preferred bits per pixel
 
     .section .bss
     .align 16

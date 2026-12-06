@@ -1,0 +1,769 @@
+# Application window records, rendering, focus, and pointer interaction.
+
+# Application windows use kernel-owned RGB canvases and bounded per-window
+# input queues. A PID owns at most one window; separate app processes can each
+# own a window. The fixed records keep IRQ-side lookup and cleanup predictable.
+func graphics_window_ptr(slot: int) -> int {
+    return g_graphics_window_table + slot * 112
+}
+
+func graphics_window_field(slot: int, offset: int) -> int {
+    if (slot < 0 or slot >= 8 or g_graphics_window_table == 0) { return 0 }
+    return __peek(graphics_window_ptr(slot) + offset)
+}
+
+func graphics_window_set(slot: int, offset: int, value: int) -> void {
+    if (slot < 0 or slot >= 8 or g_graphics_window_table == 0) { return }
+    __poke(graphics_window_ptr(slot) + offset, value)
+}
+
+func graphics_window_next_z() -> int {
+    if (g_graphics_window_z > 10000) {
+        z: int = 0
+        slot: int = 0
+        while (slot < 8) {
+            if (graphics_window_field(slot, 4) != 0) {
+                z += 1
+                graphics_window_set(slot, 48, z)
+            }
+            slot += 1
+        }
+        g_graphics_window_z = z
+    }
+    g_graphics_window_z += 1
+    return g_graphics_window_z
+}
+
+func graphics_window_find_pid(pid: int) -> int {
+    if (pid <= 0 or g_graphics_window_table == 0) { return -1 }
+    slot: int = 0
+    while (slot < 8) {
+        if (graphics_window_field(slot, 4) != 0 and
+            graphics_window_field(slot, 0) == pid) { return slot }
+        slot += 1
+    }
+    return -1
+}
+
+func graphics_window_push_event(slot: int, kind: int, x: int, y: int,
+    buttons: int, key: int, modifiers: int, code: int) -> void {
+    if (slot < 0 or slot >= 8 or graphics_window_field(slot, 4) == 0) { return }
+    events: int = graphics_window_field(slot, 56)
+    if (events == 0) { return }
+    head: int = graphics_window_field(slot, 60)
+    tail: int = graphics_window_field(slot, 64)
+    next: int = (head + 1) & 31
+
+    # Coalesce consecutive pointer motion so a busy mouse cannot crowd out
+    # key and button events in the small fixed queue.
+    if (kind == 3 and head != tail) {
+        previous: int = (head - 1) & 31
+        previous_event: int = events + previous * 32
+        if (__peek(previous_event) == 3) {
+            __poke(previous_event + 4, x)
+            __poke(previous_event + 8, y)
+            __poke(previous_event + 12, buttons)
+            return
+        }
+    }
+    if (next == tail) {
+        tail = (tail + 1) & 31
+        graphics_window_set(slot, 64, tail)
+        graphics_window_set(slot, 68, graphics_window_field(slot, 68) + 1)
+    }
+    event: int = events + head * 32
+    __poke(event, kind)
+    __poke(event + 4, x)
+    __poke(event + 8, y)
+    __poke(event + 12, buttons)
+    __poke(event + 16, key)
+    __poke(event + 20, modifiers)
+    __poke(event + 24, code)
+    __poke(event + 28, graphics_window_field(slot, 68))
+    graphics_window_set(slot, 60, next)
+}
+
+func graphics_window_read_event(pid: int, output: int) -> int {
+    slot: int = graphics_window_find_pid(pid)
+    if (slot < 0 or output == 0) { return -1 }
+    events: int = graphics_window_field(slot, 56)
+    head: int = graphics_window_field(slot, 60)
+    tail: int = graphics_window_field(slot, 64)
+    if (events == 0) { return -1 }
+    if (head == tail) { return 0 }
+    source: int = events + tail * 32
+    i: int = 0
+    while (i < 8) {
+        __poke(output + i * 4, __peek(source + i * 4))
+        i += 1
+    }
+    graphics_window_set(slot, 64, (tail + 1) & 31)
+    return 1
+}
+
+func graphics_window_focus_slot(slot: int) -> void {
+    if (slot < 0 or slot >= 8 or graphics_window_field(slot, 4) == 0 or
+        graphics_window_field(slot, 40) != 0) { return }
+    old: int = g_graphics_window_focus - 1
+    if (old == slot) {
+        graphics_window_set(slot, 48, graphics_window_next_z())
+        task_set_foreground(graphics_window_field(slot, 0))
+        return
+    }
+    if (old >= 0 and old < 8 and graphics_window_field(old, 4) != 0) {
+        graphics_window_push_event(old, 7, 0, 0, 0, 0, 0, 0)
+    }
+    graphics_window_set(slot, 48, graphics_window_next_z())
+    g_graphics_window_focus = slot + 1
+    graphics_window_push_event(slot, 6, 0, 0, 0, 0, 0, 0)
+    task_set_foreground(graphics_window_field(slot, 0))
+}
+
+func graphics_window_focus_top() -> void {
+    best: int = -1
+    best_z: int = -1
+    slot: int = 0
+    while (slot < 8) {
+        if (graphics_window_field(slot, 4) != 0 and
+            graphics_window_field(slot, 40) == 0 and
+            graphics_window_field(slot, 48) > best_z) {
+            best = slot
+            best_z = graphics_window_field(slot, 48)
+        }
+        slot += 1
+    }
+    if (best >= 0) {
+        graphics_window_focus_slot(best)
+    } else {
+        old: int = g_graphics_window_focus - 1
+        g_graphics_window_focus = 0
+        if (old >= 0 and old < 8 and graphics_window_field(old, 4) != 0) {
+            parent: int = task_parent_pid(graphics_window_field(old, 0))
+            if (parent > 0) { task_set_foreground(parent) }
+        }
+    }
+}
+
+func graphics_window_create(pid: int, title: int, title_len: int,
+    width: int, height: int) -> int {
+    if (not g_graphics_ready or pid <= 0 or title == 0 or title_len < 1 or
+        title_len > 31 or width < 160 or height < 96 or
+        width > g_graphics_width - 24 or height > g_graphics_height - 100 or
+        width * height > 786432) { return -1 }
+    existing: int = graphics_window_find_pid(pid)
+    if (existing >= 0) {
+        graphics_window_focus_slot(existing)
+        graphics_redraw()
+        return existing + 1
+    }
+    slot: int = 0
+    while (slot < 8 and graphics_window_field(slot, 4) != 0) { slot += 1 }
+    if (slot >= 8) { return -1 }
+    canvas: int = kmalloc(width * height * 4)
+    if (canvas == 0) { return -1 }
+    events: int = kmalloc(1024)
+    if (events == 0) {
+        kfree(canvas)
+        return -1
+    }
+    graphics_fill_dwords(canvas, 0x111622, width * height)
+    record: int = graphics_window_ptr(slot)
+    i: int = 0
+    while (i < 112) {
+        __pokeb(record + i, 0)
+        i += 1
+    }
+    graphics_window_set(slot, 0, pid)
+    graphics_window_set(slot, 4, 1)
+    x: int = (g_graphics_width - width - 2) / 2 + (slot % 4) * 24
+    y: int = (g_graphics_height - height -
+        g_graphics_window_frame_height - g_graphics_taskbar_height) / 2 +
+        (slot % 4) * 20
+    if (x + width + 2 > g_graphics_width - 8) { x = g_graphics_width - width - 10 }
+    if (y + height + g_graphics_window_frame_height >
+        g_graphics_height - g_graphics_taskbar_height) {
+        y = g_graphics_height - height - g_graphics_window_frame_height -
+            g_graphics_taskbar_height
+    }
+    graphics_window_set(slot, 8, x)
+    graphics_window_set(slot, 12, y)
+    graphics_window_set(slot, 16, width)
+    graphics_window_set(slot, 20, height)
+    graphics_window_set(slot, 24, x)
+    graphics_window_set(slot, 28, y)
+    graphics_window_set(slot, 32, width)
+    graphics_window_set(slot, 36, height)
+    graphics_window_set(slot, 48, graphics_window_next_z())
+    graphics_window_set(slot, 52, canvas)
+    graphics_window_set(slot, 56, events)
+    i = 0
+    while (i < title_len) {
+        c: int = __peekb(title + i)
+        if (c < 32 or c > 126) { c = 63 }
+        __pokeb(record + 72 + i, c)
+        i += 1
+    }
+    __pokeb(record + 72 + title_len, 0)
+    graphics_window_focus_slot(slot)
+    graphics_redraw()
+    return slot + 1
+}
+
+func graphics_window_resize(slot: int, width: int, height: int) -> bool {
+    if (slot < 0 or slot >= 8 or width < 160 or height < 96 or
+        width * height > 786432) { return false }
+    old_canvas: int = graphics_window_field(slot, 52)
+    old_w: int = graphics_window_field(slot, 16)
+    old_h: int = graphics_window_field(slot, 20)
+    new_canvas: int = kmalloc(width * height * 4)
+    if (new_canvas == 0) { return false }
+    graphics_fill_dwords(new_canvas, 0x111622, width * height)
+    copy_w: int = old_w
+    copy_h: int = old_h
+    if (copy_w > width) { copy_w = width }
+    if (copy_h > height) { copy_h = height }
+    row: int = 0
+    while (row < copy_h) {
+        graphics_copy_dwords(new_canvas + row * width * 4,
+            old_canvas + row * old_w * 4, copy_w)
+        row += 1
+    }
+    graphics_window_set(slot, 52, new_canvas)
+    graphics_window_set(slot, 16, width)
+    graphics_window_set(slot, 20, height)
+    kfree(old_canvas)
+    graphics_window_push_event(slot, 8, width, height, 0, 0, 0, 0)
+    return true
+}
+
+func graphics_window_toggle_maximize(slot: int) -> bool {
+    if (slot < 0 or slot >= 8) { return false }
+    width: int = 0
+    height: int = 0
+    if (graphics_window_field(slot, 44) != 0) {
+        width = graphics_window_field(slot, 32)
+        height = graphics_window_field(slot, 36)
+        if (not graphics_window_resize(slot, width, height)) { return false }
+        graphics_window_set(slot, 8, graphics_window_field(slot, 24))
+        graphics_window_set(slot, 12, graphics_window_field(slot, 28))
+        graphics_window_set(slot, 44, 0)
+    } else {
+        graphics_window_set(slot, 24, graphics_window_field(slot, 8))
+        graphics_window_set(slot, 28, graphics_window_field(slot, 12))
+        graphics_window_set(slot, 32, graphics_window_field(slot, 16))
+        graphics_window_set(slot, 36, graphics_window_field(slot, 20))
+        width = g_graphics_width - 18
+        height = g_graphics_height - g_graphics_taskbar_height - 16 -
+            g_graphics_window_frame_height
+        if (not graphics_window_resize(slot, width, height)) { return false }
+        graphics_window_set(slot, 8, 8)
+        graphics_window_set(slot, 12, 8)
+        graphics_window_set(slot, 44, 1)
+    }
+    graphics_redraw()
+    return true
+}
+
+func graphics_window_destroy_for_pid(pid: int) -> void {
+    slot: int = graphics_window_find_pid(pid)
+    if (slot < 0) { return }
+    canvas: int = graphics_window_field(slot, 52)
+    events: int = graphics_window_field(slot, 56)
+    if (canvas != 0) { kfree(canvas) }
+    if (events != 0) { kfree(events) }
+    record: int = graphics_window_ptr(slot)
+    i: int = 0
+    while (i < 112) {
+        __pokeb(record + i, 0)
+        i += 1
+    }
+    if (g_graphics_window_focus == slot + 1) {
+        g_graphics_window_focus = 0
+        graphics_window_focus_top()
+    }
+    if (g_graphics_window_drag == slot) { g_graphics_window_drag = -1 }
+    if (g_graphics_ready) { graphics_redraw() }
+}
+
+func graphics_window_has_focus() -> bool {
+    slot: int = g_graphics_window_focus - 1
+    return slot >= 0 and slot < 8 and graphics_window_field(slot, 4) != 0 and
+        graphics_window_field(slot, 40) == 0
+}
+
+func graphics_window_keyboard_event(scancode: int, ascii: int,
+    key_down: bool, modifiers: int) -> bool {
+    if (not graphics_window_has_focus()) { return false }
+    slot: int = g_graphics_window_focus - 1
+    kind: int = 2
+    if (key_down) { kind = 1 }
+    graphics_window_push_event(slot, kind, 0, 0, 0, ascii, modifiers, scancode)
+    return true
+}
+
+func graphics_window_client_width(pid: int) -> int {
+    slot: int = graphics_window_find_pid(pid)
+    if (slot < 0) { return g_graphics_width }
+    return graphics_window_field(slot, 16)
+}
+
+func graphics_window_client_height(pid: int) -> int {
+    slot: int = graphics_window_find_pid(pid)
+    if (slot < 0) { return g_graphics_height }
+    return graphics_window_field(slot, 20)
+}
+
+func graphics_window_fill(pid: int, x: int, y: int, width: int,
+    height: int, color: int) -> int {
+    slot: int = graphics_window_find_pid(pid)
+    if (slot < 0) { return -2 }
+    if (width <= 0 or height <= 0) { return -1 }
+    canvas: int = graphics_window_field(slot, 52)
+    canvas_w: int = graphics_window_field(slot, 16)
+    canvas_h: int = graphics_window_field(slot, 20)
+    if (x < 0) {
+        width += x
+        x = 0
+    }
+    if (y < 0) {
+        height += y
+        y = 0
+    }
+    if (x >= canvas_w or y >= canvas_h) { return 0 }
+    if (x + width > canvas_w) { width = canvas_w - x }
+    if (y + height > canvas_h) { height = canvas_h - y }
+    if (width <= 0 or height <= 0) { return 0 }
+    row: int = 0
+    while (row < height) {
+        graphics_fill_dwords(canvas + ((y + row) * canvas_w + x) * 4,
+            color & 0xFFFFFF, width)
+        row += 1
+    }
+    return 0
+}
+
+func graphics_window_blit(pid: int, x: int, y: int, width: int,
+    height: int, user_pixels: int) -> int {
+    slot: int = graphics_window_find_pid(pid)
+    if (slot < 0) { return -1 }
+    if (width <= 0 or height <= 0 or user_pixels == 0) { return -1 }
+    canvas_w: int = graphics_window_field(slot, 16)
+    canvas_h: int = graphics_window_field(slot, 20)
+    canvas: int = graphics_window_field(slot, 52)
+    source_width: int = width
+    source_x: int = 0
+    source_y: int = 0
+    if (x < 0) {
+        source_x = 0 - x
+        width += x
+        x = 0
+    }
+    if (y < 0) {
+        source_y = 0 - y
+        height += y
+        y = 0
+    }
+    if (x >= canvas_w or y >= canvas_h) { return 0 }
+    if (x + width > canvas_w) { width = canvas_w - x }
+    if (y + height > canvas_h) { height = canvas_h - y }
+    if (width <= 0 or height <= 0) { return 0 }
+    row: int = 0
+    while (row < height) {
+        col: int = 0
+        destination: int = canvas + ((y + row) * canvas_w + x) * 4
+        source: int = user_pixels +
+            ((source_y + row) * source_width + source_x) * 4
+        while (col < width) {
+            __poke(destination + col * 4, __peek(source + col * 4) & 0xFFFFFF)
+            col += 1
+        }
+        row += 1
+    }
+    return 0
+}
+
+func graphics_window_line(pid: int, x1: int, y1: int, x2: int,
+    y2: int, color: int) -> int {
+    slot: int = graphics_window_find_pid(pid)
+    if (slot < 0) { return -2 }
+    width: int = graphics_window_field(slot, 16)
+    height: int = graphics_window_field(slot, 20)
+    if (x1 < 0 - width or x1 > width * 2 or x2 < 0 - width or x2 > width * 2 or
+        y1 < 0 - height or y1 > height * 2 or y2 < 0 - height or y2 > height * 2) {
+        return -1
+    }
+    dx: int = x2 - x1
+    if (dx < 0) { dx = 0 - dx }
+    dy: int = y2 - y1
+    if (dy < 0) { dy = 0 - dy }
+    sx: int = 1
+    sy: int = 1
+    if (x1 > x2) { sx = -1 }
+    if (y1 > y2) { sy = -1 }
+    err: int = dx - dy
+    canvas: int = graphics_window_field(slot, 52)
+    while (true) {
+        if (x1 >= 0 and y1 >= 0 and x1 < width and y1 < height) {
+            __poke(canvas + (y1 * width + x1) * 4, color & 0xFFFFFF)
+        }
+        if (x1 == x2 and y1 == y2) { break }
+        twice: int = err * 2
+        if (twice > (0 - dy)) {
+            err -= dy
+            x1 += sx
+        }
+        if (twice < dx) {
+            err += dx
+            y1 += sy
+        }
+    }
+    return 0
+}
+
+func graphics_window_text(pid: int, x: int, y: int, color: int,
+    text: int, length: int) -> int {
+    slot: int = graphics_window_find_pid(pid)
+    if (slot < 0) { return -2 }
+    if (length < 0 or length > 256) { return -1 }
+    width: int = graphics_window_field(slot, 16)
+    height: int = graphics_window_field(slot, 20)
+    canvas: int = graphics_window_field(slot, 52)
+    start_x: int = x
+    i: int = 0
+    while (i < length) {
+        character: int = __peekb(text + i)
+        if (character == 10) {
+            x = start_x
+            y += 24
+        } else {
+            if (character < 32 or character >= 127) { character = 63 }
+            glyph: int = g_graphics_ui_font + character * 177
+            advance: int = __peekb(glyph)
+            if (advance <= 0 or advance > 16) { advance = 9 }
+            if (x + 16 > width) {
+                x = start_x
+                y += 24
+            }
+            row: int = 0
+            while (row < 22) {
+                col: int = 0
+                while (col < 16) {
+                    px: int = x + col
+                    py: int = y + row
+                    if (px >= 0 and py >= 0 and px < width and py < height) {
+                        packed: int = __peekb(glyph + 1 + row * 8 + col / 2)
+                        alpha: int = packed & 15
+                        if ((col & 1) == 0) { alpha = (packed >> 4) & 15 }
+                        if (alpha != 0) {
+                            address: int = canvas + (py * width + px) * 4
+                            old: int = __peek(address)
+                            __poke(address, graphics_blend_color(color, old, alpha))
+                        }
+                    }
+                    col += 1
+                }
+                row += 1
+            }
+            x += advance + 1
+        }
+        i += 1
+    }
+    return 0
+}
+
+func graphics_window_present(pid: int) -> int {
+    slot: int = graphics_window_find_pid(pid)
+    if (slot < 0) { return -1 }
+    if (graphics_window_field(slot, 40) != 0) { return 0 }
+    x: int = graphics_window_field(slot, 8)
+    y: int = graphics_window_field(slot, 12)
+    w: int = graphics_window_field(slot, 16)
+    h: int = graphics_window_field(slot, 20)
+    graphics_redraw_region(x + 1, y + g_graphics_window_content_top, w, h)
+    return 0
+}
+
+func graphics_draw_application_title(slot: int, x: int, y: int,
+    color: int, background: int, right_limit: int) -> void {
+    title: int = graphics_window_ptr(slot) + 72
+    index: int = 0
+    while (index < 31) {
+        character: int = __peekb(title + index)
+        if (character == 0) { return }
+        if (x + 16 > right_limit) { return }
+        x += graphics_draw_ui_char(x, y, character, color, background)
+        index += 1
+    }
+}
+
+func graphics_draw_application_window(slot: int) -> void {
+    if (graphics_window_field(slot, 4) == 0 or
+        graphics_window_field(slot, 40) != 0) { return }
+    x: int = graphics_window_field(slot, 8)
+    y: int = graphics_window_field(slot, 12)
+    client_w: int = graphics_window_field(slot, 16)
+    client_h: int = graphics_window_field(slot, 20)
+    w: int = client_w + 2
+    h: int = client_h + g_graphics_window_frame_height
+    focused: bool = (g_graphics_window_focus == slot + 1)
+    title_text_color: int = g_gfx_window_title_text_inactive
+    if (focused) {
+        title_text_color = g_gfx_window_title_text
+    }
+    graphics_draw_shadow(x, y, w, h)
+    graphics_fill_round_rect(x, y, w, h, 3, g_gfx_window_frame, 15)
+    graphics_fill_round_rect(x + 1, y + 1, w - 2, h - 2,
+        2, 0x111622, 15)
+    title_color: int = graphics_theme_draw_window_titlebar(
+        x + 1, y + 1, w - 2, focused)
+    graphics_fill_rect(x + 1, y + g_graphics_window_titlebar_height,
+        w - 2, 1, g_gfx_window_frame)
+    controls_x: int = x + w - 86
+    graphics_draw_application_title(slot, x + 12, y + 2,
+        title_text_color, title_color, controls_x - 8)
+    graphics_theme_draw_window_button(controls_x, y + 2, 0)
+    graphics_theme_draw_window_button(controls_x + 27, y + 2, 1)
+    graphics_theme_draw_window_button(controls_x + 54, y + 2, 2)
+    canvas: int = graphics_window_field(slot, 52)
+    content_x: int = x + 1
+    content_y: int = y + g_graphics_window_content_top
+    row_start: int = 0
+    row_end: int = client_h
+    col_start: int = 0
+    col_end: int = client_w
+    if (g_graphics_clip_active) {
+        if (content_y + row_start < g_graphics_clip_y0) {
+            row_start = g_graphics_clip_y0 - content_y
+        }
+        if (content_y + row_end > g_graphics_clip_y1) {
+            row_end = g_graphics_clip_y1 - content_y
+        }
+        if (content_x + col_start < g_graphics_clip_x0) {
+            col_start = g_graphics_clip_x0 - content_x
+        }
+        if (content_x + col_end > g_graphics_clip_x1) {
+            col_end = g_graphics_clip_x1 - content_x
+        }
+    }
+    if (row_start < 0) { row_start = 0 }
+    if (col_start < 0) { col_start = 0 }
+    if (row_end > client_h) { row_end = client_h }
+    if (col_end > client_w) { col_end = client_w }
+    if (g_graphics_fast and g_graphics_red_pos == 16 and
+        g_graphics_backbuffer != 0) {
+        row: int = row_start
+        while (row < row_end) {
+            source: int = canvas + (row * client_w + col_start) * 4
+            destination: int = g_graphics_backbuffer +
+                ((content_y + row) * g_graphics_width + content_x + col_start) * 4
+            graphics_memmove_bytes(destination, source, (col_end - col_start) * 4)
+            row += 1
+        }
+    } else {
+        row: int = row_start
+        while (row < row_end) {
+            col: int = col_start
+            while (col < col_end) {
+                graphics_pixel(x + 1 + col,
+                    y + g_graphics_window_content_top + row,
+                    __peek(canvas + (row * client_w + col) * 4))
+                col += 1
+            }
+            row += 1
+        }
+    }
+}
+
+func graphics_draw_application_windows() -> void {
+    if (g_graphics_window_table == 0) { return }
+    z: int = 1
+    while (z <= g_graphics_window_z) {
+        slot: int = 0
+        while (slot < 8) {
+            if (graphics_window_field(slot, 48) == z) {
+                graphics_draw_application_window(slot)
+            }
+            slot += 1
+        }
+        z += 1
+    }
+}
+
+
+func graphics_window_top_at(x: int, y: int) -> int {
+    best: int = -1
+    best_z: int = -1
+    slot: int = 0
+    while (slot < 8) {
+        if (graphics_window_field(slot, 4) != 0 and
+            graphics_window_field(slot, 40) == 0) {
+            wx: int = graphics_window_field(slot, 8)
+            wy: int = graphics_window_field(slot, 12)
+            ww: int = graphics_window_field(slot, 16) + 2
+            wh: int = graphics_window_field(slot, 20) +
+                g_graphics_window_frame_height
+            z: int = graphics_window_field(slot, 48)
+            if (x >= wx and x < wx + ww and y >= wy and y < wy + wh and z > best_z) {
+                best = slot
+                best_z = z
+            }
+        }
+        slot += 1
+    }
+    return best
+}
+
+func graphics_window_mouse_event(dx: int, dy: int, buttons: int,
+    left_pressed: bool) -> bool {
+    left_down: bool = (buttons & 1) != 0
+    if (g_graphics_window_drag >= 0) {
+        slot: int = g_graphics_window_drag
+        if (left_down) {
+            old_x: int = graphics_window_field(slot, 8)
+            old_y: int = graphics_window_field(slot, 12)
+            client_w: int = graphics_window_field(slot, 16)
+            client_h: int = graphics_window_field(slot, 20)
+            x: int = old_x + dx
+            y: int = old_y + dy
+            max_x: int = g_graphics_width - client_w - 2
+            max_y: int = g_graphics_height - client_h -
+                g_graphics_window_frame_height - g_graphics_taskbar_height
+            if (x < 0) { x = 0 }
+            if (y < 0) { y = 0 }
+            if (x > max_x) { x = max_x }
+            if (y > max_y) { y = max_y }
+            if (x == old_x and y == old_y) { return true }
+            graphics_window_set(slot, 8, x)
+            graphics_window_set(slot, 12, y)
+            left: int = old_x
+            top: int = old_y
+            if (x < left) { left = x }
+            if (y < top) { top = y }
+            right: int = old_x + client_w + 2
+            bottom: int = old_y + client_h + g_graphics_window_frame_height
+            if (x + client_w + 2 > right) { right = x + client_w + 2 }
+            if (y + client_h + g_graphics_window_frame_height > bottom) {
+                bottom = y + client_h + g_graphics_window_frame_height
+            }
+            graphics_redraw_region(left - 2, top - 2,
+                right - left + 20, bottom - top + 20)
+        } else {
+            g_graphics_window_drag = -1
+        }
+        return true
+    }
+
+    bar_y: int = g_graphics_height - g_graphics_taskbar_height
+    if (left_pressed and g_graphics_mouse_y >= bar_y + 3 and
+        g_graphics_mouse_y < bar_y + 31) {
+        tab: int = graphics_taskbar_window_at(g_graphics_mouse_x)
+        if (tab >= 0) {
+            graphics_window_set(tab, 40, 0)
+            graphics_window_focus_slot(tab)
+            graphics_redraw()
+            return true
+        }
+    }
+
+    slot: int = graphics_window_top_at(g_graphics_mouse_x, g_graphics_mouse_y)
+    if (slot >= 0 and buttons != g_graphics_mouse_buttons and
+        not left_pressed) {
+        graphics_window_focus_slot(slot)
+        graphics_redraw()
+        wx_button: int = graphics_window_field(slot, 8)
+        wy_button: int = graphics_window_field(slot, 12)
+        button_kind: int = 5
+        button_pressed: bool =
+            ((buttons & 1) != 0 and (g_graphics_mouse_buttons & 1) == 0) or
+            ((buttons & 2) != 0 and (g_graphics_mouse_buttons & 2) == 0) or
+            ((buttons & 4) != 0 and (g_graphics_mouse_buttons & 4) == 0)
+        if (button_pressed) {
+            button_kind = 4
+        }
+        graphics_window_push_event(slot, button_kind,
+            g_graphics_mouse_x - wx_button - 1,
+            g_graphics_mouse_y - wy_button - g_graphics_window_content_top,
+            buttons, 0, 0, 0)
+        return true
+    }
+    if (left_pressed and slot >= 0) {
+        graphics_window_focus_slot(slot)
+        graphics_redraw()
+        wx: int = graphics_window_field(slot, 8)
+        wy: int = graphics_window_field(slot, 12)
+        ww: int = graphics_window_field(slot, 16) + 2
+        if (g_graphics_mouse_y < wy + g_graphics_window_titlebar_height + 1) {
+            controls_x: int = wx + ww - 86
+            if (g_graphics_mouse_x >= controls_x + 54 and
+                g_graphics_mouse_x < controls_x + 78) {
+                pid: int = graphics_window_field(slot, 0)
+                task_close_gui_process(pid)
+                return true
+            } elif (g_graphics_mouse_x >= controls_x + 27 and
+                g_graphics_mouse_x < controls_x + 51) {
+                graphics_window_toggle_maximize(slot)
+                return true
+            } elif (g_graphics_mouse_x >= controls_x and
+                g_graphics_mouse_x < controls_x + 24) {
+                graphics_window_set(slot, 40, 1)
+                graphics_window_push_event(slot, 7, 0, 0, 0, 0, 0, 0)
+                g_graphics_window_focus = 0
+                graphics_window_focus_top()
+                if (g_graphics_window_focus == 0) {
+                    parent: int = task_parent_pid(graphics_window_field(slot, 0))
+                    if (parent > 0) { task_set_foreground(parent) }
+                }
+                graphics_redraw()
+                return true
+            } else {
+                if (graphics_window_field(slot, 44) == 0) {
+                    g_graphics_window_drag = slot
+                }
+                return true
+            }
+        }
+        event_x: int = g_graphics_mouse_x - wx - 1
+        event_y: int = g_graphics_mouse_y - wy -
+            g_graphics_window_content_top
+        graphics_window_push_event(slot, 4, event_x, event_y,
+            buttons, 0, 0, 0)
+        return true
+    }
+
+    focused: int = g_graphics_window_focus - 1
+    if (left_pressed and slot < 0 and focused >= 0 and focused < 8 and
+        graphics_window_field(focused, 4) != 0) {
+        owner: int = graphics_window_field(focused, 0)
+        graphics_window_push_event(focused, 7, 0, 0, 0, 0, 0, 0)
+        g_graphics_window_focus = 0
+        parent: int = task_parent_pid(owner)
+        if (parent > 0) { task_set_foreground(parent) }
+        graphics_redraw()
+        return false
+    }
+    if (focused >= 0 and focused < 8 and graphics_window_field(focused, 4) != 0 and
+        graphics_window_field(focused, 40) == 0) {
+        focus_x: int = graphics_window_field(focused, 8)
+        focus_y: int = graphics_window_field(focused, 12)
+        if (dx != 0 or dy != 0) {
+            graphics_window_push_event(focused, 3,
+                g_graphics_mouse_x - focus_x - 1,
+                g_graphics_mouse_y - focus_y - g_graphics_window_content_top,
+                buttons, 0, 0, 0)
+        }
+        if (buttons != g_graphics_mouse_buttons) {
+            kind: int = 5
+            button_pressed: bool =
+                ((buttons & 1) != 0 and (g_graphics_mouse_buttons & 1) == 0) or
+                ((buttons & 2) != 0 and (g_graphics_mouse_buttons & 2) == 0) or
+                ((buttons & 4) != 0 and (g_graphics_mouse_buttons & 4) == 0)
+            if (button_pressed) { kind = 4 }
+            graphics_window_push_event(focused, kind,
+                g_graphics_mouse_x - focus_x - 1,
+                g_graphics_mouse_y - focus_y - g_graphics_window_content_top,
+                buttons, 0, 0, 0)
+        }
+    }
+    return false
+}
+

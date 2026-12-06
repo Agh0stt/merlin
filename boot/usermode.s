@@ -7,15 +7,8 @@
 # even deliver a #GP cleanly). Every field and offset below was
 # checked against the actual byte layout, not assumed.
 #
-# Scope, stated plainly: this proves the MECHANISM works -- ring 3
-# execution, a syscall path back into the kernel, and a real memory
-# protection boundary (see the PDE fix in vmm.fl this shipped with).
-# It does NOT integrate with the scheduler. jump_to_usermode() is a
-# one-way, one-shot transition triggered by the shell's `usertest`
-# command, not a task. The syscall exit handler halts the machine
-# rather than trying to hand control back to whatever called it --
-# see the comment on SYS_EXIT in syscall.fl for why that's not safe
-# to fake with the current architecture.
+# Each process enters ring 3 through enter_user_mode() with its own user stack.
+# The syscall and interrupt entry paths use the current process's TSS.esp0.
 
     .section .bss
     .align 16
@@ -73,12 +66,21 @@ tss_init:
     popl  %edi
     ret
 
-# jump_to_usermode(entry, user_stack) -- one-way transition to ring 3.
-# Never returns to its caller in the normal sense; execution resumes
-# in the shell task's own flow only if something later yields back
-# into task 1's saved esp, which nothing in this file does.
-.globl jump_to_usermode
-jump_to_usermode:
+# Set the ring-0 stack used for the next ring3->ring0 transition. A zero
+# argument selects the bootstrap stack while the idle kernel thread runs.
+.globl tss_set_esp0
+tss_set_esp0:
+    movl  4(%esp), %eax
+    testl %eax, %eax
+    jnz   1f
+    movl  $tss_kstack_top, %eax
+1:
+    movl  %eax, tss_start+4
+    ret
+
+# enter_user_mode(entry, user_stack) -- one-way transition to ring 3.
+.globl enter_user_mode
+enter_user_mode:
     movl  4(%esp), %eax          # entry
     movl  8(%esp), %ecx          # user_stack
 
@@ -91,9 +93,7 @@ jump_to_usermode:
     pushl $0x23                   # SS
     pushl %ecx                    # ESP
     pushfl
-    orl   $0x200, (%esp)          # force IF=1 -- ring3 code runs with
-                                   # interrupts enabled, same invariant
-                                   # yield() enforces everywhere else
+    orl   $0x200, (%esp)          # force IF=1 so ring-3 tasks can be preempted
     pushl $0x1B                   # CS: user code selector | RPL3 (0x18|3)
     pushl %eax                    # EIP
     iret
@@ -102,10 +102,9 @@ jump_to_usermode:
 # Entered directly by the CPU via the IDT (vector 0x80, DPL=3 -- set
 # in idt_init_syscall_gate below), not via one of isr_table's stubs,
 # so there's no vec/err pushed ahead of the CPU's own frame the way
-# isr_common_stub expects. Convention: eax = syscall number,
-# ebx = arg1. Both are read back from the pusha'd copies below, not
-# from the live registers, since %ax gets clobbered reloading segment
-# selectors before we get to reading them.
+# isr_common_stub expects. Convention: eax = number, ebx/ecx/edx/esi
+# = args 1-4. These are read from the pusha'd copies below, not the
+# live registers, since %ax is used while reloading segment selectors.
 .globl isr128
 isr128:
     pusha
@@ -119,12 +118,25 @@ isr128:
 
     # layout from esp upward: [0]=saved_ds [4]=edi [8]=esi [12]=ebp
     # [16]=esp(orig,unused) [20]=ebx [24]=edx [28]=ecx [32]=eax
-    movl  32(%esp), %eax
-    movl  20(%esp), %ebx
+    # [36]=user eip [40]=cs [44]=eflags [48]=user esp [52]=ss
+    movl  32(%esp), %eax       # syscall number
+    movl  20(%esp), %ebx       # arg1
+    movl  28(%esp), %ecx       # arg2
+    movl  24(%esp), %edx       # arg3
+    movl  8(%esp),  %esi       # arg4
+    movl  %esp, %edi           # pointer to the complete saved user frame
+    pushl %edi                 # arg6: frame pointer
+    pushl %esi
+    pushl %edx
+    pushl %ecx
     pushl %ebx
     pushl %eax
     call  syscall_dispatch
-    addl  $8, %esp
+    addl  $24, %esp
+    pushl %eax
+    call  task_syscall_exit
+    popl  %eax
+    movl  %eax, 32(%esp)       # return value becomes user eax
 
     popl  %eax
     movw  %ax, %ds
@@ -156,25 +168,17 @@ idt_set_syscall_gate:
     popl  %ebx
     ret
 
-# --- embedded ring-3 test program -------------------------------------
-# Assembled separately (boot/usermode_test.s -> usermode_test.bin by
-# the Makefile) and pulled in here as a raw blob. It's just machine
-# code sitting in .rodata at this point -- nothing about these bytes
-# makes them "ring 3"; what determines the privilege level at runtime
-# is the CS selector active when they execute; usertest (shell.fl)
-# copies them into a page it explicitly mapped with PAGE_USER before
-# jumping there.
     .section .rodata
     .align 4
-.globl user_test_blob_start
-user_test_blob_start:
-    .incbin "boot/usermode_test.bin"
-.globl user_test_blob_end
-user_test_blob_end:
+.globl user_shell_blob_start
+user_shell_blob_start:
+    .incbin "user/shell.bin"
+.globl user_shell_blob_end
+user_shell_blob_end:
 
     .section .text
-.globl get_user_test_blob_info
-get_user_test_blob_info:
-    movl  $user_test_blob_start, _gv_g_user_test_blob_addr
-    movl  $(user_test_blob_end - user_test_blob_start), _gv_g_user_test_blob_size
+.globl get_user_shell_blob_info
+get_user_shell_blob_info:
+    movl  $user_shell_blob_start, _gv_g_user_shell_blob_addr
+    movl  $(user_shell_blob_end - user_shell_blob_start), _gv_g_user_shell_blob_size
     ret

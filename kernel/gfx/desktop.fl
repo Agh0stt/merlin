@@ -1,0 +1,113 @@
+# Desktop canvas, shortcuts, and selection.
+
+func graphics_draw_icon_selection(x: int, y: int, width: int,
+    height: int) -> void {
+    graphics_blend_rect(x, y, width, height, 0xDFE8FF, 4)
+    color: int = 0xDFE8FF
+    graphics_fill_rect(x, y, width, 1, color)
+    graphics_fill_rect(x, y + height - 1, width, 1, color)
+    graphics_fill_rect(x, y, 1, height, color)
+    graphics_fill_rect(x + width - 1, y, 1, height, color)
+}
+
+func graphics_desktop_icon_at(x: int, y: int) -> int {
+    if (x >= 20 and x < 76 and y >= 42 and y < 112) { return 0 }
+    if (x >= 20 and x < 76 and y >= 120 and y < 190) { return 1 }
+    if (x >= 20 and x < 76 and y >= 202 and y < 275) { return 2 }
+    if (x < 14 or x >= 206 or y < 292) { return -1 }
+    col: int = 0
+    if (x >= 110) { col = 1 }
+    row: int = (y - 292) / 96
+    if (y >= 292 + row * 96 + 76) { return -1 }
+    index: int = row * 2 + col
+    if (index < 0 or index >= g_graphics_icon_count or index >= 8) {
+        return -1
+    }
+    return index + 3
+}
+
+func graphics_draw_desktop() -> void {
+    draw_x: int = 0
+    draw_y: int = 0
+    draw_w: int = g_graphics_width
+    draw_h: int = g_graphics_height
+    if (g_graphics_clip_active) {
+        draw_x = g_graphics_clip_x0
+        draw_y = g_graphics_clip_y0
+        draw_w = g_graphics_clip_x1 - g_graphics_clip_x0
+        draw_h = g_graphics_clip_y1 - g_graphics_clip_y0
+    }
+    if (g_graphics_wallpaper_cache != 0 and g_graphics_backbuffer != 0) {
+        row: int = 0
+        while (row < draw_h) {
+            destination: int = g_graphics_backbuffer +
+                ((draw_y + row) * g_graphics_width + draw_x) * 4
+            source: int = g_graphics_wallpaper_cache +
+                ((draw_y + row) * g_graphics_width + draw_x) * 4
+            graphics_memmove_bytes(destination, source, draw_w * 4)
+            row += 1
+        }
+    } else {
+        graphics_fill_wallpaper(draw_x, draw_y, draw_w, draw_h)
+    }
+
+    # Desktop shortcuts sit in a quiet left gutter. A subtle selection tint
+    # gives a single click immediate feedback without changing the icon art.
+    if (g_graphics_icon_selected == 0) {
+        graphics_draw_icon_selection(12, 40, 72, 72)
+    }
+    graphics_draw_icon(0, 28, 48, 34, 0xE7E8F0)
+    graphics_draw_text_literal(23, 85, 0x30294A, -1, "Home")
+    graphics_draw_text_literal(22, 84, 0xFFFFFF, -1, "Home")
+    if (g_graphics_icon_selected == 1) {
+        graphics_draw_icon_selection(12, 118, 72, 72)
+    }
+    graphics_draw_icon(1, 28, 130, 34, 0xE7E8F0)
+    graphics_draw_text_literal(16, 167, 0x30294A, -1, "Terminal")
+    graphics_draw_text_literal(15, 166, 0xFFFFFF, -1, "Terminal")
+    if (g_graphics_icon_selected == 2) {
+        graphics_draw_icon_selection(12, 200, 72, 76)
+    }
+    graphics_draw_icon(2, 28, 212, 34, 0xE7E8F0)
+    graphics_draw_text_literal(13, 249, 0x30294A, -1, "Network")
+    graphics_draw_text_literal(12, 248, 0xFFFFFF, -1, "Network")
+
+    icon: int = 0
+    while (icon < g_graphics_icon_count and icon < 8) {
+        icon_path: int = g_graphics_icon_paths + icon * 32
+        name_start: int = 0
+        name_len: int = 0
+        while (__peekb(icon_path + name_len) != 0 and name_len < 31) {
+            if (__peekb(icon_path + name_len) == 47) { name_start = name_len + 1 }
+            name_len += 1
+        }
+        col: int = icon & 1
+        row: int = icon / 2
+        icon_x: int = 28 + col * 96
+        icon_y: int = 300 + row * 96
+        if (g_graphics_icon_selected == icon + 3) {
+            graphics_draw_icon_selection(14 + col * 96,
+                292 + row * 96, 96, 76)
+        }
+        if (graphics_desktop_icon_is_program(icon)) {
+            graphics_draw_xf_icon(icon_x, icon_y)
+        } else {
+            graphics_draw_icon(0, icon_x, icon_y, 34, 0xE7E8F0)
+        }
+        label_len: int = name_len - name_start
+        if (label_len > 10) { label_len = 10 }
+        if (label_len > 0) {
+            graphics_draw_text_bytes_on(icon_x - 9, icon_y + 43,
+                0x30294A, -1, icon_path + name_start, label_len)
+            graphics_draw_text_bytes_on(icon_x - 10, icon_y + 42,
+                0xFFFFFF, -1, icon_path + name_start, label_len)
+        }
+        icon += 1
+    }
+
+    # One focused terminal window. The three title-bar buttons have mouse actions.
+    if (g_graphics_terminal_open and not g_graphics_terminal_minimized) {
+        graphics_draw_terminal_window()
+    }
+}
+

@@ -1,20 +1,15 @@
-# vmm.fl — virtual memory manager
+# vmm.fl - kernel shared map plus private user address spaces.
 #
-# paging.s builds and enables a fixed identity map for the first
-# 16 MiB and hands Falcon the page directory's physical address in
-# g_page_dir. Everything past that -- walking the directory, creating
-# page tables on demand, mapping/unmapping arbitrary pages -- is
-# ordinary memory-mapped struct manipulation, so it lives here in
-# Falcon rather than in more asm.
-#
-# One simplification this stage leans on: pmm_alloc_frame() is still
-# capped to the identity-mapped 16 MiB (see pmm.fl), so any physical
-# frame this file gets back to use as a new page table is *already*
-# accessible at its own physical address -- no chicken-and-egg
-# problem of needing a mapping to write the very table that would
-# provide one.
+# The kernel owns PDEs 0..255, which identity-map physical RAM below 1 GiB
+# with supervisor permissions. A process gets a private directory containing
+# those same kernel PDEs plus private user PDEs. Its guarded ring-0 stack is
+# mapped in the otherwise-unused final 4 MiB of its own directory.
 
-g_page_dir: int = 0   # written by paging.s's paging_init(), physical address
+g_page_dir: int = 0
+g_active_page_dir: int = 0
+
+extern func invlpg(address: int) -> void
+extern func load_cr3(address: int) -> void
 
 func vmm_zero_page(phys: int) -> void {
     i: int = 0
@@ -24,89 +19,269 @@ func vmm_zero_page(phys: int) -> void {
     }
 }
 
-# Returns the physical address of the PTE for vaddr, allocating and
-# zeroing a new page table (via pmm_alloc_frame) if the covering PDE
-# isn't present yet.
-func vmm_get_pte_addr(vaddr: int) -> int {
+# Return a PTE address, creating a private page table if needed.
+func vmm_get_pte_addr_in(pd: int, vaddr: int, flags: int) -> int {
+    if (pd <= 0) { return -1 }
     pd_index: int = (vaddr >> 22) & 0x3FF
     pt_index: int = (vaddr >> 12) & 0x3FF
-    pde_addr: int = g_page_dir + pd_index * 4
+    pde_addr: int = pd + pd_index * 4
     pde: int = __peek(pde_addr)
     pt_phys: int = 0
 
     if ((pde & 1) == 0) {
         pt_phys = pmm_alloc_frame()
+        if (pt_phys < 0) { return -1 }
         vmm_zero_page(pt_phys)
-        __poke(pde_addr, (pt_phys & 0xFFFFF000) | 0x3)   # present + rw
+        pde = (pt_phys & 0xFFFFF000) | 0x3
+        if ((flags & 0x4) != 0) { pde = pde | 0x4 }
+        __poke(pde_addr, pde)
     } else {
         pt_phys = pde & 0xFFFFF000
+        if ((flags & 0x4) != 0 and (pde & 0x4) == 0) {
+            pde = pde | 0x4
+            __poke(pde_addr, pde)
+        }
     }
-
     return pt_phys + pt_index * 4
 }
 
-# flags: PAGE_RW=0x2, PAGE_USER=0x4. PAGE_PRESENT (0x1) is always set
-# here -- there's no separate "mapped but not present" concept exposed
-# yet.
-#
-# PAGE_USER needs one more thing beyond just setting the PTE bit: the
-# x86 MMU ANDs together the PDE's and the PTE's permission bits --
-# whichever is more restrictive wins. Every PDE this kernel has ever
-# created (paging.s's initial 16 MiB, vmm_identity_map_region's
-# extension to full RAM) was built with U/S=0, since nothing needed
-# ring3 access before now. Without also clearing that bit on the
-# covering PDE, a "user-accessible" PTE is still silently blocked --
-# the CPU would #GP/#PF the instant ring3 code touched it, and it
-# would look exactly like the PTE flag was ignored rather than what
-# it actually is: a second gate that also has to open.
-func vmm_map(vaddr: int, paddr: int, flags: int) -> void {
-    pte_addr: int = vmm_get_pte_addr(vaddr)
+func vmm_map_in(pd: int, vaddr: int, paddr: int, flags: int) -> bool {
+    if (pd <= 0 or (vaddr & 0xFFF) != 0 or (paddr & 0xFFF) != 0) {
+        return false
+    }
+    pte_addr: int = vmm_get_pte_addr_in(pd, vaddr, flags)
+    if (pte_addr < 0) { return false }
     __poke(pte_addr, (paddr & 0xFFFFF000) | (flags | 0x1))
-
-    if ((flags & 0x4) != 0) {
-        pd_index: int = (vaddr >> 22) & 0x3FF
-        pde_addr: int = g_page_dir + pd_index * 4
-        pde: int = __peek(pde_addr)
-        __poke(pde_addr, pde | 0x4)
-    }
-
-    invlpg(vaddr)
+    if (pd == g_active_page_dir) { invlpg(vaddr) }
+    return true
 }
 
-func vmm_unmap(vaddr: int) -> void {
-    pte_addr: int = vmm_get_pte_addr(vaddr)
-    __poke(pte_addr, 0)
-    invlpg(vaddr)
-}
-
-# Returns the mapped physical address for vaddr, or -1 if unmapped.
-# Does NOT allocate a page table as a side effect (unlike
-# vmm_get_pte_addr) -- a pure query has no business creating state.
-func vmm_get_phys(vaddr: int) -> int {
+func vmm_unmap_in(pd: int, vaddr: int) -> bool {
+    if (pd <= 0) { return false }
     pd_index: int = (vaddr >> 22) & 0x3FF
-    pde: int = __peek(g_page_dir + pd_index * 4)
-    if ((pde & 1) == 0) {
-        return -1
-    }
-    pt_index: int = (vaddr >> 12) & 0x3FF
+    pde_addr: int = pd + pd_index * 4
+    pde: int = __peek(pde_addr)
+    if ((pde & 1) == 0) { return false }
     pt_phys: int = pde & 0xFFFFF000
-    pte: int = __peek(pt_phys + pt_index * 4)
-    if ((pte & 1) == 0) {
-        return -1
+    pte_addr: int = pt_phys + ((vaddr >> 12) & 0x3FF) * 4
+    if ((__peek(pte_addr) & 1) == 0) { return false }
+    __poke(pte_addr, 0)
+    if (pd == g_active_page_dir) { invlpg(vaddr) }
+
+    # Empty private page tables are returned immediately. Never reclaim a
+    # table below PDE 256: those are shared by every process.
+    if (pd != g_page_dir and pd_index >= 256) {
+        any_present: bool = false
+        i: int = 0
+        while (i < 1024 and not any_present) {
+            if ((__peek(pt_phys + i * 4) & 1) != 0) { any_present = true }
+            i += 1
+        }
+        if (not any_present) {
+            __poke(pde_addr, 0)
+            pmm_free_frame(pt_phys)
+        }
     }
+    return true
+}
+
+# Return a physical address including the page offset, or -1.
+func vmm_get_phys_in(pd: int, vaddr: int) -> int {
+    if (pd <= 0) { return -1 }
+    pd_index: int = (vaddr >> 22) & 0x3FF
+    pde: int = __peek(pd + pd_index * 4)
+    if ((pde & 1) == 0) { return -1 }
+    pt_phys: int = pde & 0xFFFFF000
+    pte: int = __peek(pt_phys + ((vaddr >> 12) & 0x3FF) * 4)
+    if ((pte & 1) == 0) { return -1 }
     return (pte & 0xFFFFF000) | (vaddr & 0xFFF)
 }
 
-# Maps virt == phys for every page in [phys_start, phys_start+len).
-# Used at boot to extend the identity map past paging.s's initial
-# 16 MiB once the PMM knows how much RAM is actually there.
-func vmm_identity_map_region(phys_start: int, len: int) -> void {
+# User ranges must be wholly below the kernel boundary and every page must
+# have user access. Writes also require RW at both paging levels.
+func vmm_user_range_valid(pd: int, ptr: int, len: int, write_access: bool) -> bool {
+    if (pd <= 0 or len < 0) { return false }
+    ptr_top: int = ptr & 0xC0000000
+    if (ptr_top != 0x40000000 and ptr_top != 0x80000000) { return false }
+    end: int = ptr + len
+    end_top: int = end & 0xC0000000
+    if (end != 0xC0000000 and end_top != 0x40000000 and end_top != 0x80000000) {
+        return false
+    }
+    if (len == 0) { return true }
+    page: int = ptr & 0xFFFFF000
+    remaining: int = len + (ptr & 0xFFF)
+    page_count: int = (remaining + 4095) / 4096
+    checked: int = 0
+    while (checked < page_count) {
+        pd_index: int = (page >> 22) & 0x3FF
+        pde: int = __peek(pd + pd_index * 4)
+        if ((pde & 0x5) != 0x5) { return false }
+        if (write_access and (pde & 0x2) == 0) { return false }
+        pt_phys: int = pde & 0xFFFFF000
+        pte: int = __peek(pt_phys + ((page >> 12) & 0x3FF) * 4)
+        if ((pte & 0x5) != 0x5) { return false }
+        if (write_access and (pte & 0x2) == 0) { return false }
+        page += 4096
+        checked += 1
+    }
+    return true
+}
+
+# Copy kernel bytes into a not-necessarily-active address space. Physical RAM
+# remains identity-mapped in the shared kernel half, so no CR3 switch is needed.
+func vmm_copy_to_in(pd: int, dst: int, src: int, len: int) -> bool {
+    if (len < 0) { return false }
+    copied: int = 0
+    while (copied < len) {
+        virt: int = dst + copied
+        phys: int = vmm_get_phys_in(pd, virt)
+        if (phys < 0) { return false }
+        chunk: int = 4096 - (virt & 0xFFF)
+        if (chunk > len - copied) { chunk = len - copied }
+        kmemcpy(phys, src + copied, chunk)
+        copied += chunk
+    }
+    return true
+}
+
+func vmm_zero_in(pd: int, dst: int, len: int) -> bool {
+    if (len < 0) { return false }
+    cleared: int = 0
+    while (cleared < len) {
+        virt: int = dst + cleared
+        phys: int = vmm_get_phys_in(pd, virt)
+        if (phys < 0) { return false }
+        chunk: int = 4096 - (virt & 0xFFF)
+        if (chunk > len - cleared) { chunk = len - cleared }
+        i: int = 0
+        while (i < chunk) {
+            __pokeb(phys + i, 0)
+            i += 1
+        }
+        cleared += chunk
+    }
+    return true
+}
+
+func vmm_write_byte_in(pd: int, dst: int, value: int) -> bool {
+    phys: int = vmm_get_phys_in(pd, dst)
+    if (phys < 0) { return false }
+    __pokeb(phys, value)
+    return true
+}
+
+func vmm_write_u32_in(pd: int, dst: int, value: int) -> bool {
+    i: int = 0
+    while (i < 4) {
+        phys: int = vmm_get_phys_in(pd, dst + i)
+        if (phys < 0) { return false }
+        __pokeb(phys, (value >> (i * 8)) & 255)
+        i += 1
+    }
+    return true
+}
+
+func vmm_create_address_space() -> int {
+    if (g_page_dir <= 0) { return -1 }
+    pd: int = pmm_alloc_frame()
+    if (pd < 0) { return -1 }
+    vmm_zero_page(pd)
+    i: int = 0
+    while (i < 256) {
+        __poke(pd + i * 4, __peek(g_page_dir + i * 4))
+        i += 1
+    }
+    # PDEs 768..1022 are supervisor-only kernel services (including the
+    # framebuffer window) and remain shared across all process directories.
+    i = 768
+    while (i < 1023) {
+        __poke(pd + i * 4, __peek(g_page_dir + i * 4))
+        i += 1
+    }
+    return pd
+}
+
+func vmm_destroy_private_pde(pd: int, pdi: int) -> void {
+    pde_addr: int = pd + pdi * 4
+    pde: int = __peek(pde_addr)
+    if ((pde & 1) == 0) { return }
+    pt_phys: int = pde & 0xFFFFF000
+    pte_idx: int = 0
+    while (pte_idx < 1024) {
+        pte_addr: int = pt_phys + pte_idx * 4
+        pte: int = __peek(pte_addr)
+        if ((pte & 1) != 0) {
+            pmm_free_frame(pte & 0xFFFFF000)
+            __poke(pte_addr, 0)
+        }
+        pte_idx += 1
+    }
+    __poke(pde_addr, 0)
+    pmm_free_frame(pt_phys)
+}
+
+# Only destroy inactive directories. Free user mappings and the private
+# guarded-stack PDE, but keep shared supervisor mappings intact.
+func vmm_destroy_address_space(pd: int) -> bool {
+    if (pd <= 0 or pd == g_page_dir or pd == g_active_page_dir) {
+        return false
+    }
+    pdi: int = 256
+    while (pdi < 768) {
+        vmm_destroy_private_pde(pd, pdi)
+        pdi += 1
+    }
+    vmm_destroy_private_pde(pd, 1023)
+    pmm_free_frame(pd)
+    return true
+}
+
+# Exec replaces a process directory while continuing on its current kernel
+# stack. The new directory shares PDE 1023 with the old one, so destroy only
+# the old user half and leave the borrowed kernel-stack page table intact.
+func vmm_destroy_user_address_space(pd: int) -> bool {
+    if (pd <= 0 or pd == g_page_dir or pd == g_active_page_dir) {
+        return false
+    }
+    pdi: int = 256
+    while (pdi < 768) {
+        vmm_destroy_private_pde(pd, pdi)
+        pdi += 1
+    }
+    pmm_free_frame(pd)
+    return true
+}
+
+func vmm_switch(pd: int) -> bool {
+    if (pd <= 0) { return false }
+    if (pd != g_active_page_dir) {
+        g_active_page_dir = pd
+        load_cr3(pd)
+    }
+    return true
+}
+
+# Extend the kernel's supervisor-only identity map. If any page-table frame
+# allocation fails, roll back every mapping and private table allocated here.
+func vmm_identity_map_region(phys_start: int, len: int) -> bool {
+    if (phys_start < 0 or len < 0 or phys_start + len < phys_start) {
+        return false
+    }
     start_page: int = phys_start / 4096
     end_page: int = (phys_start + len + 4095) / 4096
     p: int = start_page
     while (p < end_page) {
         addr: int = p * 4096
-        vmm_map(addr, addr, 0x2)   # present + rw
+        if (not vmm_map_in(g_page_dir, addr, addr, 0x2)) {
+            rollback: int = start_page
+            while (rollback < p) {
+                vmm_unmap_in(g_page_dir, rollback * 4096)
+                rollback += 1
+            }
+            return false
+        }
         p += 1
     }
+    return true
 }

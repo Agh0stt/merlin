@@ -1,14 +1,11 @@
-# interrupts.fl — exception (ISR) and IRQ dispatch, Falcon side.
+# interrupts.fl - exception and IRQ dispatch.
 #
-# glue.s builds the IDT and calls these two functions by name for
-# every vector it knows about. Nothing here touches lgdt/lidt/iret --
-# that machinery lives in glue.s because Falcon has no way to express
-# it; this file only decides what an interrupt *means*.
-#
-# NOTE: as everywhere else in freestanding mode, the string globals
-# below are NULL at boot (global initializers are dropped) --
-# interrupts_init() assigns each one for real before any exception
-# can fire.
+# The assembly stubs pass a pointer to their complete saved frame. Timer
+# scheduling is permitted only when that frame says the interrupted context
+# was ring 3; ring-0 work is never preempted by the scheduler.
+
+import "tasking"
+import "mouse"
 
 g_ex0: str = ""
 g_ex1: str = ""
@@ -28,22 +25,12 @@ g_ex16: str = ""
 g_ex17: str = ""
 g_exu: str = ""
 
-g_cr2: int = 0     # written by glue.s's isr_common_stub on every exception;
-                   # only meaningful for #PF (vector 14)
-
+g_cr2: int = 0
 g_tick_count: int = 0
 
-# Preemption: the timer forces a yield() every PREEMPT_TICKS ticks
-# (at 100 Hz, 5 ticks = 50ms time slices) instead of only switching
-# when a task calls yield() itself -- a task that never yields
-# voluntarily still gets the CPU taken away from it.
-# g_scheduling_active must stay false until shell_init() has actually
-# built task 1's stack (see shell.fl/tasking.s); calling yield() any
-# earlier would switch into an uninitialized (zero) stack pointer and
-# crash immediately.
-PREEMPT_TICKS: int = 5
-g_preempt_counter: int = 0
-g_scheduling_active: bool = false
+func interrupt_ticks() -> int {
+    return g_tick_count
+}
 
 func interrupts_init() -> void {
     g_ex0 = "Divide-by-zero"
@@ -64,18 +51,19 @@ func interrupts_init() -> void {
     g_ex17 = "Alignment check"
     g_exu = "Unknown exception"
     g_tick_count = 0
+    g_cr2 = 0
 }
 
 func exception_name(int_no: int) -> str {
-    if (int_no == 0)  { return g_ex0 }
-    if (int_no == 1)  { return g_ex1 }
-    if (int_no == 2)  { return g_ex2 }
-    if (int_no == 3)  { return g_ex3 }
-    if (int_no == 4)  { return g_ex4 }
-    if (int_no == 5)  { return g_ex5 }
-    if (int_no == 6)  { return g_ex6 }
-    if (int_no == 7)  { return g_ex7 }
-    if (int_no == 8)  { return g_ex8 }
+    if (int_no == 0) { return g_ex0 }
+    if (int_no == 1) { return g_ex1 }
+    if (int_no == 2) { return g_ex2 }
+    if (int_no == 3) { return g_ex3 }
+    if (int_no == 4) { return g_ex4 }
+    if (int_no == 5) { return g_ex5 }
+    if (int_no == 6) { return g_ex6 }
+    if (int_no == 7) { return g_ex7 }
+    if (int_no == 8) { return g_ex8 }
     if (int_no == 10) { return g_ex10 }
     if (int_no == 11) { return g_ex11 }
     if (int_no == 12) { return g_ex12 }
@@ -86,57 +74,75 @@ func exception_name(int_no: int) -> str {
     return g_exu
 }
 
-func isr_handler(int_no: int, err_code: int) -> void {
+func isr_handler(int_no: int, err_code: int, frame_ptr: int) -> void {
+    cs: int = __peek(frame_ptr + 48)
+    eip: int = __peek(frame_ptr + 44)
+    if ((cs & 3) == 3) {
+        slot: int = task_current_slot()
+        vga_set_color(0x0E)
+        vga_print("USER FAULT vector=")
+        vga_print_dec(int_no)
+        vga_print(" error=")
+        vga_print_hex(err_code)
+        vga_print(" eip=")
+        vga_print_hex(eip)
+        if (int_no == 14) {
+            vga_print(" cr2=")
+            vga_print_hex(g_cr2)
+        }
+        vga_print(" pid=")
+        vga_print_dec(task_get(slot, g_task_off_pid))
+        vga_print(" name=")
+        vga_print(task_name_ptr(slot))
+        vga_print("\n")
+        vga_set_color(0x0F)
+        task_fault_exit(int_no, 128 + int_no)
+        return
+    }
+
     vga_set_color(0x4F)
-    vga_print("\n\n*** EXCEPTION ")
+    vga_print("\n*** KERNEL EXCEPTION ")
     vga_print_dec(int_no)
     vga_print(": ")
     vga_print(exception_name(int_no))
-    vga_print(" ***\n")
+    vga_print(" error=")
+    vga_print_hex(err_code)
+    vga_print(" eip=")
+    vga_print_hex(eip)
+    vga_print(" cs=")
+    vga_print_hex(cs)
+    vga_print(" eflags=")
+    vga_print_hex(__peek(frame_ptr + 52))
     if (int_no == 14) {
-        vga_print("    faulting address: ")
+        vga_print(" cr2=")
         vga_print_hex(g_cr2)
-        vga_print("\n    present=")
-        vga_print_dec(err_code & 1)
-        vga_print(" write=")
-        vga_print_dec((err_code >> 1) & 1)
-        vga_print(" user=")
-        vga_print_dec((err_code >> 2) & 1)
-        vga_print("\n")
-    } else {
-        vga_print("    error code: ")
-        vga_print_hex(err_code)
-        vga_print("\n")
     }
-    vga_print("    system halted.\n")
+    vga_print("\n edi=")
+    vga_print_hex(__peek(frame_ptr + 4))
+    vga_print(" esi=")
+    vga_print_hex(__peek(frame_ptr + 8))
+    vga_print(" ebp=")
+    vga_print_hex(__peek(frame_ptr + 12))
+    vga_print(" ebx=")
+    vga_print_hex(__peek(frame_ptr + 20))
+    vga_print(" edx=")
+    vga_print_hex(__peek(frame_ptr + 24))
+    vga_print(" ecx=")
+    vga_print_hex(__peek(frame_ptr + 28))
+    vga_print(" eax=")
+    vga_print_hex(__peek(frame_ptr + 32))
+    vga_print("\n    kernel halted\n")
     __cli()
-    while (true) {
-        __hlt()
-    }
+    while (true) { __hlt() }
 }
 
-func irq_handler(int_no: int) -> void {
-    if (int_no == 33) {
-        keyboard_handle()
-    }
-
-    if (int_no >= 40) {
-        __outb(0xA0, 0x20)      # EOI to slave PIC
-    }
-    __outb(0x20, 0x20)          # EOI to master PIC -- sent before any
-                                 # possible yield() below, so the PIC
-                                 # is left clean regardless of how long
-                                 # other tasks run before this handler
-                                 # ever gets to return
-
+func irq_handler(int_no: int, frame_ptr: int) -> void {
+    if (int_no == 33) { keyboard_handle() }
+    if (int_no == 44) { mouse_handle() }
+    if (int_no >= 40) { __outb(0xA0, 0x20) }
+    __outb(0x20, 0x20)
     if (int_no == 32) {
         g_tick_count += 1
-        if (g_scheduling_active) {
-            g_preempt_counter += 1
-            if (g_preempt_counter >= PREEMPT_TICKS) {
-                g_preempt_counter = 0
-                yield()
-            }
-        }
+        task_timer_tick(frame_ptr)
     }
 }

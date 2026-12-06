@@ -1,0 +1,12 @@
+# MerlinOS Falcon helpers backed by libc.dl.
+# These imports are linked into the .xf import table by the Makefile.
+extern func printf(format: str, value: int) -> int
+extern func puts(text: str) -> int
+
+func print(text: str) -> void {
+    puts(text)
+}
+
+func print_int(value: int) -> void {
+    printf("Falcon integer: %d\n", value)
+}

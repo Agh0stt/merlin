@@ -1,0 +1,1975 @@
+# graphics.fl — Multiboot framebuffer and the first MerlinOS desktop.
+#
+# The kernel owns the framebuffer mapping and a packed RGB backbuffer. Ring-3
+# programs draw through checked syscalls; they never receive a framebuffer
+# pointer. The VGA text driver remains the fallback when GRUB cannot provide a
+# supported 32-bit RGB mode.
+
+import "kmalloc"
+import "kstd"
+import "vmm"
+import "tasking"
+import "fs"
+
+import "theme"
+
+g_graphics_ready: bool = false
+g_graphics_console_active: bool = false
+g_graphics_fb: int = 0
+g_graphics_backbuffer: int = 0
+g_graphics_console_cells: int = 0
+g_graphics_font: int = 0
+g_graphics_ui_font: int = 0
+g_graphics_taskbar_height: int = 34
+g_graphics_window_titlebar_height: int = 24
+g_graphics_window_content_top: int = 26
+g_graphics_window_frame_height: int = 27
+g_graphics_width: int = 0
+g_graphics_height: int = 0
+g_graphics_pitch: int = 0
+g_graphics_red_pos: int = 0
+g_graphics_green_pos: int = 0
+g_graphics_blue_pos: int = 0
+g_graphics_term_x: int = 0
+g_graphics_term_y: int = 0
+g_graphics_term_w: int = 0
+g_graphics_term_h: int = 0
+g_graphics_console_x: int = 0
+g_graphics_console_y: int = 0
+g_graphics_console_cols: int = 80
+g_graphics_console_rows: int = 25
+g_graphics_error_stage: int = 0
+g_graphics_start_open: bool = false
+g_graphics_start_selection: int = 0
+g_graphics_about_open: bool = false
+g_graphics_terminal_open: bool = false
+g_graphics_terminal_minimized: bool = false
+g_graphics_terminal_maximized: bool = false
+g_graphics_dragging: bool = false
+g_graphics_cursor_visible: bool = false
+g_graphics_cursor_defer: bool = false
+g_graphics_cursor_drawing: bool = false
+g_graphics_restore_x: int = 0
+g_graphics_restore_y: int = 0
+g_graphics_restore_w: int = 0
+g_graphics_restore_h: int = 0
+g_graphics_mouse_x: int = 0
+g_graphics_mouse_y: int = 0
+g_graphics_mouse_buttons: int = 0
+g_graphics_drag_accum_x: int = 0
+g_graphics_drag_accum_y: int = 0
+g_graphics_cursor_save: int = 0
+g_graphics_fast: bool = false
+g_graphics_clip_y: int = 0
+g_graphics_clip_active: bool = false
+g_graphics_clip_x0: int = 0
+g_graphics_clip_y0: int = 0
+g_graphics_clip_x1: int = 0
+g_graphics_clip_y1: int = 0
+g_graphics_window_table: int = 0
+g_graphics_window_focus: int = 0
+g_graphics_window_drag: int = -1
+g_graphics_window_z: int = 0
+g_graphics_context_open: bool = false
+g_graphics_context_x: int = 0
+g_graphics_context_y: int = 0
+g_graphics_context_icon: int = -1
+g_graphics_icon_selected: int = -1
+g_graphics_icon_last_click: int = -1
+g_graphics_icon_last_click_tick: int = 0
+g_graphics_theme: int = 0
+g_graphics_settings_dirty: bool = false
+g_graphics_icon_paths: int = 0
+g_graphics_icon_count: int = 0
+g_graphics_wallpaper_path: int = 0
+g_graphics_wallpaper_rgba: int = 0
+g_graphics_wallpaper_width: int = 0
+g_graphics_wallpaper_height: int = 0
+g_graphics_wallpaper_cache: int = 0
+g_graphics_pending_app: int = 0
+g_graphics_pending_icon: int = -1
+g_graphics_pending_parent: int = 1
+
+extern func merlin_png_decode32(input: int, input_size: int,
+    width_out: int, height_out: int, rgba_out: int) -> int
+extern func merlin_png_free(rgba: int) -> void
+
+extern func graphics_font_address() -> int
+extern func graphics_ui_font_address() -> int
+extern func graphics_fill_dwords(destination: int, value: int, count: int) -> void
+extern func graphics_memmove_bytes(destination: int, source: int, count: int) -> void
+extern func graphics_copy_dwords(destination: int, source: int, count: int) -> void
+extern func graphics_blend_span(destination: int, count: int, color: int,
+    alpha16: int) -> void
+extern func graphics_blend_glyph(destination: int, stride: int, glyph: int,
+    pairs: int, height: int, color: int) -> void
+
+func graphics_pack_color(color: int) -> int {
+    red: int = (color >> 16) & 255
+    green: int = (color >> 8) & 255
+    blue: int = color & 255
+    return (red << g_graphics_red_pos) |
+        (green << g_graphics_green_pos) |
+        (blue << g_graphics_blue_pos)
+}
+
+func graphics_blend_color(foreground: int, background: int, alpha: int) -> int {
+    if (alpha <= 0) { return background }
+    if (alpha >= 15) { return foreground }
+    red: int = ((((foreground >> 16) & 255) * alpha) +
+        (((background >> 16) & 255) * (15 - alpha)) + 7) / 15
+    green: int = ((((foreground >> 8) & 255) * alpha) +
+        (((background >> 8) & 255) * (15 - alpha)) + 7) / 15
+    blue: int = (((foreground & 255) * alpha) +
+        ((background & 255) * (15 - alpha)) + 7) / 15
+    return (red << 16) | (green << 8) | blue
+}
+
+func graphics_read_pixel(x: int, y: int) -> int {
+    packed: int = 0
+    if (g_graphics_backbuffer != 0) {
+        packed = __peek(g_graphics_backbuffer +
+            (y * g_graphics_width + x) * 4)
+    } else {
+        packed = __peek(g_graphics_fb + y * g_graphics_pitch + x * 4)
+    }
+    red: int = (packed >> g_graphics_red_pos) & 255
+    green: int = (packed >> g_graphics_green_pos) & 255
+    blue: int = (packed >> g_graphics_blue_pos) & 255
+    return (red << 16) | (green << 8) | blue
+}
+
+func graphics_cursor_hide() -> void {
+    if (not g_graphics_cursor_visible or g_graphics_cursor_save == 0) { return }
+    row: int = 0
+    while (row < 20) {
+        col: int = 0
+        while (col < 16) {
+            x: int = g_graphics_mouse_x + col
+            y: int = g_graphics_mouse_y + row
+            if (x >= 0 and y >= 0 and x < g_graphics_width and y < g_graphics_height) {
+                __poke(g_graphics_fb + y * g_graphics_pitch + x * 4,
+                    __peek(g_graphics_cursor_save + (row * 16 + col) * 4))
+            }
+            col += 1
+        }
+        row += 1
+    }
+    g_graphics_cursor_visible = false
+}
+
+func graphics_cursor_show() -> void {
+    if (not g_graphics_ready or g_graphics_cursor_defer or
+        g_graphics_cursor_visible or g_graphics_cursor_save == 0) { return }
+    g_graphics_cursor_drawing = true
+    x: int = 0
+    y: int = 0
+    col: int = 0
+    row: int = 0
+    while (row < 20) {
+        col = 0
+        while (col < 16) {
+            x = g_graphics_mouse_x + col
+            y = g_graphics_mouse_y + row
+            if (x >= 0 and y >= 0 and x < g_graphics_width and y < g_graphics_height) {
+                address: int = g_graphics_fb + y * g_graphics_pitch + x * 4
+                __poke(g_graphics_cursor_save + (row * 16 + col) * 4,
+                    __peek(address))
+            }
+            col += 1
+        }
+        row += 1
+    }
+
+    # Small high-contrast arrow; the surrounding screen pixels are saved so
+    # movement can erase the cursor without repainting the entire desktop.
+    row = 0
+    while (row < 20) {
+        col = 0
+        while (col < 16) {
+            draw: bool = false
+            white: bool = false
+            if (row < 14) {
+                edge: int = row * 3 / 4 + 1
+                if (edge > 10) { edge = 10 }
+                if (col < edge) {
+                    draw = true
+                    white = (col > 0 and col < edge - 1 and row > 1)
+                }
+            }
+            if (row >= 10 and row < 20) {
+                tail_left: int = 4 + (row - 10) / 3
+                if (tail_left > 7) { tail_left = 7 }
+                if (col >= tail_left and col <= tail_left + 3) {
+                    draw = true
+                    white = (col > tail_left and col < tail_left + 3)
+                }
+            }
+            x = g_graphics_mouse_x + col
+            y = g_graphics_mouse_y + row
+            if (draw and x >= 0 and y >= 0 and
+                x < g_graphics_width and y < g_graphics_height) {
+                color: int = 0x080B12
+                if (white) { color = 0xF6F8FF }
+                __poke(g_graphics_fb + y * g_graphics_pitch + x * 4,
+                    graphics_pack_color(color))
+            }
+            col += 1
+        }
+        row += 1
+    }
+    g_graphics_cursor_drawing = false
+    g_graphics_cursor_visible = true
+}
+
+func graphics_pixel(x: int, y: int, color: int) -> void {
+    if (x < 0 or y < 0 or x >= g_graphics_width or y >= g_graphics_height) {
+        return
+    }
+    if (g_graphics_clip_active and
+        (x < g_graphics_clip_x0 or x >= g_graphics_clip_x1 or
+        y < g_graphics_clip_y0 or y >= g_graphics_clip_y1)) { return }
+    # Drawing into the backbuffer cannot cover the on-screen cursor. Let the
+    # bounded present step hide and restore it only if that rectangle overlaps.
+    if (g_graphics_backbuffer == 0 and g_graphics_cursor_visible and
+        not g_graphics_cursor_drawing) {
+        graphics_cursor_hide()
+    }
+    packed: int = graphics_pack_color(color)
+    if (g_graphics_backbuffer != 0) {
+        __poke(g_graphics_backbuffer + (y * g_graphics_width + x) * 4, packed)
+    } else {
+        __poke(g_graphics_fb + y * g_graphics_pitch + x * 4, packed)
+    }
+}
+
+func graphics_fill_rect(x: int, y: int, width: int, height: int, color: int) -> void {
+    if (width <= 0 or height <= 0) { return }
+    if (x < 0) {
+        width += x
+        x = 0
+    }
+    if (y < 0) {
+        height += y
+        y = 0
+    }
+    if (x >= g_graphics_width or y >= g_graphics_height) { return }
+    if (x + width > g_graphics_width) { width = g_graphics_width - x }
+    if (y + height > g_graphics_height) { height = g_graphics_height - y }
+    if (g_graphics_clip_active) {
+        if (x < g_graphics_clip_x0) {
+            width -= g_graphics_clip_x0 - x
+            x = g_graphics_clip_x0
+        }
+        if (y < g_graphics_clip_y0) {
+            height -= g_graphics_clip_y0 - y
+            y = g_graphics_clip_y0
+        }
+        if (x + width > g_graphics_clip_x1) {
+            width = g_graphics_clip_x1 - x
+        }
+        if (y + height > g_graphics_clip_y1) {
+            height = g_graphics_clip_y1 - y
+        }
+    }
+    if (width <= 0 or height <= 0) { return }
+    packed: int = graphics_pack_color(color)
+    if (g_graphics_backbuffer != 0) {
+        row: int = 0
+        while (row < height) {
+            destination: int = g_graphics_backbuffer +
+                ((y + row) * g_graphics_width + x) * 4
+            graphics_fill_dwords(destination, packed, width)
+            row += 1
+        }
+        return
+    }
+    row: int = 0
+    while (row < height) {
+        col: int = 0
+        while (col < width) {
+            graphics_pixel(x + col, y + row, color)
+            col += 1
+        }
+        row += 1
+    }
+}
+
+func graphics_present_rect(x: int, y: int, width: int, height: int) -> void {
+    if (not g_graphics_ready) { return }
+    if (g_graphics_backbuffer == 0) {
+        graphics_cursor_show()
+        return
+    }
+    if (x < 0 or y < 0 or width <= 0 or height <= 0 or
+        x >= g_graphics_width or y >= g_graphics_height) { return }
+    if (x + width > g_graphics_width) { width = g_graphics_width - x }
+    if (y + height > g_graphics_height) { height = g_graphics_height - y }
+    if (g_graphics_cursor_visible) {
+        if (x < g_graphics_mouse_x + 16 and x + width > g_graphics_mouse_x and
+            y < g_graphics_mouse_y + 20 and y + height > g_graphics_mouse_y) {
+            graphics_cursor_hide()
+        }
+    }
+    row: int = 0
+    while (row < height) {
+        src: int = g_graphics_backbuffer + ((y + row) * g_graphics_width + x) * 4
+        dst: int = g_graphics_fb + (y + row) * g_graphics_pitch + x * 4
+        graphics_copy_dwords(dst, src, width)
+        row += 1
+    }
+    graphics_cursor_show()
+}
+
+func graphics_present() -> void {
+    graphics_present_rect(0, 0, g_graphics_width, g_graphics_height)
+}
+
+func graphics_isqrt(value: int) -> int {
+    if (value <= 0) { return 0 }
+    low: int = 0
+    high: int = 512
+    while (low + 1 < high) {
+        middle: int = (low + high) / 2
+        if (middle * middle <= value) { low = middle }
+        else { high = middle }
+    }
+    return low
+}
+
+func graphics_fill_ellipse_ring(cx: int, cy: int, rx: int, ry: int,
+    thickness: int, color: int) -> void {
+    if (rx <= 0 or ry <= 0 or thickness <= 0 or
+        thickness >= rx or thickness >= ry) { return }
+    inner_rx: int = rx - thickness
+    inner_ry: int = ry - thickness
+    y: int = 0 - ry
+    outer_square: int = ry * ry
+    inner_square: int = inner_ry * inner_ry
+    while (y <= ry) {
+        dy: int = y
+        if (dy < 0) { dy = 0 - dy }
+        outer_root: int = graphics_isqrt(outer_square - dy * dy)
+        outer_span: int = rx * outer_root / ry
+        if (dy < inner_ry) {
+            inner_root: int = graphics_isqrt(inner_square - dy * dy)
+            inner_span: int = inner_rx * inner_root / inner_ry
+            side_width: int = outer_span - inner_span
+            graphics_fill_rect(cx - outer_span, cy + y,
+                side_width, 1, color)
+            graphics_fill_rect(cx + inner_span + 1, cy + y,
+                side_width, 1, color)
+        } else {
+            graphics_fill_rect(cx - outer_span, cy + y,
+                outer_span * 2 + 1, 1, color)
+        }
+        y += 1
+    }
+}
+
+func graphics_draw_char(x: int, y: int, character: int,
+    foreground: int, background: int) -> void {
+    if (character < 32 or character >= 127) { character = 63 }
+    graphics_fill_rect(x, y, 10, 18, background)
+    if (g_graphics_fast and not g_graphics_clip_active and
+        g_graphics_backbuffer != 0 and x >= 0 and y >= 0 and
+        x + 10 <= g_graphics_width and y + 18 <= g_graphics_height) {
+        graphics_blend_glyph(g_graphics_backbuffer +
+            (y * g_graphics_width + x) * 4, g_graphics_width * 4,
+            g_graphics_font + character * 90, 5, 18,
+            graphics_pack_color(foreground))
+        return
+    }
+    glyph: int = g_graphics_font + character * 90
+    row: int = 0
+    while (row < 18) {
+        col: int = 0
+        while (col < 10) {
+            packed: int = __peekb(glyph + row * 5 + col / 2)
+            alpha: int = packed & 15
+            if ((col & 1) == 0) { alpha = (packed >> 4) & 15 }
+            if (alpha != 0 and x + col >= 0 and y + row >= 0 and
+                x + col < g_graphics_width and y + row < g_graphics_height) {
+                graphics_pixel(x + col, y + row,
+                    graphics_blend_color(foreground,
+                        graphics_read_pixel(x + col, y + row), alpha))
+            }
+            col += 1
+        }
+        row += 1
+    }
+}
+
+func graphics_draw_ui_char(x: int, y: int, character: int,
+    foreground: int, background: int) -> int {
+    if (character < 32 or character >= 127) { character = 63 }
+    glyph: int = g_graphics_ui_font + character * 177
+    advance: int = __peekb(glyph)
+    if (advance <= 0 or advance > 16) { advance = 9 }
+    if (g_graphics_fast and not g_graphics_clip_active and
+        g_graphics_backbuffer != 0 and x >= 0 and y >= 0 and
+        x + 16 <= g_graphics_width and y + 22 <= g_graphics_height) {
+        graphics_blend_glyph(g_graphics_backbuffer +
+            (y * g_graphics_width + x) * 4, g_graphics_width * 4,
+            glyph + 1, 8, 22, graphics_pack_color(foreground))
+        return advance
+    }
+    row: int = 0
+    while (row < 22) {
+        col: int = 0
+        while (col < 16) {
+            packed: int = __peekb(glyph + 1 + row * 8 + col / 2)
+            alpha: int = packed & 15
+            if ((col & 1) == 0) { alpha = (packed >> 4) & 15 }
+            if (alpha != 0) {
+                px: int = x + col
+                py: int = y + row
+                if (background < 0 and px >= 0 and py >= 0 and
+                    px < g_graphics_width and py < g_graphics_height) {
+                    under: int = graphics_read_pixel(px, py)
+                    graphics_pixel(px, py,
+                        graphics_blend_color(foreground, under, alpha))
+                } elif (background >= 0) {
+                    graphics_pixel(px, py,
+                        graphics_blend_color(foreground, background, alpha))
+                }
+            }
+            col += 1
+        }
+        row += 1
+    }
+    return advance
+}
+
+func graphics_draw_text_literal(x: int, y: int, color: int,
+    background: int, text: int) -> void {
+    start_x: int = x
+    index: int = 0
+    while (true) {
+        character: int = __peekb(text + index)
+        if (character == 0) { break }
+        if (character == 10) {
+            x = start_x
+            y += 24
+        } else {
+            x += graphics_draw_ui_char(x, y, character, color, background)
+        }
+        index += 1
+    }
+}
+
+func graphics_draw_text_bytes_on(x: int, y: int, color: int,
+    background: int, text: int, length: int) -> int {
+    if (x < 0 or y < 0 or x >= g_graphics_width or y >= g_graphics_height or
+        length < 0 or length > 256) { return -1 }
+    start_x: int = x
+    i: int = 0
+    while (i < length) {
+        character: int = __peekb(text + i)
+        if (character == 10) {
+            x = start_x
+            y += 24
+        } elif (character != 13) {
+            if (x + 16 > g_graphics_width) {
+                x = start_x
+                y += 24
+            }
+            if (y + 22 <= g_graphics_height) {
+                x += graphics_draw_ui_char(x, y, character,
+                    color, background)
+            }
+        }
+        i += 1
+    }
+    return 0
+}
+
+func graphics_draw_text_bytes(x: int, y: int, color: int,
+    text: int, length: int) -> int {
+    return graphics_draw_text_bytes_on(x, y, color, 0x111622, text, length)
+}
+
+func graphics_draw_circle(cx: int, cy: int, radius: int, color: int) -> void {
+    if (radius <= 0 or radius > 24) { return }
+    y: int = 0 - radius
+    while (y <= radius) {
+        x: int = 0 - radius
+        while (x <= radius) {
+            if (x * x + y * y <= radius * radius) {
+                graphics_pixel(cx + x, cy + y, color)
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+func graphics_color_from_vga(attr: int) -> int {
+    index: int = attr & 15
+    if (index == 0) { return 0x111622 }
+    if (index == 1) { return 0x3B54A5 }
+    if (index == 2) { return 0x30C894 }
+    if (index == 3) { return 0x39AEB4 }
+    if (index == 4) { return 0xE45C72 }
+    if (index == 5) { return 0xB875DC }
+    if (index == 6) { return 0xE2B768 }
+    if (index == 7) { return 0xADB9D0 }
+    if (index == 8) { return 0x64708A }
+    if (index == 9) { return 0x7398FF }
+    if (index == 10) { return 0x65E6A8 }
+    if (index == 11) { return 0x5EE4E8 }
+    if (index == 12) { return 0xFF718B }
+    if (index == 13) { return 0xD89DFF }
+    if (index == 14) { return 0xFFE08A }
+    return 0xF4F6FF
+}
+
+func graphics_console_draw_cell(row: int, col: int) -> void {
+    if (not g_graphics_ready or g_graphics_console_cells == 0 or
+        not g_graphics_terminal_open or g_graphics_terminal_minimized or
+        row < 0 or row >= g_graphics_console_rows or
+        col < 0 or col >= g_graphics_console_cols) { return }
+    cell: int = __peek(g_graphics_console_cells +
+        (row * g_graphics_console_cols + col) * 4)
+    character: int = cell & 255
+    attr: int = (cell >> 8) & 255
+    foreground: int = graphics_color_from_vga(attr)
+    background: int = 0x111622
+    graphics_draw_char(g_graphics_console_x + col * 10,
+        g_graphics_console_y + row * 18, character, foreground, background)
+}
+
+func graphics_console_clear(attr: int) -> void {
+    if (not g_graphics_ready or g_graphics_console_cells == 0) { return }
+    row: int = 0
+    while (row < g_graphics_console_rows) {
+        col: int = 0
+        while (col < g_graphics_console_cols) {
+            __poke(g_graphics_console_cells +
+                (row * g_graphics_console_cols + col) * 4,
+                32 | ((attr & 255) << 8))
+            col += 1
+        }
+        row += 1
+    }
+    if (g_graphics_terminal_open and not g_graphics_terminal_minimized) {
+        graphics_fill_rect(g_graphics_console_x, g_graphics_console_y,
+            g_graphics_console_cols * 10, g_graphics_console_rows * 18, 0x111622)
+        graphics_present_rect(g_graphics_console_x, g_graphics_console_y,
+            g_graphics_console_cols * 10, g_graphics_console_rows * 18)
+    }
+}
+
+func graphics_console_putc(character: int, row: int, col: int, attr: int) -> void {
+    if (not g_graphics_ready or g_graphics_console_cells == 0 or
+        row < 0 or row >= g_graphics_console_rows or
+        col < 0 or col >= g_graphics_console_cols) { return }
+    __poke(g_graphics_console_cells +
+        (row * g_graphics_console_cols + col) * 4,
+        (character & 255) | ((attr & 255) << 8))
+    if (not g_graphics_terminal_open or g_graphics_terminal_minimized) { return }
+    graphics_console_draw_cell(row, col)
+    graphics_present_rect(g_graphics_console_x + col * 10,
+        g_graphics_console_y + row * 18, 10, 18)
+}
+
+func graphics_console_scroll() -> void {
+    if (not g_graphics_ready or g_graphics_console_cells == 0) { return }
+    cols: int = g_graphics_console_cols
+    rows: int = g_graphics_console_rows
+    graphics_memmove_bytes(g_graphics_console_cells,
+        g_graphics_console_cells + cols * 4, (rows - 1) * cols * 4)
+    clear_col: int = 0
+    while (clear_col < cols) {
+        __poke(g_graphics_console_cells + ((rows - 1) * cols + clear_col) * 4,
+            32 | (0x0F << 8))
+        clear_col += 1
+    }
+    if (not g_graphics_terminal_open or g_graphics_terminal_minimized) { return }
+    if (g_graphics_backbuffer != 0 and g_graphics_console_x >= 0 and
+        g_graphics_console_y >= 0 and
+        g_graphics_console_x + cols * 10 <= g_graphics_width and
+        g_graphics_console_y + rows * 18 <= g_graphics_height) {
+        line_bytes: int = cols * 10 * 4
+        move_rows: int = (rows - 1) * 18
+        pixel_row: int = 0
+        while (pixel_row < move_rows) {
+            destination: int = g_graphics_backbuffer +
+                ((g_graphics_console_y + pixel_row) * g_graphics_width +
+                g_graphics_console_x) * 4
+            graphics_memmove_bytes(destination,
+                destination + 18 * g_graphics_width * 4, line_bytes)
+            pixel_row += 1
+        }
+        graphics_fill_rect(g_graphics_console_x,
+            g_graphics_console_y + (rows - 1) * 18, cols * 10, 18, 0x111622)
+    } else {
+        row: int = 0
+        while (row < rows) {
+            col: int = 0
+            while (col < cols) {
+                graphics_console_draw_cell(row, col)
+                col += 1
+            }
+            row += 1
+        }
+    }
+    graphics_present_rect(g_graphics_console_x, g_graphics_console_y,
+        cols * 10, rows * 18)
+}
+
+func graphics_init(magic: int, info: int) -> bool {
+    g_graphics_ready = false
+    g_graphics_console_active = false
+    g_graphics_start_open = false
+    g_graphics_about_open = false
+    g_graphics_terminal_open = false
+    g_graphics_terminal_minimized = false
+    g_graphics_terminal_maximized = false
+    g_graphics_dragging = false
+    g_graphics_clip_active = false
+    g_graphics_error_stage = 1
+    if (magic != 0x2BADB002 or info <= 0) { return false }
+    flags: int = __peek(info)
+    g_graphics_error_stage = 2
+    if ((flags & 0x1000) == 0) { return false }
+    fb_low: int = __peek(info + 88)
+    fb_high: int = __peek(info + 92)
+    pitch: int = __peek(info + 96)
+    width: int = __peek(info + 100)
+    height: int = __peek(info + 104)
+    bpp: int = __peekb(info + 108)
+    kind: int = __peekb(info + 109)
+    red_pos: int = __peekb(info + 110)
+    red_size: int = __peekb(info + 111)
+    green_pos: int = __peekb(info + 112)
+    green_size: int = __peekb(info + 113)
+    blue_pos: int = __peekb(info + 114)
+    blue_size: int = __peekb(info + 115)
+    # GRUB's Multiboot C structure aligns the RGB union to four bytes after
+    # framebuffer_type. Accept that layout as well as the packed spec layout.
+    if (red_size != 8 or green_size != 8 or blue_size != 8) {
+        red_pos = __peekb(info + 112)
+        red_size = __peekb(info + 113)
+        green_pos = __peekb(info + 114)
+        green_size = __peekb(info + 115)
+        blue_pos = __peekb(info + 116)
+        blue_size = __peekb(info + 117)
+    }
+    g_graphics_error_stage = 3
+    if (fb_high != 0 or fb_low == 0 or kind != 1 or bpp != 32 or
+        red_size != 8 or green_size != 8 or blue_size != 8 or
+        red_pos + 8 > 32 or green_pos + 8 > 32 or blue_pos + 8 > 32 or
+        width < 640 or width > 1920 or height < 480 or height > 1200 or
+        pitch < width * 4 or pitch > 8192) { return false }
+    bytes: int = pitch * height
+    g_graphics_error_stage = 4
+    if (bytes <= 0 or bytes > 0x01000000 or fb_low + bytes < fb_low) { return false }
+
+    const FB_VIRTUAL_BASE: int = 0xFE000000
+    phys_page: int = fb_low & 0xFFFFF000
+    offset: int = fb_low & 0xFFF
+    pages: int = (offset + bytes + 4095) / 4096
+    page: int = 0
+    while (page < pages) {
+        if (not vmm_map_in(g_page_dir, FB_VIRTUAL_BASE + page * 4096,
+            phys_page + page * 4096, 0x1A)) {
+            g_graphics_error_stage = 5
+            rollback: int = 0
+            while (rollback < page) {
+                vmm_unmap_in(g_page_dir, FB_VIRTUAL_BASE + rollback * 4096)
+                rollback += 1
+            }
+            return false
+        }
+        page += 1
+    }
+
+    g_graphics_width = width
+    g_graphics_height = height
+    g_graphics_pitch = pitch
+    g_graphics_term_w = width - 200
+    if (g_graphics_term_w > 960) { g_graphics_term_w = 960 }
+    if (g_graphics_term_w < 420) { g_graphics_term_w = width - 40 }
+    g_graphics_term_h = height - 240
+    if (g_graphics_term_h > 620) { g_graphics_term_h = 620 }
+    if (g_graphics_term_h < 300) { g_graphics_term_h = height - 116 }
+    g_graphics_term_x = (width - g_graphics_term_w) / 2
+    g_graphics_term_y = (height - g_graphics_taskbar_height -
+        g_graphics_term_h) / 2
+    if (g_graphics_term_y < 20) { g_graphics_term_y = 20 }
+    g_graphics_restore_x = g_graphics_term_x
+    g_graphics_restore_y = g_graphics_term_y
+    g_graphics_restore_w = g_graphics_term_w
+    g_graphics_restore_h = g_graphics_term_h
+    g_graphics_mouse_x = width / 2
+    g_graphics_mouse_y = height / 2
+    g_graphics_mouse_buttons = 0
+    g_graphics_cursor_visible = false
+    g_graphics_cursor_save = kmalloc(16 * 20 * 4)
+    g_graphics_red_pos = red_pos
+    g_graphics_green_pos = green_pos
+    g_graphics_blue_pos = blue_pos
+    g_graphics_fast = false
+    if (green_pos == 8 and ((red_pos == 16 and blue_pos == 0) or
+        (red_pos == 0 and blue_pos == 16))) { g_graphics_fast = true }
+    g_graphics_fb = FB_VIRTUAL_BASE + offset
+    g_graphics_font = graphics_font_address()
+    g_graphics_ui_font = graphics_ui_font_address()
+    g_graphics_backbuffer = 0
+    pixels: int = width * height
+    if (pixels > 0 and pixels <= 786432) {
+        g_graphics_backbuffer = kmalloc(pixels * 4)
+    }
+    g_graphics_console_cols = 80
+    g_graphics_console_rows = 25
+    g_graphics_console_cells = kmalloc(80 * 25 * 4)
+    if (g_graphics_console_cells == 0) {
+        g_graphics_error_stage = 6
+        if (g_graphics_backbuffer != 0) { kfree(g_graphics_backbuffer) }
+        g_graphics_backbuffer = 0
+        return false
+    }
+    g_graphics_window_table = kmalloc(8 * 112)
+    if (g_graphics_window_table == 0) {
+        g_graphics_error_stage = 6
+        kfree(g_graphics_console_cells)
+        g_graphics_console_cells = 0
+        if (g_graphics_backbuffer != 0) { kfree(g_graphics_backbuffer) }
+        g_graphics_backbuffer = 0
+        return false
+    }
+    i: int = 0
+    while (i < 8 * 112) {
+        __pokeb(g_graphics_window_table + i, 0)
+        i += 1
+    }
+    g_graphics_window_focus = 0
+    g_graphics_window_drag = -1
+    g_graphics_window_z = 0
+    g_graphics_context_open = false
+    g_graphics_context_icon = -1
+    g_graphics_icon_selected = -1
+    g_graphics_icon_last_click = -1
+    g_graphics_icon_last_click_tick = 0
+    g_graphics_theme = 0
+    g_graphics_settings_dirty = false
+    g_graphics_pending_app = 0
+    g_graphics_pending_icon = -1
+    g_graphics_pending_parent = 1
+    g_graphics_icon_count = 0
+    g_graphics_icon_paths = kmalloc(8 * 32)
+    g_graphics_wallpaper_path = kmalloc(32)
+    g_graphics_wallpaper_rgba = 0
+    g_graphics_wallpaper_width = 0
+    g_graphics_wallpaper_height = 0
+    if (g_graphics_icon_paths == 0 or g_graphics_wallpaper_path == 0) {
+        g_graphics_error_stage = 8
+        return false
+    }
+    i = 0
+    while (i < 8 * 32) {
+        __pokeb(g_graphics_icon_paths + i, 0)
+        i += 1
+    }
+    i = 0
+    while (i < 32) {
+        __pokeb(g_graphics_wallpaper_path + i, 0)
+        i += 1
+    }
+    if (g_graphics_wallpaper_cache != 0) {
+        kfree(g_graphics_wallpaper_cache)
+    }
+    g_graphics_wallpaper_cache = 0
+    if (g_graphics_backbuffer != 0) {
+        g_graphics_wallpaper_cache = kmalloc(pixels * 4)
+    }
+    g_graphics_ready = true
+    g_graphics_error_stage = 7
+    graphics_update_wallpaper_cache()
+    graphics_draw_desktop()
+    g_graphics_console_active = true
+    graphics_console_clear(0x0F)
+    graphics_draw_taskbar()
+    graphics_present()
+    graphics_cursor_show()
+    g_graphics_error_stage = 0
+    return true
+}
+
+func graphics_redraw() -> void {
+    if (not g_graphics_ready) { return }
+    g_graphics_clip_active = false
+    graphics_draw_desktop()
+    graphics_draw_console_cells()
+    graphics_draw_application_windows()
+    graphics_draw_taskbar()
+    if (g_graphics_start_open) { graphics_draw_start_menu() }
+    if (g_graphics_context_open) { graphics_draw_context_menu() }
+    if (g_graphics_about_open) { graphics_draw_about_dialog() }
+    graphics_present()
+}
+
+func graphics_draw_console_cells() -> void {
+    if (not g_graphics_terminal_open or g_graphics_terminal_minimized) { return }
+    row_start: int = 0
+    row_end: int = g_graphics_console_rows
+    col_start: int = 0
+    col_end: int = g_graphics_console_cols
+    if (g_graphics_clip_active) {
+        if (g_graphics_console_y + row_start * 18 < g_graphics_clip_y0) {
+            row_start = (g_graphics_clip_y0 - g_graphics_console_y) / 18
+        }
+        if (g_graphics_console_y + row_end * 18 > g_graphics_clip_y1) {
+            row_end = (g_graphics_clip_y1 - g_graphics_console_y + 17) / 18
+        }
+        if (g_graphics_console_x + col_start * 10 < g_graphics_clip_x0) {
+            col_start = (g_graphics_clip_x0 - g_graphics_console_x) / 10
+        }
+        if (g_graphics_console_x + col_end * 10 > g_graphics_clip_x1) {
+            col_end = (g_graphics_clip_x1 - g_graphics_console_x + 9) / 10
+        }
+    }
+    if (row_start < 0) { row_start = 0 }
+    if (col_start < 0) { col_start = 0 }
+    if (row_end > g_graphics_console_rows) { row_end = g_graphics_console_rows }
+    if (col_end > g_graphics_console_cols) { col_end = g_graphics_console_cols }
+    row: int = row_start
+    while (row < row_end) {
+        col: int = col_start
+        while (col < col_end) {
+            cell: int = __peek(g_graphics_console_cells +
+                (row * g_graphics_console_cols + col) * 4)
+            if ((cell & 255) != 32) { graphics_console_draw_cell(row, col) }
+            col += 1
+        }
+        row += 1
+    }
+}
+
+func graphics_redraw_region(x: int, y: int, width: int, height: int) -> void {
+    if (not g_graphics_ready or width <= 0 or height <= 0) { return }
+    if (x < 0) {
+        width += x
+        x = 0
+    }
+    if (y < 0) {
+        height += y
+        y = 0
+    }
+    if (x >= g_graphics_width or y >= g_graphics_height) { return }
+    if (x + width > g_graphics_width) { width = g_graphics_width - x }
+    if (y + height > g_graphics_height) { height = g_graphics_height - y }
+    if (width <= 0 or height <= 0) { return }
+    g_graphics_clip_x0 = x
+    g_graphics_clip_y0 = y
+    g_graphics_clip_x1 = x + width
+    g_graphics_clip_y1 = y + height
+    g_graphics_clip_active = true
+    graphics_draw_desktop()
+    graphics_draw_console_cells()
+    graphics_draw_application_windows()
+    graphics_draw_taskbar()
+    if (g_graphics_start_open) { graphics_draw_start_menu() }
+    if (g_graphics_context_open) { graphics_draw_context_menu() }
+    if (g_graphics_about_open) { graphics_draw_about_dialog() }
+    g_graphics_clip_active = false
+    graphics_present_rect(x, y, width, height)
+}
+
+func graphics_desktop_reset() -> bool {
+    if (not g_graphics_ready) { return false }
+    g_graphics_start_open = false
+    g_graphics_about_open = false
+    g_graphics_terminal_open = true
+    g_graphics_terminal_minimized = false
+    g_graphics_terminal_maximized = false
+    g_graphics_term_x = g_graphics_restore_x
+    g_graphics_term_y = g_graphics_restore_y
+    g_graphics_term_w = g_graphics_restore_w
+    g_graphics_term_h = g_graphics_restore_h
+    graphics_redraw()
+    return true
+}
+
+func graphics_keyboard_scancode(scancode: int) -> int {
+    if (not g_graphics_ready) { return 0 }
+    if (g_graphics_context_open) {
+        if (scancode == 0x01) {
+            g_graphics_context_open = false
+            g_graphics_context_icon = -1
+            graphics_redraw()
+        }
+        return -1
+    }
+    if (g_graphics_about_open) {
+        if (scancode == 0x01 or scancode == 0x1C or scancode == 0x3B) {
+            g_graphics_about_open = false
+            graphics_redraw()
+        }
+        return -1
+    }
+    if (g_graphics_start_open) {
+        if (scancode == 0x01 or scancode == 0x3B) {
+            g_graphics_start_open = false
+            graphics_redraw()
+            return -1
+        }
+        if (scancode == 0x48) {
+            g_graphics_start_selection -= 1
+            if (g_graphics_start_selection < 0) { g_graphics_start_selection = 4 }
+            graphics_redraw()
+            return -1
+        }
+        if (scancode == 0x50) {
+            g_graphics_start_selection += 1
+            if (g_graphics_start_selection >= 5) { g_graphics_start_selection = 0 }
+            graphics_redraw()
+            return -1
+        }
+        if (scancode == 0x1C) {
+            selection: int = g_graphics_start_selection
+            g_graphics_start_open = false
+            if (selection == 4) {
+                g_graphics_about_open = true
+                graphics_redraw()
+                return -1
+            }
+            if (selection == 0) {
+                g_graphics_terminal_open = true
+                g_graphics_terminal_minimized = false
+            }
+            graphics_redraw()
+            if (selection == 1) { graphics_queue_desktop_app(1, -1) }
+            if (selection == 2) { graphics_queue_desktop_app(2, -1) }
+            if (selection == 3) { graphics_queue_desktop_app(3, -1) }
+            return -1
+        }
+        return -1
+    }
+    if (scancode == 0x3B or scancode == 0x01) {
+        g_graphics_start_open = true
+        g_graphics_start_selection = 0
+        graphics_redraw()
+        return -1
+    }
+    if (scancode == 0x3C) {
+        graphics_queue_desktop_app(1, -1)
+        return -1
+    } # F2: Files
+    if (scancode == 0x3D) { return 3 } # F3: Network
+    if (scancode == 0x3E) {
+        graphics_queue_desktop_app(3, -1)
+        return -1
+    } # F4: Processes
+    if (scancode == 0x3F) {
+        graphics_queue_desktop_app(2, -1)
+        return -1
+    } # F5: Notepad
+    return 0
+}
+
+func graphics_move_terminal_surface(old_x: int, old_y: int,
+    new_x: int, new_y: int, surface_w: int, surface_h: int) -> void {
+    row: int = 0
+    if (new_y > old_y) { row = surface_h - 1 }
+    while ((new_y > old_y and row >= 0) or
+        (new_y <= old_y and row < surface_h)) {
+        source_y: int = old_y + row
+        destination_y: int = new_y + row
+        source_backbuffer: int = g_graphics_backbuffer +
+            (source_y * g_graphics_width + old_x) * 4
+        destination_backbuffer: int = g_graphics_backbuffer +
+            (destination_y * g_graphics_width + new_x) * 4
+        graphics_memmove_bytes(destination_backbuffer, source_backbuffer,
+            surface_w * 4)
+        source_framebuffer: int = g_graphics_fb +
+            source_y * g_graphics_pitch + old_x * 4
+        destination_framebuffer: int = g_graphics_fb +
+            destination_y * g_graphics_pitch + new_x * 4
+        graphics_memmove_bytes(destination_framebuffer, source_framebuffer,
+            surface_w * 4)
+        if (new_y > old_y) { row -= 1 }
+        else { row += 1 }
+    }
+}
+
+func graphics_has_visible_application_window() -> bool {
+    slot: int = 0
+    while (slot < 8) {
+        if (graphics_window_field(slot, 4) != 0 and
+            graphics_window_field(slot, 40) == 0) { return true }
+        slot += 1
+    }
+    return false
+}
+
+func graphics_move_terminal_window_by(dx: int, dy: int) -> bool {
+    if (g_graphics_backbuffer == 0) { return false }
+    old_x: int = g_graphics_term_x
+    old_y: int = g_graphics_term_y
+    surface_w: int = g_graphics_term_w
+    surface_h: int = g_graphics_term_h
+    new_x: int = old_x + dx
+    new_y: int = old_y + dy
+    min_x: int = 72
+    max_x: int = g_graphics_width - surface_w
+    if (max_x < min_x) { max_x = min_x }
+    if (new_x < min_x) { new_x = min_x }
+    if (new_x > max_x) { new_x = max_x }
+    max_y: int = g_graphics_height - g_graphics_taskbar_height - surface_h
+    if (max_y < 0) { max_y = 0 }
+    if (new_y < 0) { new_y = 0 }
+    if (new_y > max_y) { new_y = max_y }
+    if (new_x == old_x and new_y == old_y) { return true }
+
+    intersection_left: int = old_x
+    if (new_x > intersection_left) { intersection_left = new_x }
+    intersection_top: int = old_y
+    if (new_y > intersection_top) { intersection_top = new_y }
+    intersection_right: int = old_x + surface_w
+    if (new_x + surface_w < intersection_right) {
+        intersection_right = new_x + surface_w
+    }
+    intersection_bottom: int = old_y + surface_h
+    if (new_y + surface_h < intersection_bottom) {
+        intersection_bottom = new_y + surface_h
+    }
+    if (intersection_left >= intersection_right or
+        intersection_top >= intersection_bottom) {
+        g_graphics_term_x = new_x
+        g_graphics_term_y = new_y
+        g_graphics_console_x = new_x + 20
+        g_graphics_console_y = new_y + g_graphics_window_content_top + 14
+        left: int = old_x
+        top: int = old_y
+        if (new_x < left) { left = new_x }
+        if (new_y < top) { top = new_y }
+        right: int = old_x + surface_w
+        bottom: int = old_y + surface_h
+        if (new_x + surface_w > right) { right = new_x + surface_w }
+        if (new_y + surface_h > bottom) { bottom = new_y + surface_h }
+        graphics_redraw_region(left, top, right - left, bottom - top)
+        return true
+    }
+    if (graphics_has_visible_application_window()) {
+        g_graphics_term_x = new_x
+        g_graphics_term_y = new_y
+        g_graphics_console_x = new_x + 20
+        g_graphics_console_y = new_y + g_graphics_window_content_top + 14
+        left: int = old_x
+        top: int = old_y
+        if (new_x < left) { left = new_x }
+        if (new_y < top) { top = new_y }
+        right: int = old_x + surface_w
+        bottom: int = old_y + surface_h
+        if (new_x + surface_w > right) { right = new_x + surface_w }
+        if (new_y + surface_h > bottom) { bottom = new_y + surface_h }
+        graphics_redraw_region(left, top, right - left, bottom - top)
+        return true
+    }
+
+    graphics_move_terminal_surface(old_x, old_y, new_x, new_y,
+        surface_w, surface_h)
+    g_graphics_term_x = new_x
+    g_graphics_term_y = new_y
+    g_graphics_console_x = new_x + 20
+    g_graphics_console_y = new_y + g_graphics_window_content_top + 14
+
+    top_height: int = intersection_top - old_y
+    if (top_height > 0) {
+        graphics_redraw_region(old_x, old_y, surface_w, top_height)
+    }
+    bottom_height: int = old_y + surface_h - intersection_bottom
+    if (bottom_height > 0) {
+        graphics_redraw_region(old_x, intersection_bottom,
+            surface_w, bottom_height)
+    }
+    left_width: int = intersection_left - old_x
+    if (left_width > 0) {
+        graphics_redraw_region(old_x, intersection_top, left_width,
+            intersection_bottom - intersection_top)
+    }
+    right_width: int = old_x + surface_w - intersection_right
+    if (right_width > 0) {
+        graphics_redraw_region(intersection_right, intersection_top, right_width,
+            intersection_bottom - intersection_top)
+    }
+    return true
+}
+
+func graphics_mouse_event(dx: int, dy: int, buttons: int) -> int {
+    if (not g_graphics_ready) { return 0 }
+    g_graphics_cursor_defer = true
+    graphics_cursor_hide()
+
+    g_graphics_mouse_x += dx
+    g_graphics_mouse_y += dy
+    if (g_graphics_mouse_x < 0) { g_graphics_mouse_x = 0 }
+    if (g_graphics_mouse_y < 0) { g_graphics_mouse_y = 0 }
+    if (g_graphics_mouse_x >= g_graphics_width) {
+        g_graphics_mouse_x = g_graphics_width - 1
+    }
+    if (g_graphics_mouse_y >= g_graphics_height) {
+        g_graphics_mouse_y = g_graphics_height - 1
+    }
+
+    left_down: bool = (buttons & 1) != 0
+    left_pressed: bool = left_down and (g_graphics_mouse_buttons & 1) == 0
+    right_pressed: bool = (buttons & 2) != 0 and
+        (g_graphics_mouse_buttons & 2) == 0
+    redraw: bool = false
+    action: int = 0
+    terminal_under_pointer: bool = g_graphics_terminal_open and
+        not g_graphics_terminal_minimized and
+        g_graphics_mouse_x >= g_graphics_term_x and
+        g_graphics_mouse_x < g_graphics_term_x + g_graphics_term_w and
+        g_graphics_mouse_y >= g_graphics_term_y and
+        g_graphics_mouse_y < g_graphics_term_y + g_graphics_term_h
+    desktop_icon_id: int = -1
+    if (not terminal_under_pointer) {
+        desktop_icon_id = graphics_desktop_icon_at(
+            g_graphics_mouse_x, g_graphics_mouse_y)
+    }
+
+    if (right_pressed and not g_graphics_start_open and not g_graphics_about_open) {
+        app_under_pointer: int = graphics_window_top_at(
+            g_graphics_mouse_x, g_graphics_mouse_y)
+        if (not terminal_under_pointer and app_under_pointer < 0 and
+            g_graphics_window_drag < 0) {
+            g_graphics_context_x = g_graphics_mouse_x
+            g_graphics_context_y = g_graphics_mouse_y
+            g_graphics_icon_last_click = -1
+            g_graphics_context_icon = desktop_icon_id
+            if (desktop_icon_id >= 0) {
+                g_graphics_icon_selected = desktop_icon_id
+            } else {
+                g_graphics_icon_selected = -1
+            }
+            g_graphics_context_open = true
+            g_graphics_dragging = false
+            graphics_redraw()
+            g_graphics_mouse_buttons = buttons
+            g_graphics_cursor_defer = false
+            graphics_cursor_show()
+            return 0
+        }
+    }
+
+    if (graphics_window_mouse_event(dx, dy, buttons, left_pressed)) {
+        g_graphics_mouse_buttons = buttons
+        g_graphics_cursor_defer = false
+        graphics_cursor_show()
+        return 0
+    }
+
+    if (g_graphics_dragging) {
+        if (left_down) {
+            g_graphics_drag_accum_x += dx
+            g_graphics_drag_accum_y += dy
+        }
+        drag_x: int = g_graphics_drag_accum_x
+        drag_y: int = g_graphics_drag_accum_y
+        if (drag_x < 0) { drag_x = 0 - drag_x }
+        if (drag_y < 0) { drag_y = 0 - drag_y }
+        if (drag_x >= 2 or drag_y >= 2 or not left_down) {
+            moved: bool = graphics_move_terminal_window_by(
+                g_graphics_drag_accum_x, g_graphics_drag_accum_y)
+            g_graphics_drag_accum_x = 0
+            g_graphics_drag_accum_y = 0
+            if (not moved) { redraw = true }
+        }
+        if (not left_down) { g_graphics_dragging = false }
+    }
+
+    if (left_pressed and g_graphics_about_open) {
+        g_graphics_about_open = false
+        redraw = true
+    } elif (left_pressed and g_graphics_context_open) {
+        menu_x: int = g_graphics_context_x
+        menu_y: int = g_graphics_context_y
+        if (menu_x + 224 > g_graphics_width) { menu_x = g_graphics_width - 224 }
+        if (menu_y + 132 > g_graphics_height - g_graphics_taskbar_height) {
+            menu_y = g_graphics_height - g_graphics_taskbar_height - 132
+        }
+        if (menu_x < 4) { menu_x = 4 }
+        if (menu_y < 4) { menu_y = 4 }
+        if (g_graphics_mouse_x >= menu_x and g_graphics_mouse_x < menu_x + 224 and
+            g_graphics_mouse_y >= menu_y + 39 and g_graphics_mouse_y < menu_y + 67) {
+            if (g_graphics_context_icon >= 3) {
+                graphics_queue_desktop_app(6, g_graphics_context_icon - 3)
+            } elif (g_graphics_context_icon == 0) {
+                graphics_queue_desktop_app(1, -1)
+            } elif (g_graphics_context_icon == 1) {
+                g_graphics_terminal_open = true
+                g_graphics_terminal_minimized = false
+                redraw = true
+            } elif (g_graphics_context_icon == 2) {
+                action = 3
+            } else {
+                graphics_queue_desktop_app(5, -1)
+            }
+        } elif (g_graphics_mouse_x >= menu_x and g_graphics_mouse_x < menu_x + 224 and
+            g_graphics_mouse_y >= menu_y + 67 and g_graphics_mouse_y < menu_y + 95) {
+            if (g_graphics_context_icon >= 3) {
+                graphics_queue_desktop_app(7, g_graphics_context_icon - 3)
+            } elif (g_graphics_context_icon < 0) {
+                g_graphics_theme = 1 - g_graphics_theme
+                g_graphics_settings_dirty = true
+                graphics_update_wallpaper_cache()
+                redraw = true
+            }
+        } elif (g_graphics_mouse_x >= menu_x and g_graphics_mouse_x < menu_x + 224 and
+            g_graphics_mouse_y >= menu_y + 95 and g_graphics_mouse_y < menu_y + 123) {
+            if (g_graphics_context_icon >= 3 and
+                graphics_desktop_icon_can_uninstall(g_graphics_context_icon - 3)) {
+                graphics_queue_desktop_app(8, g_graphics_context_icon - 3)
+            } elif (g_graphics_context_icon < 0) {
+                graphics_queue_desktop_app(4, -1)
+            }
+        }
+        g_graphics_context_open = false
+        g_graphics_context_icon = -1
+        redraw = true
+    } elif (left_pressed and g_graphics_start_open) {
+        menu_x: int = 12
+        menu_y: int = g_graphics_height - g_graphics_taskbar_height - 300
+        if (g_graphics_mouse_x >= menu_x and g_graphics_mouse_x < menu_x + 330 and
+            g_graphics_mouse_y >= menu_y + 78 and
+            g_graphics_mouse_y < menu_y + 78 + 5 * 36) {
+            selection: int = (g_graphics_mouse_y - menu_y - 78) / 36
+            g_graphics_start_selection = selection
+            g_graphics_start_open = false
+            if (selection == 4) {
+                g_graphics_about_open = true
+            } else {
+                if (selection == 0) {
+                    g_graphics_terminal_open = true
+                    g_graphics_terminal_minimized = false
+                }
+                if (selection == 1) { graphics_queue_desktop_app(1, -1) }
+                elif (selection == 2) { graphics_queue_desktop_app(2, -1) }
+                elif (selection == 3) { graphics_queue_desktop_app(3, -1) }
+            }
+            redraw = true
+        } else {
+            g_graphics_start_open = false
+            redraw = true
+        }
+    } elif (left_pressed and desktop_icon_id >= 0) {
+        if (g_graphics_icon_selected != desktop_icon_id) {
+            g_graphics_icon_selected = desktop_icon_id
+            redraw = true
+        }
+        click_tick: int = g_tick_count
+        if (g_graphics_icon_last_click == desktop_icon_id and
+            click_tick - g_graphics_icon_last_click_tick <= 50) {
+            g_graphics_icon_last_click = -1
+            if (desktop_icon_id == 0) {
+                graphics_queue_desktop_app(1, -1)
+            } elif (desktop_icon_id == 1) {
+                g_graphics_terminal_open = true
+                g_graphics_terminal_minimized = false
+                redraw = true
+            } elif (desktop_icon_id == 2) {
+                action = 3
+            } else {
+                graphics_queue_desktop_app(6, desktop_icon_id - 3)
+            }
+        } else {
+            g_graphics_icon_last_click = desktop_icon_id
+            g_graphics_icon_last_click_tick = click_tick
+        }
+    } elif (left_pressed) {
+        g_graphics_icon_last_click = -1
+        if (not terminal_under_pointer and
+            g_graphics_mouse_y < g_graphics_height - g_graphics_taskbar_height and
+            g_graphics_icon_selected >= 0) {
+            g_graphics_icon_selected = -1
+            redraw = true
+        }
+        bar_y: int = g_graphics_height - g_graphics_taskbar_height
+        if (g_graphics_mouse_y >= bar_y + 4 and g_graphics_mouse_y < bar_y + 30 and
+            g_graphics_mouse_x >= 12 and g_graphics_mouse_x < 124) {
+            g_graphics_start_open = true
+            g_graphics_start_selection = 0
+            redraw = true
+        } elif (g_graphics_mouse_y >= bar_y + 4 and g_graphics_mouse_y < bar_y + 30 and
+            g_graphics_mouse_x >= 148 and g_graphics_mouse_x < 328) {
+            g_graphics_terminal_open = true
+            g_graphics_terminal_minimized = false
+            redraw = true
+        } elif (g_graphics_width >= 800 and
+            g_graphics_mouse_y >= bar_y + 4 and g_graphics_mouse_y < bar_y + 30 and
+            g_graphics_mouse_x >= 350 and g_graphics_mouse_x < 392) {
+            graphics_queue_desktop_app(1, -1)
+        } elif (g_graphics_width >= 800 and
+            g_graphics_mouse_y >= bar_y + 4 and g_graphics_mouse_y < bar_y + 30 and
+            g_graphics_mouse_x >= 408 and g_graphics_mouse_x < 450) {
+            action = 3
+        } elif (g_graphics_width >= 800 and
+            g_graphics_mouse_y >= bar_y + 4 and g_graphics_mouse_y < bar_y + 30 and
+            g_graphics_mouse_x >= 466 and g_graphics_mouse_x < 508) {
+            graphics_queue_desktop_app(3, -1)
+        } elif (g_graphics_terminal_open and not g_graphics_terminal_minimized and
+            g_graphics_mouse_x >= g_graphics_term_x and
+            g_graphics_mouse_x < g_graphics_term_x + g_graphics_term_w and
+            g_graphics_mouse_y >= g_graphics_term_y + 1 and
+            g_graphics_mouse_y < g_graphics_term_y +
+                g_graphics_window_titlebar_height + 1) {
+            controls_x: int = g_graphics_term_x + g_graphics_term_w - 86
+            if (g_graphics_mouse_x >= controls_x + 54 and
+                g_graphics_mouse_x < controls_x + 78) {
+                g_graphics_terminal_open = false
+                g_graphics_terminal_minimized = false
+                g_graphics_terminal_maximized = false
+                g_graphics_term_x = g_graphics_restore_x
+                g_graphics_term_y = g_graphics_restore_y
+                g_graphics_term_w = g_graphics_restore_w
+                g_graphics_term_h = g_graphics_restore_h
+                redraw = true
+            } elif (g_graphics_mouse_x >= controls_x + 27 and
+                g_graphics_mouse_x < controls_x + 51) {
+                if (g_graphics_terminal_maximized) {
+                    g_graphics_terminal_maximized = false
+                    g_graphics_term_x = g_graphics_restore_x
+                    g_graphics_term_y = g_graphics_restore_y
+                    g_graphics_term_w = g_graphics_restore_w
+                    g_graphics_term_h = g_graphics_restore_h
+                } else {
+                    g_graphics_restore_x = g_graphics_term_x
+                    g_graphics_restore_y = g_graphics_term_y
+                    g_graphics_restore_w = g_graphics_term_w
+                    g_graphics_restore_h = g_graphics_term_h
+                    g_graphics_terminal_maximized = true
+                }
+                redraw = true
+            } elif (g_graphics_mouse_x >= controls_x and
+                g_graphics_mouse_x < controls_x + 24) {
+                g_graphics_terminal_minimized = true
+                redraw = true
+            } else {
+                g_graphics_dragging = not g_graphics_terminal_maximized
+                g_graphics_drag_accum_x = 0
+                g_graphics_drag_accum_y = 0
+            }
+        }
+    }
+
+    if (redraw) { graphics_redraw() }
+    g_graphics_mouse_buttons = buttons
+    g_graphics_cursor_defer = false
+    graphics_cursor_show()
+    return action
+}
+
+func graphics_gui_fill_rect(x: int, y: int, width: int, height: int,
+    color: int) -> int {
+    if (not g_graphics_ready or x < 0 or y < 0 or width <= 0 or height <= 0 or
+        width > g_graphics_width or height > g_graphics_height or
+        x >= g_graphics_width or y >= g_graphics_height) { return -1 }
+    if (x + width > g_graphics_width) { width = g_graphics_width - x }
+    if (y + height > g_graphics_height) { height = g_graphics_height - y }
+    graphics_fill_rect(x, y, width, height, color)
+    return 0
+}
+
+func graphics_gui_draw_line(x1: int, y1: int, x2: int, y2: int,
+    color: int) -> int {
+    if (not g_graphics_ready or x1 < 0 or y1 < 0 or x2 < 0 or y2 < 0 or
+        x1 >= g_graphics_width or x2 >= g_graphics_width or
+        y1 >= g_graphics_height or y2 >= g_graphics_height) { return -1 }
+    dx: int = x2 - x1
+    if (dx < 0) { dx = 0 - dx }
+    dy: int = y2 - y1
+    if (dy < 0) { dy = 0 - dy }
+    sx: int = 1
+    sy: int = 1
+    if (x1 > x2) { sx = -1 }
+    if (y1 > y2) { sy = -1 }
+    err: int = dx - dy
+    while (true) {
+        graphics_pixel(x1, y1, color)
+        if (x1 == x2 and y1 == y2) { break }
+        twice: int = err * 2
+        if (twice > (0 - dy)) {
+            err -= dy
+            x1 += sx
+        }
+        if (twice < dx) {
+            err += dx
+            y1 += sy
+        }
+    }
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Visual polish helpers: gradient wallpaper, rounded rectangles, soft shadows,
+# translucent panels. All of them draw into the back buffer only.
+# ---------------------------------------------------------------------------
+
+func graphics_path_is_png(path: int) -> bool {
+    length: int = kstrlen(path)
+    if (length < 5) { return false }
+    return __peekb(path + length - 4) == 46 and
+        __peekb(path + length - 3) == 112 and
+        __peekb(path + length - 2) == 110 and
+        __peekb(path + length - 1) == 103
+}
+
+func graphics_desktop_icon_is_program(index: int) -> bool {
+    if (index < 0 or index >= g_graphics_icon_count or index >= 8) {
+        return false
+    }
+    path: int = g_graphics_icon_paths + index * 32
+    length: int = kstrlen(path)
+    return length >= 3 and __peekb(path + length - 3) == 46 and
+        __peekb(path + length - 2) == 120 and __peekb(path + length - 1) == 102
+}
+
+func graphics_desktop_icon_can_uninstall(index: int) -> bool {
+    if (not graphics_desktop_icon_is_program(index)) { return false }
+    path: int = g_graphics_icon_paths + index * 32
+    length: int = kstrlen(path)
+    if (length < 5 or __peekb(path) != 47) { return false }
+    if ((__peekb(path) == 47 and __peekb(path + 1) == 98 and
+        __peekb(path + 2) == 105 and __peekb(path + 3) == 110 and
+        __peekb(path + 4) == 47) or
+        (__peekb(path + 1) == 104 and __peekb(path + 2) == 111 and
+        __peekb(path + 3) == 109 and __peekb(path + 4) == 101 and
+        __peekb(path + 5) == 47)) { return true }
+    i: int = 1
+    while (i < length) {
+        if (__peekb(path + i) == 47) { return false }
+        i += 1
+    }
+    return true
+}
+
+func graphics_desktop_add_icon(path: int) -> int {
+    if (not g_graphics_ready or g_graphics_icon_paths == 0 or path == 0 or
+        not fs_ensure_mounted() or not fs_find(path) or g_fs_found_is_dir) {
+        return -1
+    }
+    length: int = kstrlen(path)
+    if (length < 1 or length > 31) { return -1 }
+    slot: int = 0
+    while (slot < g_graphics_icon_count) {
+        existing: int = g_graphics_icon_paths + slot * 32
+        if (kstreq(existing, path)) { return 0 }
+        slot += 1
+    }
+    if (g_graphics_icon_count >= 8) { return -1 }
+    destination: int = g_graphics_icon_paths + g_graphics_icon_count * 32
+    i: int = 0
+    while (i < 32) {
+        value: int = 0
+        if (i < length) { value = __peekb(path + i) }
+        __pokeb(destination + i, value)
+        i += 1
+    }
+    g_graphics_icon_count += 1
+    g_graphics_settings_dirty = true
+    graphics_redraw()
+    return 0
+}
+
+func graphics_desktop_remove_icon(index: int) -> bool {
+    if (index < 0 or index >= g_graphics_icon_count or index >= 8) {
+        return false
+    }
+    slot: int = index
+    while (slot + 1 < g_graphics_icon_count) {
+        destination: int = g_graphics_icon_paths + slot * 32
+        source: int = destination + 32
+        i: int = 0
+        while (i < 32) {
+            __pokeb(destination + i, __peekb(source + i))
+            i += 1
+        }
+        slot += 1
+    }
+    last_path: int = g_graphics_icon_paths + (g_graphics_icon_count - 1) * 32
+    i: int = 0
+    while (i < 32) {
+        __pokeb(last_path + i, 0)
+        i += 1
+    }
+    g_graphics_icon_count -= 1
+    removed_id: int = index + 3
+    if (g_graphics_icon_selected == removed_id) {
+        g_graphics_icon_selected = -1
+    } elif (g_graphics_icon_selected > removed_id) {
+        g_graphics_icon_selected -= 1
+    }
+    if (g_graphics_icon_last_click == removed_id) {
+        g_graphics_icon_last_click = -1
+    } elif (g_graphics_icon_last_click > removed_id) {
+        g_graphics_icon_last_click -= 1
+    }
+    g_graphics_settings_dirty = true
+    graphics_redraw()
+    return true
+}
+
+func graphics_desktop_set_wallpaper(path: int) -> int {
+    if (not g_graphics_ready or path == 0 or not graphics_path_is_png(path) or
+        not fs_ensure_mounted() or not fs_find(path) or g_fs_found_is_dir or
+        g_fs_found_size < 24 or g_fs_found_size > 1048576) { return -1 }
+    size: int = g_fs_found_size
+    old_path: int = kmalloc(32)
+    if (old_path == 0) { return -1 }
+    i: int = 0
+    while (i < 32) {
+        __pokeb(old_path + i, __peekb(g_graphics_wallpaper_path + i))
+        i += 1
+    }
+    restore_old: bool = __peekb(old_path) != 0 and not kstreq(old_path, path)
+    rebuild_cache: bool = g_graphics_wallpaper_cache != 0
+    if (g_graphics_wallpaper_cache != 0) {
+        kfree(g_graphics_wallpaper_cache)
+        g_graphics_wallpaper_cache = 0
+    }
+    if (g_graphics_wallpaper_rgba != 0) {
+        merlin_png_free(g_graphics_wallpaper_rgba)
+        g_graphics_wallpaper_rgba = 0
+        g_graphics_wallpaper_width = 0
+        g_graphics_wallpaper_height = 0
+    }
+    file_data: int = kmalloc(size)
+    dimensions: int = kmalloc(12)
+    if (file_data == 0 or dimensions == 0) {
+        if (file_data != 0) { kfree(file_data) }
+        if (dimensions != 0) { kfree(dimensions) }
+        if (restore_old and graphics_desktop_set_wallpaper(old_path) == 0) {
+            kfree(old_path)
+            return -1
+        }
+        graphics_wallpaper_restore_cache(rebuild_cache)
+        kfree(old_path)
+        return -1
+    }
+    read_size: int = fs_read(path, file_data, size)
+    if (read_size < size) {
+        kfree(file_data)
+        kfree(dimensions)
+        if (restore_old and graphics_desktop_set_wallpaper(old_path) == 0) {
+            kfree(old_path)
+            return -1
+        }
+        graphics_wallpaper_restore_cache(rebuild_cache)
+        kfree(old_path)
+        return -1
+    }
+    __poke(dimensions, 0)
+    __poke(dimensions + 4, 0)
+    __poke(dimensions + 8, 0)
+    decode_result: int = merlin_png_decode32(file_data, read_size,
+        dimensions, dimensions + 4, dimensions + 8)
+    kfree(file_data)
+    if (decode_result != 0 or __peek(dimensions + 8) == 0) {
+        kfree(dimensions)
+        if (restore_old and graphics_desktop_set_wallpaper(old_path) == 0) {
+            kfree(old_path)
+            return -1
+        }
+        graphics_wallpaper_restore_cache(rebuild_cache)
+        kfree(old_path)
+        return -1
+    }
+    g_graphics_wallpaper_rgba = __peek(dimensions + 8)
+    g_graphics_wallpaper_width = __peek(dimensions)
+    g_graphics_wallpaper_height = __peek(dimensions + 4)
+    kfree(dimensions)
+    i = 0
+    while (i < 32) {
+        value: int = 0
+        if (i < kstrlen(path)) { value = __peekb(path + i) }
+        __pokeb(g_graphics_wallpaper_path + i, value)
+        i += 1
+    }
+    pixels: int = g_graphics_width * g_graphics_height
+    if (g_graphics_backbuffer != 0) {
+        g_graphics_wallpaper_cache = kmalloc(pixels * 4)
+    }
+    g_graphics_settings_dirty = true
+    graphics_update_wallpaper_cache()
+    graphics_redraw()
+    kfree(old_path)
+    return 0
+}
+
+func graphics_wallpaper_restore_cache(rebuild: bool) -> void {
+    if (rebuild and g_graphics_wallpaper_cache == 0 and
+        g_graphics_backbuffer != 0) {
+        pixels: int = g_graphics_width * g_graphics_height
+        g_graphics_wallpaper_cache = kmalloc(pixels * 4)
+    }
+    graphics_update_wallpaper_cache()
+    graphics_redraw()
+}
+
+func graphics_config_append(output: int, position: int, text: int) -> int {
+    i: int = 0
+    while (__peekb(text + i) != 0 and position < 500) {
+        __pokeb(output + position, __peekb(text + i))
+        position += 1
+        i += 1
+    }
+    return position
+}
+
+func graphics_save_settings() -> bool {
+    buffer: int = kmalloc(512)
+    if (buffer == 0 or not fs_ensure_mounted()) {
+        if (buffer != 0) { kfree(buffer) }
+        return false
+    }
+    position: int = graphics_config_append(buffer, 0, "theme=")
+    value: int = 48
+    if (g_graphics_theme != 0) { value = 49 }
+    __pokeb(buffer + position, value)
+    position += 1
+    __pokeb(buffer + position, 10)
+    position += 1
+    if (g_graphics_wallpaper_path != 0 and
+        __peekb(g_graphics_wallpaper_path) != 0) {
+        position = graphics_config_append(buffer, position, "wallpaper=")
+        i: int = 0
+        while (__peekb(g_graphics_wallpaper_path + i) != 0 and position < 500) {
+            __pokeb(buffer + position, __peekb(g_graphics_wallpaper_path + i))
+            position += 1
+            i += 1
+        }
+        __pokeb(buffer + position, 10)
+        position += 1
+    }
+    icon: int = 0
+    while (icon < g_graphics_icon_count and position < 450) {
+        position = graphics_config_append(buffer, position, "icon=")
+        path: int = g_graphics_icon_paths + icon * 32
+        i: int = 0
+        while (__peekb(path + i) != 0 and position < 500) {
+            __pokeb(buffer + position, __peekb(path + i))
+            position += 1
+            i += 1
+        }
+        __pokeb(buffer + position, 10)
+        position += 1
+        icon += 1
+    }
+    if (not fs_find("/etc/desktop.cfg")) {
+        fs_create("/etc/desktop.cfg", 0)
+    }
+    result: bool = fs_write("/etc/desktop.cfg", buffer, position)
+    kfree(buffer)
+    if (result) { g_graphics_settings_dirty = false }
+    return result
+}
+
+func graphics_parse_path_line(buffer: int, start: int, end: int,
+    prefix_len: int, destination: int) -> bool {
+    length: int = end - start - prefix_len
+    if (length < 1 or length > 31) { return false }
+    i: int = 0
+    while (i < 32) {
+        value: int = 0
+        if (i < length) { value = __peekb(buffer + start + prefix_len + i) }
+        __pokeb(destination + i, value)
+        i += 1
+    }
+    return true
+}
+
+func graphics_load_settings() -> void {
+    if (g_graphics_icon_paths == 0 or g_graphics_wallpaper_path == 0 or
+        not fs_ensure_mounted()) {
+        return
+    }
+    if (not fs_find("/etc/desktop.cfg")) {
+        if (not g_fs_io_error and fs_create("/etc/desktop.cfg", 0)) {
+            fs_write("/etc/desktop.cfg", "theme=0\n", 8)
+        }
+        return
+    }
+    if (g_fs_found_is_dir or g_fs_found_size < 1 or g_fs_found_size > 4096) {
+        return
+    }
+    buffer: int = kmalloc(g_fs_found_size)
+    if (buffer == 0) { return }
+    size: int = fs_read("/etc/desktop.cfg", buffer, g_fs_found_size)
+    if (size > 0) {
+        start: int = 0
+        while (start < size) {
+            end: int = start
+            while (end < size and __peekb(buffer + end) != 10) { end += 1 }
+            line_len: int = end - start
+            if (line_len >= 7 and __peekb(buffer + start) == 116 and
+                __peekb(buffer + start + 1) == 104 and
+                __peekb(buffer + start + 2) == 101 and
+                __peekb(buffer + start + 3) == 109 and
+                __peekb(buffer + start + 4) == 101 and
+                __peekb(buffer + start + 5) == 61) {
+                g_graphics_theme = __peekb(buffer + start + 6) - 48
+                if (g_graphics_theme < 0 or g_graphics_theme > 1) { g_graphics_theme = 0 }
+            } elif (line_len > 10 and __peekb(buffer + start) == 119) {
+                graphics_parse_path_line(buffer, start, end, 10,
+                    g_graphics_wallpaper_path)
+            } elif (line_len > 5 and __peekb(buffer + start) == 105 and
+                g_graphics_icon_count < 8) {
+                icon_path: int = g_graphics_icon_paths + g_graphics_icon_count * 32
+                if (graphics_parse_path_line(buffer, start, end, 5, icon_path)) {
+                    g_graphics_icon_count += 1
+                }
+            }
+            start = end + 1
+        }
+    }
+    kfree(buffer)
+    if (__peekb(g_graphics_wallpaper_path) != 0) {
+        graphics_desktop_set_wallpaper(g_graphics_wallpaper_path)
+    }
+    graphics_update_wallpaper_cache()
+    g_graphics_settings_dirty = false
+    graphics_redraw()
+}
+
+func graphics_service() -> void {
+    if (g_graphics_ready and not g_graphics_cursor_defer and
+        not g_graphics_cursor_visible) {
+        graphics_cursor_show()
+    }
+    if (g_graphics_settings_dirty and g_fs_mounted) {
+        graphics_save_settings()
+    }
+}
+
+func graphics_queue_desktop_app(action: int, icon_index: int) -> void {
+    parent: int = task_foreground_pid()
+    if (parent <= 0 or task_pid_slot(parent) <= 0) { parent = 1 }
+    g_graphics_pending_parent = parent
+    g_graphics_pending_icon = icon_index
+    g_graphics_pending_app = action
+}
+
+func graphics_take_desktop_app() -> int {
+    action: int = g_graphics_pending_app
+    g_graphics_pending_app = 0
+    return action
+}
+
+func graphics_take_desktop_parent() -> int {
+    return g_graphics_pending_parent
+}
+
+func graphics_take_desktop_icon_index() -> int {
+    index: int = g_graphics_pending_icon
+    g_graphics_pending_icon = -1
+    return index
+}
+
+func graphics_copy_desktop_icon_path(index: int, output: int) -> int {
+    if (index < 0 or index >= g_graphics_icon_count or index >= 8 or
+        output == 0) { return -1 }
+    path: int = g_graphics_icon_paths + index * 32
+    length: int = kstrlen(path)
+    if (length < 1 or length > 31) { return -1 }
+    i: int = 0
+    while (i <= length) {
+        __pokeb(output + i, __peekb(path + i))
+        i += 1
+    }
+    return length
+}
+
+func graphics_take_desktop_icon_path(output: int) -> int {
+    return graphics_copy_desktop_icon_path(
+        graphics_take_desktop_icon_index(), output)
+}
+
+# Called by the shell shortcut dispatcher. Writes argv as int-cells so no
+# temporary allocation is needed while servicing a mouse interrupt.
+func graphics_copy_text_cells(output: [int], position: int, text: int,
+    length: int) -> int {
+    i: int = 0
+    while (i < length) {
+        output[position] = __peekb(text + i)
+        position += 1
+        i += 1
+    }
+    return position
+}
+
+func graphics_copy_desktop_icon_command(index: int, output: [int]) -> int {
+    if (index < 0 or index >= g_graphics_icon_count or index >= 8) { return -1 }
+    path: int = g_graphics_icon_paths + index * 32
+    length: int = kstrlen(path)
+    if (length < 1 or length > 31) { return -1 }
+    is_program: bool = length >= 3 and __peekb(path + length - 3) == 46 and
+        __peekb(path + length - 2) == 120 and __peekb(path + length - 1) == 102
+    is_png: bool = length >= 4 and __peekb(path + length - 4) == 46 and
+        __peekb(path + length - 3) == 112 and __peekb(path + length - 2) == 110 and
+        __peekb(path + length - 1) == 103
+    position: int = 0
+    if (is_program) {
+        position = graphics_copy_text_cells(output, position, path, length)
+    } elif (is_png) {
+        position = graphics_copy_text_cells(output, position, "imageview.xf", 12)
+    } else {
+        position = graphics_copy_text_cells(output, position, "notepad.xf", 10)
+    }
+    if (not is_program) {
+        output[position] = 32
+        position += 1
+        position = graphics_copy_text_cells(output, position, path, length)
+    }
+    output[position] = 0
+    return position
+}
+
+func graphics_blend_pixel(x: int, y: int, color: int, alpha: int) -> void {
+    if (alpha <= 0 or x < 0 or y < 0 or
+        x >= g_graphics_width or y >= g_graphics_height) { return }
+    graphics_pixel(x, y,
+        graphics_blend_color(color, graphics_read_pixel(x, y), alpha))
+}
+
+# alpha16 is 0..16 (16 = opaque).
+func graphics_blend_rect(x: int, y: int, width: int, height: int,
+    color: int, alpha16: int) -> void {
+    if (width <= 0 or height <= 0 or alpha16 <= 0) { return }
+    if (x < 0) {
+        width += x
+        x = 0
+    }
+    if (y < 0) {
+        height += y
+        y = 0
+    }
+    if (x >= g_graphics_width or y >= g_graphics_height) { return }
+    if (x + width > g_graphics_width) { width = g_graphics_width - x }
+    if (y + height > g_graphics_height) { height = g_graphics_height - y }
+    if (g_graphics_clip_y > 0 and y + height > g_graphics_clip_y) {
+        height = g_graphics_clip_y - y
+    }
+    if (g_graphics_clip_active) {
+        if (x < g_graphics_clip_x0) {
+            width -= g_graphics_clip_x0 - x
+            x = g_graphics_clip_x0
+        }
+        if (y < g_graphics_clip_y0) {
+            height -= g_graphics_clip_y0 - y
+            y = g_graphics_clip_y0
+        }
+        if (x + width > g_graphics_clip_x1) {
+            width = g_graphics_clip_x1 - x
+        }
+        if (y + height > g_graphics_clip_y1) {
+            height = g_graphics_clip_y1 - y
+        }
+    }
+    if (width <= 0 or height <= 0) { return }
+    if (not g_graphics_fast or g_graphics_backbuffer == 0) {
+        if (alpha16 >= 8) { graphics_fill_rect(x, y, width, height, color) }
+        return
+    }
+    packed: int = graphics_pack_color(color)
+    row: int = 0
+    while (row < height) {
+        graphics_blend_span(g_graphics_backbuffer +
+            ((y + row) * g_graphics_width + x) * 4, width, packed, alpha16)
+        row += 1
+    }
+}
+
+# Soft drop shadow for menus and dialogs: 8px right, 10px down, 8px blur.
+# Only the visible L-shaped part is blended, so it stays cheap. Damage regions
+# that include these surfaces need 16px right / 18px bottom margins.
+func graphics_draw_shadow(x: int, y: int, w: int, h: int) -> void {
+    if (not g_graphics_fast or g_graphics_backbuffer == 0) { return }
+    sx: int = x + 8
+    sy: int = y + 10
+    shade: int = 0x05030F
+    graphics_blend_rect(x + w, sy, 8, h, shade, 6)
+    graphics_blend_rect(sx, y + h, w - 8, 10, shade, 6)
+    k: int = 0
+    while (k < 8) {
+        a: int = 5 - (k * 5 + 4) / 8
+        left: int = sx - k - 1
+        right: int = sx + w + k
+        graphics_blend_rect(x + w, sy - k - 1, right - (x + w), 1, shade, a)
+        graphics_blend_rect(left, sy + h + k, right - left, 1, shade, a)
+        graphics_blend_rect(right, sy - k, 1, h + 2 * k + 1, shade, a)
+        graphics_blend_rect(left, y + h, 1, 10 + k, shade, a)
+        k += 1
+    }
+}
+
+# One scanline of a rounded rectangle. il / ir are anti-aliased corner insets
+# in 1/16 pixel units, or -1 for a square edge.
+func graphics_round_row(x: int, y: int, w: int, color: int,
+    il: int, ir: int) -> void {
+    left: int = 0
+    right: int = 0
+    if (il >= 0) {
+        left = il >> 4
+        frac_l: int = il & 15
+        if (frac_l != 0) {
+            graphics_blend_pixel(x + left, y, color, 15 - frac_l)
+            left += 1
+        }
+    }
+    if (ir >= 0) {
+        right = ir >> 4
+        frac_r: int = ir & 15
+        if (frac_r != 0) {
+            graphics_blend_pixel(x + w - 1 - right, y, color, 15 - frac_r)
+            right += 1
+        }
+    }
+    graphics_fill_rect(x + left, y, w - left - right, 1, color)
+}
+
+func graphics_corner_inset16(radius: int, row: int) -> int {
+    r16: int = radius * 16
+    cy16: int = (radius - row) * 16 - 8
+    return r16 - graphics_isqrt(r16 * r16 - cy16 * cy16)
+}
+
+# mask bits: 1 = top-left, 2 = top-right, 4 = bottom-left, 8 = bottom-right.
+func graphics_fill_round_rect(x: int, y: int, w: int, h: int, r: int,
+    color: int, mask: int) -> void {
+    if (w <= 0 or h <= 0) { return }
+    radius: int = r
+    if (radius * 2 > w) { radius = w / 2 }
+    if (radius * 2 > h) { radius = h / 2 }
+    if (radius <= 0 or radius > 30 or mask == 0) {
+        graphics_fill_rect(x, y, w, h, color)
+        return
+    }
+    row: int = 0
+    while (row < radius) {
+        inset: int = graphics_corner_inset16(radius, row)
+        tl: int = -1
+        tr: int = -1
+        bl: int = -1
+        br: int = -1
+        if ((mask & 1) != 0) { tl = inset }
+        if ((mask & 2) != 0) { tr = inset }
+        if ((mask & 4) != 0) { bl = inset }
+        if ((mask & 8) != 0) { br = inset }
+        graphics_round_row(x, y + row, w, color, tl, tr)
+        graphics_round_row(x, y + h - 1 - row, w, color, bl, br)
+        row += 1
+    }
+    graphics_fill_rect(x, y + radius, w, h - 2 * radius, color)
+}
+
+import "terminal"
+import "window"
+import "desktop"
+import "taskbar"
+import "menus"
+import "icons"
+import "wallpaper"

@@ -3,8 +3,8 @@
 # Everything here is asm because it has to be: table formats with
 # bit-packed fields, lgdt/lidt, segment reloads, and the raw interrupt
 # entry/exit sequence (pusha/iret). The actual *handling* of an
-# exception or IRQ is Falcon code -- isr_handler(int_no, err_code) and
-# irq_handler(int_no) below are just called by symbol name, the same
+# exception or IRQ is Falcon code -- isr_handler(int_no, err_code, frame) and
+# irq_handler(int_no, frame) below are just called by symbol name, the same
 # way boot.s calls main().
 
     .section .data
@@ -112,10 +112,12 @@ isr_common_stub:
 
     movl  36(%esp), %eax       # int_no
     movl  40(%esp), %ebx       # err_code
+    movl  %esp, %ecx           # complete saved frame, beginning at saved DS
+    pushl %ecx
     pushl %ebx
     pushl %eax
     call  isr_handler
-    addl  $8, %esp
+    addl  $12, %esp
 
     popl  %eax
     movw  %ax, %ds
@@ -137,9 +139,11 @@ irq_common_stub:
     movw  %ax, %gs
 
     movl  36(%esp), %eax       # int_no (32-47)
+    movl  %esp, %edx           # complete saved frame, beginning at saved DS
+    pushl %edx
     pushl %eax
     call  irq_handler
-    addl  $4, %esp
+    addl  $8, %esp
 
     popl  %eax
     movw  %ax, %ds

@@ -1,0 +1,7 @@
+import "merlin_std"
+
+func main() -> int {
+    print("Hello from a Falcon program on MerlinOS!")
+    print_int(42)
+    return 7
+}
