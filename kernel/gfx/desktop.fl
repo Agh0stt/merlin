@@ -1,29 +1,108 @@
-# Desktop canvas, shortcuts, and selection.
+# Merlin desktop shortcuts on a compact 75px icon grid.
 
 func graphics_draw_icon_selection(x: int, y: int, width: int,
     height: int) -> void {
-    graphics_blend_rect(x, y, width, height, 0xDFE8FF, 4)
-    color: int = 0xDFE8FF
-    graphics_fill_rect(x, y, width, 1, color)
-    graphics_fill_rect(x, y + height - 1, width, 1, color)
-    graphics_fill_rect(x, y, 1, height, color)
-    graphics_fill_rect(x + width - 1, y, 1, height, color)
+    if (width < 4 or height < 4) { return }
+    graphics_fill_rect(x, y, width, height, 0x000080)
+    col: int = 0
+    while (col < width) {
+        if ((col & 1) == 0) {
+            graphics_fill_rect(x + col, y, 1, 1, 0xFFFFFF)
+            graphics_fill_rect(x + col, y + height - 1, 1, 1, 0xFFFFFF)
+        }
+        col += 1
+    }
+    row: int = 1
+    while (row < height - 1) {
+        if ((row & 1) == 0) {
+            graphics_fill_rect(x, y + row, 1, 1, 0xFFFFFF)
+            graphics_fill_rect(x + width - 1, y + row, 1, 1, 0xFFFFFF)
+        }
+        row += 1
+    }
 }
 
 func graphics_desktop_icon_at(x: int, y: int) -> int {
-    if (x >= 20 and x < 76 and y >= 42 and y < 112) { return 0 }
-    if (x >= 20 and x < 76 and y >= 120 and y < 190) { return 1 }
-    if (x >= 20 and x < 76 and y >= 202 and y < 275) { return 2 }
-    if (x < 14 or x >= 206 or y < 292) { return -1 }
-    col: int = 0
-    if (x >= 110) { col = 1 }
-    row: int = (y - 292) / 96
-    if (y >= 292 + row * 96 + 76) { return -1 }
-    index: int = row * 2 + col
-    if (index < 0 or index >= g_graphics_icon_count or index >= 8) {
-        return -1
+    if (x < 0 or x >= 150 or y < 0 or
+        y >= g_graphics_height - g_graphics_taskbar_height) { return -1 }
+    col: int = x / 75
+    row: int = y / 75
+    slot: int = row * 2 + col
+    if (slot < 3) { return slot }
+    if (slot - 3 >= g_graphics_icon_count or slot >= 19) { return -1 }
+    return slot
+}
+
+func graphics_draw_desktop_label(center_x: int, y: int, text: int,
+    length: int, selected: bool) -> void {
+    if (text == 0 or length <= 0) { return }
+    if (length > 31) { length = 31 }
+
+    first_len: int = length
+    second_start: int = -1
+    i: int = 0
+    while (i < length) {
+        if (__peekb(text + i) == 32) {
+            first_len = i
+            second_start = i + 1
+            break
+        }
+        i += 1
     }
-    return index + 3
+    second_len: int = 0
+    if (second_start >= 0) {
+        second_len = length - second_start
+        while (second_len > 0 and __peekb(text + second_start) == 32) {
+            second_start += 1
+            second_len -= 1
+        }
+    }
+
+    # Keep a single long filename inside its 75px column; multiword labels
+    # break at their first space and center each line under the icon.
+    while (first_len > 1 and graphics_measure_text_bytes(text, first_len) > 68) {
+        first_len -= 1
+    }
+    while (second_len > 1 and graphics_measure_text_bytes(
+        text + second_start, second_len) > 68) {
+        second_len -= 1
+    }
+    first_width: int = graphics_measure_text_bytes(text, first_len)
+    second_width: int = 0
+    if (second_len > 0) {
+        second_width = graphics_measure_text_bytes(text + second_start, second_len)
+    }
+    label_width: int = first_width
+    if (second_width > label_width) { label_width = second_width }
+    line_count: int = 1
+    if (second_len > 0) { line_count = 2 }
+    label_height: int = 18
+    if (line_count == 2) { label_height = 34 }
+    label_x: int = center_x - label_width / 2
+    label_y: int = y
+
+    if (selected) {
+        graphics_draw_icon_selection(label_x - 4, label_y - 1,
+            label_width + 8, label_height)
+        graphics_draw_text_bytes_on(center_x - first_width / 2, label_y,
+            0xFFFFFF, 0x000080, text, first_len)
+        if (second_len > 0) {
+            graphics_draw_text_bytes_on(center_x - second_width / 2,
+                label_y + 16, 0xFFFFFF, 0x000080,
+                text + second_start, second_len)
+        }
+    } else {
+        graphics_draw_text_bytes_on(center_x - first_width / 2 + 1,
+            label_y + 1, 0x000000, -1, text, first_len)
+        graphics_draw_text_bytes_on(center_x - first_width / 2,
+            label_y, 0xFFFFFF, -1, text, first_len)
+        if (second_len > 0) {
+            graphics_draw_text_bytes_on(center_x - second_width / 2 + 1,
+                label_y + 17, 0x000000, -1, text + second_start, second_len)
+            graphics_draw_text_bytes_on(center_x - second_width / 2,
+                label_y + 16, 0xFFFFFF, -1, text + second_start, second_len)
+        }
+    }
 }
 
 func graphics_draw_desktop() -> void {
@@ -51,63 +130,53 @@ func graphics_draw_desktop() -> void {
         graphics_fill_wallpaper(draw_x, draw_y, draw_w, draw_h)
     }
 
-    # Desktop shortcuts sit in a quiet left gutter. A subtle selection tint
-    # gives a single click immediate feedback without changing the icon art.
-    if (g_graphics_icon_selected == 0) {
-        graphics_draw_icon_selection(12, 40, 72, 72)
-    }
-    graphics_draw_icon(0, 28, 48, 34, 0xE7E8F0)
-    graphics_draw_text_literal(23, 85, 0x30294A, -1, "Home")
-    graphics_draw_text_literal(22, 84, 0xFFFFFF, -1, "Home")
-    if (g_graphics_icon_selected == 1) {
-        graphics_draw_icon_selection(12, 118, 72, 72)
-    }
-    graphics_draw_icon(1, 28, 130, 34, 0xE7E8F0)
-    graphics_draw_text_literal(16, 167, 0x30294A, -1, "Terminal")
-    graphics_draw_text_literal(15, 166, 0xFFFFFF, -1, "Terminal")
-    if (g_graphics_icon_selected == 2) {
-        graphics_draw_icon_selection(12, 200, 72, 76)
-    }
-    graphics_draw_icon(2, 28, 212, 34, 0xE7E8F0)
-    graphics_draw_text_literal(13, 249, 0x30294A, -1, "Network")
-    graphics_draw_text_literal(12, 248, 0xFFFFFF, -1, "Network")
+    slot: int = 0
+    while (slot < 19 and slot < g_graphics_icon_count + 3) {
+        col: int = slot & 1
+        row: int = slot / 2
+        cell_x: int = col * 75
+        cell_y: int = row * 75
+        icon_x: int = cell_x + 21
+        icon_y: int = cell_y + 3
+        center_x: int = cell_x + 37
+        label_y: int = cell_y + 38
+        selected: bool = (g_graphics_icon_selected == slot)
 
-    icon: int = 0
-    while (icon < g_graphics_icon_count and icon < 8) {
-        icon_path: int = g_graphics_icon_paths + icon * 32
-        name_start: int = 0
-        name_len: int = 0
-        while (__peekb(icon_path + name_len) != 0 and name_len < 31) {
-            if (__peekb(icon_path + name_len) == 47) { name_start = name_len + 1 }
-            name_len += 1
-        }
-        col: int = icon & 1
-        row: int = icon / 2
-        icon_x: int = 28 + col * 96
-        icon_y: int = 300 + row * 96
-        if (g_graphics_icon_selected == icon + 3) {
-            graphics_draw_icon_selection(14 + col * 96,
-                292 + row * 96, 96, 76)
-        }
-        if (graphics_desktop_icon_is_program(icon)) {
-            graphics_draw_xf_icon(icon_x, icon_y)
+        if (slot == 0) {
+            graphics_draw_icon(0, icon_x, icon_y, 32, 0xF0D56A)
+            graphics_draw_desktop_label(center_x, label_y,
+                "Home", 4, selected)
+        } elif (slot == 1) {
+            graphics_draw_icon(1, icon_x, icon_y, 32, 0xC0C0C0)
+            graphics_draw_desktop_label(center_x, label_y,
+                "Terminal", 8, selected)
+        } elif (slot == 2) {
+            graphics_draw_icon(2, icon_x, icon_y, 32, 0xC0C0C0)
+            graphics_draw_desktop_label(center_x, label_y,
+                "Network", 7, selected)
         } else {
-            graphics_draw_icon(0, icon_x, icon_y, 34, 0xE7E8F0)
+            icon_index: int = slot - 3
+            icon_path: int = g_graphics_icon_paths + icon_index * 32
+            name_start: int = 0
+            name_len: int = 0
+            while (__peekb(icon_path + name_len) != 0 and name_len < 31) {
+                if (__peekb(icon_path + name_len) == 47) {
+                    name_start = name_len + 1
+                }
+                name_len += 1
+            }
+            if (graphics_desktop_icon_is_program(icon_index)) {
+                graphics_draw_xf_icon(icon_x, icon_y)
+            } else {
+                graphics_draw_icon(0, icon_x, icon_y, 32, 0xF0D56A)
+            }
+            graphics_draw_desktop_label(center_x, label_y,
+                icon_path + name_start, name_len - name_start, selected)
         }
-        label_len: int = name_len - name_start
-        if (label_len > 10) { label_len = 10 }
-        if (label_len > 0) {
-            graphics_draw_text_bytes_on(icon_x - 9, icon_y + 43,
-                0x30294A, -1, icon_path + name_start, label_len)
-            graphics_draw_text_bytes_on(icon_x - 10, icon_y + 42,
-                0xFFFFFF, -1, icon_path + name_start, label_len)
-        }
-        icon += 1
+        slot += 1
     }
 
-    # One focused terminal window. The three title-bar buttons have mouse actions.
     if (g_graphics_terminal_open and not g_graphics_terminal_minimized) {
         graphics_draw_terminal_window()
     }
 }
-

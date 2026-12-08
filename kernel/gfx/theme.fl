@@ -1,127 +1,106 @@
-# Shared desktop palette and window/taskbar chrome.
-# The palette follows the Ethereal screenshot's lavender desktop and gray
-# system surfaces; the drawing code is native to MerlinOS.
+# Merlin's classic desktop palette: flat teal work area, square gray surfaces,
+# dark blue active title bars, and the raised/sunken edges of late-90s GUIs.
 
-g_gfx_taskbar_tint: int = 0x26232D
-g_gfx_taskbar_alpha: int = 12
-g_gfx_taskbar_edge: int = 0xF5F1FF
-g_gfx_taskbar_edge_alpha: int = 6
-g_gfx_taskbar_button_idle: int = 0x77727F
-g_gfx_taskbar_button_idle_alpha: int = 8
-g_gfx_taskbar_button_active: int = 0x928AA8
-g_gfx_taskbar_button_active_alpha: int = 10
-g_gfx_window_frame: int = 0x55525A
-g_gfx_window_shadow: int = 0x211C2A
-g_gfx_window_title_active: int = 0x817E86
-g_gfx_window_title_inactive: int = 0x66636B
-g_gfx_window_title_top_active: int = 0xA09CA4
-g_gfx_window_title_top_inactive: int = 0x827E87
-g_gfx_window_title_bottom: int = 0x4B4850
-g_gfx_window_title_text: int = 0xF8F6F8
-g_gfx_window_title_text_inactive: int = 0xE0DDE2
-g_gfx_window_control_fill: int = 0xC9C7CD
-g_gfx_window_control_top: int = 0xF4F2F5
-g_gfx_window_control_bottom: int = 0x55515A
-g_gfx_window_control_ink: int = 0x28252C
-g_gfx_window_close_hover: int = 0xC64E5B
+g_gfx_desktop_teal: int = 0x008080
+g_gfx_face: int = 0xC0C0C0
+g_gfx_highlight: int = 0xFFFFFF
+g_gfx_light: int = 0xDFDFDF
+g_gfx_shadow: int = 0x808080
+g_gfx_dark: int = 0x000000
+g_gfx_black: int = 0x000000
+g_gfx_window_frame: int = 0x000000
+g_gfx_window_shadow: int = 0x000000
+g_gfx_window_title_active: int = 0x000080
+g_gfx_window_title_inactive: int = 0x808080
+g_gfx_window_title_top_active: int = 0x000080
+g_gfx_window_title_top_inactive: int = 0x808080
+g_gfx_window_title_bottom: int = 0x000000
+g_gfx_window_title_text: int = 0xFFFFFF
+g_gfx_window_title_text_inactive: int = 0xFFFFFF
+g_gfx_window_control_fill: int = 0xC0C0C0
+g_gfx_window_control_top: int = 0xFFFFFF
+g_gfx_window_control_bottom: int = 0x000000
+g_gfx_window_control_ink: int = 0x000000
+g_gfx_window_close_hover: int = 0xC0C0C0
 
 func graphics_blend_round_rect(x: int, y: int, width: int, height: int,
     radius: int, color: int, alpha: int) -> void {
-    if (width <= 0 or height <= 0 or alpha <= 0) { return }
-    if (radius < 1 or radius > 16) {
-        graphics_blend_rect(x, y, width, height, color, alpha)
-        return
+    # Kept for compatibility with existing UI callers; classic chrome is square.
+    graphics_blend_rect(x, y, width, height, color, alpha)
+}
+
+func graphics_theme_bevel_rect(x: int, y: int, width: int,
+    height: int, pressed: bool) -> void {
+    if (width < 2 or height < 2) { return }
+    graphics_fill_rect(x, y, width, height, g_gfx_face)
+    if (pressed) {
+        graphics_fill_rect(x, y, width, 1, g_gfx_shadow)
+        graphics_fill_rect(x, y, 1, height, g_gfx_shadow)
+        graphics_fill_rect(x, y + height - 1, width, 1, g_gfx_highlight)
+        graphics_fill_rect(x + width - 1, y, 1, height, g_gfx_highlight)
+    } else {
+        graphics_fill_rect(x, y, width, 1, g_gfx_highlight)
+        graphics_fill_rect(x, y, 1, height, g_gfx_highlight)
+        graphics_fill_rect(x + 1, y + 1, width - 2, 1, g_gfx_light)
+        graphics_fill_rect(x + 1, y + 1, 1, height - 2, g_gfx_light)
+        graphics_fill_rect(x + 1, y + height - 2, width - 2, 1, g_gfx_shadow)
+        graphics_fill_rect(x + width - 2, y + 1, 1, height - 2, g_gfx_shadow)
+        graphics_fill_rect(x, y + height - 1, width, 1, g_gfx_black)
+        graphics_fill_rect(x + width - 1, y, 1, height, g_gfx_black)
     }
-    if (radius * 2 > width) { radius = width / 2 }
-    if (radius * 2 > height) { radius = height / 2 }
-    row: int = 0
-    while (row < radius) {
-        inset: int = graphics_corner_inset16(radius, row) / 16
-        span: int = width - inset * 2
-        graphics_blend_rect(x + inset, y + row, span, 1, color, alpha)
-        graphics_blend_rect(x + inset, y + height - 1 - row,
-            span, 1, color, alpha)
-        row += 1
-    }
-    graphics_blend_rect(x, y + radius, width, height - radius * 2,
-        color, alpha)
 }
 
 func graphics_theme_draw_taskbar(x: int, y: int,
     width: int, height: int) -> void {
-    graphics_blend_rect(x, y, width, height,
-        g_gfx_taskbar_tint, g_gfx_taskbar_alpha)
-    graphics_blend_rect(x, y, width, 1,
-        g_gfx_taskbar_edge, g_gfx_taskbar_edge_alpha)
-    graphics_blend_rect(x, y + height - 1, width, 1,
-        0x17141E, 8)
+    graphics_fill_rect(x, y, width, height, g_gfx_face)
+    graphics_fill_rect(x, y, width, 1, g_gfx_highlight)
 }
 
 func graphics_theme_draw_taskbar_button(x: int, y: int,
     width: int, height: int, active: bool) -> int {
-    color: int = g_gfx_taskbar_button_idle
-    alpha: int = g_gfx_taskbar_button_idle_alpha
+    graphics_theme_bevel_rect(x, y, width, height, active)
     if (active) {
-        color = g_gfx_taskbar_button_active
-        alpha = g_gfx_taskbar_button_active_alpha
+        row: int = 0
+        while (row < height - 4) {
+            col: int = 0
+            while (col < width - 4) {
+                if (((row / 2 + col / 2) & 1) == 0) {
+                    graphics_fill_rect(x + 2 + col, y + 2 + row,
+                        2, 2, g_gfx_highlight)
+                }
+                col += 4
+            }
+            row += 4
+        }
     }
-    graphics_blend_round_rect(x, y, width, height, 4, color, alpha)
-    return color
+    return g_gfx_face
 }
 
 func graphics_theme_draw_window_titlebar(x: int, y: int,
     width: int, focused: bool) -> int {
-    base: int = g_gfx_window_title_inactive
-    top: int = g_gfx_window_title_top_inactive
-    if (focused) {
-        base = g_gfx_window_title_active
-        top = g_gfx_window_title_top_active
-    }
-    graphics_fill_round_rect(x, y, width,
-        g_graphics_window_titlebar_height, 2, base, 3)
-    graphics_fill_rect(x + 3, y, width - 6, 1, top)
-    graphics_fill_rect(x + 3, y + 1, width - 6, 1,
-        graphics_mix(top, base, 96))
-    graphics_fill_rect(x + 1, y + g_graphics_window_titlebar_height - 1,
-        width - 2, 1, g_gfx_window_title_bottom)
-    return base
+    color: int = g_gfx_window_title_inactive
+    if (focused) { color = g_gfx_window_title_active }
+    graphics_fill_rect(x, y, width, g_graphics_window_titlebar_height, color)
+    return color
 }
 
 func graphics_theme_draw_window_button(x: int, y: int,
     kind: int) -> void {
-    face: int = g_gfx_window_control_fill
-    if (kind == 2 and g_graphics_mouse_x >= x and
-        g_graphics_mouse_x < x + 24 and g_graphics_mouse_y >= y and
-        g_graphics_mouse_y < y + 20 and g_graphics_mouse_buttons == 0) {
-        face = g_gfx_window_close_hover
-    }
-    graphics_fill_rect(x, y, 24, 20, g_gfx_window_frame)
-    graphics_fill_rect(x + 1, y + 1, 22, 18, face)
-    graphics_fill_rect(x + 1, y + 1, 22, 1, g_gfx_window_control_top)
-    graphics_fill_rect(x + 1, y + 1, 1, 18, g_gfx_window_control_top)
-    graphics_fill_rect(x + 1, y + 18, 22, 1, g_gfx_window_control_bottom)
-    graphics_fill_rect(x + 22, y + 1, 1, 18, g_gfx_window_control_bottom)
+    graphics_theme_bevel_rect(x, y, 16, 14, false)
     if (kind == 0) {
-        graphics_fill_rect(x + 7, y + 11, 10, 1, g_gfx_window_control_ink)
+        graphics_fill_rect(x + 4, y + 9, 8, 2, g_gfx_black)
     } elif (kind == 1) {
-        graphics_fill_rect(x + 7, y + 6, 10, 1, g_gfx_window_control_ink)
-        graphics_fill_rect(x + 7, y + 6, 1, 9, g_gfx_window_control_ink)
-        graphics_fill_rect(x + 16, y + 6, 1, 9, g_gfx_window_control_ink)
-        graphics_fill_rect(x + 7, y + 14, 10, 1, g_gfx_window_control_ink)
+        graphics_fill_rect(x + 4, y + 3, 8, 1, g_gfx_black)
+        graphics_fill_rect(x + 4, y + 3, 1, 7, g_gfx_black)
+        graphics_fill_rect(x + 11, y + 3, 1, 7, g_gfx_black)
+        graphics_fill_rect(x + 4, y + 9, 8, 1, g_gfx_black)
     } else {
-        graphics_gui_draw_line(x + 8, y + 6, x + 16, y + 14,
-            g_gfx_window_control_ink)
-        graphics_gui_draw_line(x + 16, y + 6, x + 8, y + 14,
-            g_gfx_window_control_ink)
+        graphics_gui_draw_line(x + 5, y + 4, x + 10, y + 9, g_gfx_black)
+        graphics_gui_draw_line(x + 10, y + 4, x + 5, y + 9, g_gfx_black)
     }
 }
 
 func graphics_theme_draw_menu_panel(x: int, y: int,
     width: int, height: int) -> void {
-    graphics_draw_shadow(x, y, width, height)
-    graphics_fill_round_rect(x, y, width, height, 5,
-        0x696671, 15)
-    graphics_fill_round_rect(x + 1, y + 1, width - 2, height - 2,
-        4, 0xF1F0F4, 15)
-    graphics_fill_rect(x + 5, y + 1, width - 10, 1, 0xFFFFFF)
+    graphics_theme_bevel_rect(x, y, width, height, false)
 }

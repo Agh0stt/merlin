@@ -11,23 +11,26 @@ func graphics_draw_terminal_window() -> void {
     wy: int = g_graphics_term_y
     ww: int = g_graphics_term_w
     wh: int = g_graphics_term_h
-    graphics_fill_round_rect(wx, wy, ww, wh, 3, g_gfx_window_frame, 15)
-    graphics_fill_round_rect(wx + 1, wy + 1, ww - 2, wh - 2,
-        2, 0x111622, 15)
-    graphics_theme_draw_window_titlebar(wx + 1, wy + 1, ww - 2, true)
-    graphics_fill_rect(wx + 1, wy + g_graphics_window_titlebar_height,
-        ww - 2, 1, g_gfx_window_frame)
-    graphics_draw_icon(1, wx + 10, wy + 2, 22, 0x5598C1)
-    graphics_draw_text_literal(wx + 39, wy + 2,
-        g_gfx_window_title_text, g_gfx_window_title_active,
+    graphics_theme_bevel_rect(wx, wy, ww, wh, false)
+    graphics_fill_rect(wx + 2, wy + 2, ww - 4, wh - 4, 0x000000)
+    title_color: int = graphics_theme_draw_window_titlebar(
+        wx + 2, wy + 2, ww - 4, true)
+    graphics_fill_rect(wx + 2, wy + 2 + g_graphics_window_titlebar_height,
+        ww - 4, 1, 0x000000)
+    graphics_fill_rect(wx + 6, wy + 5, 15, 11, 0x404040)
+    graphics_fill_rect(wx + 7, wy + 6, 13, 9, 0x000040)
+    graphics_fill_rect(wx + 9, wy + 8, 5, 1, 0xFFFFFF)
+    graphics_fill_rect(wx + 9, wy + 10, 7, 1, 0x60D8E8)
+    graphics_draw_text_literal(wx + 25, wy + 3,
+        g_gfx_window_title_text, title_color,
         "Merlin Terminal    /home")
 
-    controls_x: int = wx + ww - 86
-    controls_y: int = wy + 2
+    controls_x: int = wx + ww - 54
+    controls_y: int = wy + 3
     graphics_theme_draw_window_button(controls_x, controls_y, 0)
-    graphics_theme_draw_window_button(controls_x + 27, controls_y, 1)
-    graphics_theme_draw_window_button(controls_x + 54, controls_y, 2)
-    g_graphics_console_x = wx + 20
-    g_graphics_console_y = wy + g_graphics_window_content_top + 14
+    graphics_theme_draw_window_button(controls_x + 18, controls_y, 1)
+    graphics_theme_draw_window_button(controls_x + 36, controls_y, 2)
+    g_graphics_console_x = wx + 8
+    g_graphics_console_y = wy + g_graphics_window_content_top + 4
 }
 

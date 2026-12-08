@@ -166,7 +166,7 @@ func graphics_window_create(pid: int, title: int, title_len: int,
         kfree(canvas)
         return -1
     }
-    graphics_fill_dwords(canvas, 0x111622, width * height)
+    graphics_fill_dwords(canvas, 0x00FFFFFF, width * height)
     record: int = graphics_window_ptr(slot)
     i: int = 0
     while (i < 112) {
@@ -434,18 +434,18 @@ func graphics_window_text(pid: int, x: int, y: int, color: int,
         character: int = __peekb(text + i)
         if (character == 10) {
             x = start_x
-            y += 24
+            y += 16
         } else {
             if (character < 32 or character >= 127) { character = 63 }
-            glyph: int = g_graphics_ui_font + character * 177
+            glyph: int = g_graphics_ui_font + character * 129
             advance: int = __peekb(glyph)
-            if (advance <= 0 or advance > 16) { advance = 9 }
+            if (advance > 16) { advance = 16 }
             if (x + 16 > width) {
                 x = start_x
-                y += 24
+                y += 16
             }
             row: int = 0
-            while (row < 22) {
+            while (row < 16) {
                 col: int = 0
                 while (col < 16) {
                     px: int = x + col
@@ -510,23 +510,21 @@ func graphics_draw_application_window(slot: int) -> void {
     if (focused) {
         title_text_color = g_gfx_window_title_text
     }
-    graphics_draw_shadow(x, y, w, h)
-    graphics_fill_round_rect(x, y, w, h, 3, g_gfx_window_frame, 15)
-    graphics_fill_round_rect(x + 1, y + 1, w - 2, h - 2,
-        2, 0x111622, 15)
+    graphics_theme_bevel_rect(x, y, w, h, false)
     title_color: int = graphics_theme_draw_window_titlebar(
-        x + 1, y + 1, w - 2, focused)
-    graphics_fill_rect(x + 1, y + g_graphics_window_titlebar_height,
-        w - 2, 1, g_gfx_window_frame)
-    controls_x: int = x + w - 86
-    graphics_draw_application_title(slot, x + 12, y + 2,
+        x + 2, y + 2, w - 4, focused)
+    graphics_fill_rect(x + 2, y + 2 + g_graphics_window_titlebar_height,
+        w - 4, 1, g_gfx_black)
+    controls_x: int = x + w - 54
+    graphics_draw_application_title(slot, x + 6, y + 3,
         title_text_color, title_color, controls_x - 8)
-    graphics_theme_draw_window_button(controls_x, y + 2, 0)
-    graphics_theme_draw_window_button(controls_x + 27, y + 2, 1)
-    graphics_theme_draw_window_button(controls_x + 54, y + 2, 2)
+    graphics_theme_draw_window_button(controls_x, y + 3, 0)
+    graphics_theme_draw_window_button(controls_x + 18, y + 3, 1)
+    graphics_theme_draw_window_button(controls_x + 36, y + 3, 2)
     canvas: int = graphics_window_field(slot, 52)
     content_x: int = x + 1
     content_y: int = y + g_graphics_window_content_top
+    graphics_fill_rect(content_x, content_y, client_w, client_h, 0xFFFFFF)
     row_start: int = 0
     row_end: int = client_h
     col_start: int = 0
@@ -613,6 +611,19 @@ func graphics_window_top_at(x: int, y: int) -> int {
     return best
 }
 
+func graphics_minimize_all_windows() -> void {
+    slot: int = 0
+    while (slot < 8) {
+        if (graphics_window_field(slot, 4) != 0) {
+            graphics_window_set(slot, 40, 1)
+        }
+        slot += 1
+    }
+    if (g_graphics_terminal_open) { g_graphics_terminal_minimized = true }
+    g_graphics_window_focus = 0
+    graphics_redraw()
+}
+
 func graphics_window_mouse_event(dx: int, dy: int, buttons: int,
     left_pressed: bool) -> bool {
     left_down: bool = (buttons & 1) != 0
@@ -655,9 +666,14 @@ func graphics_window_mouse_event(dx: int, dy: int, buttons: int,
 
     bar_y: int = g_graphics_height - g_graphics_taskbar_height
     if (left_pressed and g_graphics_mouse_y >= bar_y + 3 and
-        g_graphics_mouse_y < bar_y + 31) {
+        g_graphics_mouse_y < bar_y + 25) {
         tab: int = graphics_taskbar_window_at(g_graphics_mouse_x)
-        if (tab >= 0) {
+        if (tab == -2) {
+            g_graphics_terminal_open = true
+            g_graphics_terminal_minimized = false
+            graphics_redraw()
+            return true
+        } elif (tab >= 0) {
             graphics_window_set(tab, 40, 0)
             graphics_window_focus_slot(tab)
             graphics_redraw()
@@ -692,19 +708,19 @@ func graphics_window_mouse_event(dx: int, dy: int, buttons: int,
         wx: int = graphics_window_field(slot, 8)
         wy: int = graphics_window_field(slot, 12)
         ww: int = graphics_window_field(slot, 16) + 2
-        if (g_graphics_mouse_y < wy + g_graphics_window_titlebar_height + 1) {
-            controls_x: int = wx + ww - 86
-            if (g_graphics_mouse_x >= controls_x + 54 and
-                g_graphics_mouse_x < controls_x + 78) {
+        if (g_graphics_mouse_y < wy + g_graphics_window_titlebar_height + 2) {
+            controls_x: int = wx + ww - 54
+            if (g_graphics_mouse_x >= controls_x + 36 and
+                g_graphics_mouse_x < controls_x + 52) {
                 pid: int = graphics_window_field(slot, 0)
                 task_close_gui_process(pid)
                 return true
-            } elif (g_graphics_mouse_x >= controls_x + 27 and
-                g_graphics_mouse_x < controls_x + 51) {
+            } elif (g_graphics_mouse_x >= controls_x + 18 and
+                g_graphics_mouse_x < controls_x + 34) {
                 graphics_window_toggle_maximize(slot)
                 return true
             } elif (g_graphics_mouse_x >= controls_x and
-                g_graphics_mouse_x < controls_x + 24) {
+                g_graphics_mouse_x < controls_x + 16) {
                 graphics_window_set(slot, 40, 1)
                 graphics_window_push_event(slot, 7, 0, 0, 0, 0, 0, 0)
                 g_graphics_window_focus = 0

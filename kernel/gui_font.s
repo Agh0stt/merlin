@@ -19,5 +19,7 @@ graphics_terminal_font:
 
     .align 16
 graphics_ui_font:
-    .incbin "assets/fonts/dejavu-sans-ui-16x22-4bpp.bin"
+    .incbin "assets/fonts/ms-sans-serif-ui-16x16-4bpp.bin"
     .size graphics_ui_font, .-graphics_ui_font
+
+

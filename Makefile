@@ -324,7 +324,10 @@ boot/usermode.o: boot/usermode.s user/shell.bin
 boot/netio.o: boot/netio.s
 	$(AS) boot/netio.s -o boot/netio.o
 
-kernel/gui_font.o: kernel/gui_font.s assets/fonts/merlin-mono-10x18-4bpp.bin assets/fonts/dejavu-sans-ui-16x22-4bpp.bin
+assets/fonts/ms-sans-serif-ui-16x16-4bpp.bin: assets/fonts/ms-sans-serif-1.woff tools/make_merlin_font.py
+	python3 tools/make_merlin_font.py
+
+kernel/gui_font.o: kernel/gui_font.s assets/fonts/merlin-mono-10x18-4bpp.bin assets/fonts/ms-sans-serif-ui-16x16-4bpp.bin
 	$(AS) kernel/gui_font.s -o kernel/gui_font.o
 
 BOOT_OBJS = boot/boot.o boot/glue.o boot/paging.o boot/tasking.o boot/ata.o boot/netio.o boot/usermode.o kernel/gui_font.o

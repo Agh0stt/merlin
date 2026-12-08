@@ -20,10 +20,10 @@ g_graphics_backbuffer: int = 0
 g_graphics_console_cells: int = 0
 g_graphics_font: int = 0
 g_graphics_ui_font: int = 0
-g_graphics_taskbar_height: int = 34
-g_graphics_window_titlebar_height: int = 24
-g_graphics_window_content_top: int = 26
-g_graphics_window_frame_height: int = 27
+g_graphics_taskbar_height: int = 28
+g_graphics_window_titlebar_height: int = 18
+g_graphics_window_content_top: int = 21
+g_graphics_window_frame_height: int = 24
 g_graphics_width: int = 0
 g_graphics_height: int = 0
 g_graphics_pitch: int = 0
@@ -403,19 +403,19 @@ func graphics_draw_char(x: int, y: int, character: int,
 func graphics_draw_ui_char(x: int, y: int, character: int,
     foreground: int, background: int) -> int {
     if (character < 32 or character >= 127) { character = 63 }
-    glyph: int = g_graphics_ui_font + character * 177
+    glyph: int = g_graphics_ui_font + character * 129
     advance: int = __peekb(glyph)
-    if (advance <= 0 or advance > 16) { advance = 9 }
+    if (advance > 16) { advance = 16 }
     if (g_graphics_fast and not g_graphics_clip_active and
         g_graphics_backbuffer != 0 and x >= 0 and y >= 0 and
-        x + 16 <= g_graphics_width and y + 22 <= g_graphics_height) {
+        x + 16 <= g_graphics_width and y + 16 <= g_graphics_height) {
         graphics_blend_glyph(g_graphics_backbuffer +
             (y * g_graphics_width + x) * 4, g_graphics_width * 4,
-            glyph + 1, 8, 22, graphics_pack_color(foreground))
+            glyph + 1, 8, 16, graphics_pack_color(foreground))
         return advance
     }
     row: int = 0
-    while (row < 22) {
+    while (row < 16) {
         col: int = 0
         while (col < 16) {
             packed: int = __peekb(glyph + 1 + row * 8 + col / 2)
@@ -450,12 +450,45 @@ func graphics_draw_text_literal(x: int, y: int, color: int,
         if (character == 0) { break }
         if (character == 10) {
             x = start_x
-            y += 24
+            y += 16
         } else {
             x += graphics_draw_ui_char(x, y, character, color, background)
         }
         index += 1
     }
+}
+
+func graphics_measure_text_bytes(text: int, length: int) -> int {
+    if (text == 0 or length <= 0 or length > 256) { return 0 }
+    width: int = 0
+    i: int = 0
+    while (i < length) {
+        character: int = __peekb(text + i)
+        if (character < 32 or character >= 127) { character = 63 }
+        advance: int = __peekb(g_graphics_ui_font + character * 129)
+        if (advance <= 0) { advance = 6 }
+        if (advance > 16) { advance = 16 }
+        width += advance
+        i += 1
+    }
+    return width
+}
+
+func graphics_measure_text_literal(text: int) -> int {
+    if (text == 0) { return 0 }
+    width: int = 0
+    i: int = 0
+    while (i < 256) {
+        character: int = __peekb(text + i)
+        if (character == 0 or character == 10) { break }
+        if (character < 32 or character >= 127) { character = 63 }
+        advance: int = __peekb(g_graphics_ui_font + character * 129)
+        if (advance <= 0) { advance = 6 }
+        if (advance > 16) { advance = 16 }
+        width += advance
+        i += 1
+    }
+    return width
 }
 
 func graphics_draw_text_bytes_on(x: int, y: int, color: int,
@@ -468,13 +501,13 @@ func graphics_draw_text_bytes_on(x: int, y: int, color: int,
         character: int = __peekb(text + i)
         if (character == 10) {
             x = start_x
-            y += 24
+            y += 16
         } elif (character != 13) {
             if (x + 16 > g_graphics_width) {
                 x = start_x
-                y += 24
+                y += 16
             }
-            if (y + 22 <= g_graphics_height) {
+            if (y + 16 <= g_graphics_height) {
                 x += graphics_draw_ui_char(x, y, character,
                     color, background)
             }
@@ -689,11 +722,17 @@ func graphics_init(magic: int, info: int) -> bool {
     g_graphics_height = height
     g_graphics_pitch = pitch
     g_graphics_term_w = width - 200
+    if (width <= 800) { g_graphics_term_w = width - 80 }
     if (g_graphics_term_w > 960) { g_graphics_term_w = 960 }
-    if (g_graphics_term_w < 420) { g_graphics_term_w = width - 40 }
+    if (g_graphics_term_w < 320) { g_graphics_term_w = width - 24 }
     g_graphics_term_h = height - 240
+    if (height <= 600) {
+        g_graphics_term_h = height - g_graphics_taskbar_height - 130
+    }
     if (g_graphics_term_h > 620) { g_graphics_term_h = 620 }
-    if (g_graphics_term_h < 300) { g_graphics_term_h = height - 116 }
+    if (g_graphics_term_h < 200) {
+        g_graphics_term_h = height - g_graphics_taskbar_height - 24
+    }
     g_graphics_term_x = (width - g_graphics_term_w) / 2
     g_graphics_term_y = (height - g_graphics_taskbar_height -
         g_graphics_term_h) / 2
@@ -721,8 +760,13 @@ func graphics_init(magic: int, info: int) -> bool {
     if (pixels > 0 and pixels <= 786432) {
         g_graphics_backbuffer = kmalloc(pixels * 4)
     }
-    g_graphics_console_cols = 80
-    g_graphics_console_rows = 25
+    g_graphics_console_cols = (g_graphics_term_w - 32) / 10
+    if (g_graphics_console_cols > 80) { g_graphics_console_cols = 80 }
+    if (g_graphics_console_cols < 20) { g_graphics_console_cols = 20 }
+    g_graphics_console_rows =
+        (g_graphics_term_h - g_graphics_window_content_top - 16) / 18
+    if (g_graphics_console_rows > 25) { g_graphics_console_rows = 25 }
+    if (g_graphics_console_rows < 5) { g_graphics_console_rows = 5 }
     g_graphics_console_cells = kmalloc(80 * 25 * 4)
     if (g_graphics_console_cells == 0) {
         g_graphics_error_stage = 6
@@ -881,7 +925,7 @@ func graphics_desktop_reset() -> bool {
     if (not g_graphics_ready) { return false }
     g_graphics_start_open = false
     g_graphics_about_open = false
-    g_graphics_terminal_open = true
+    g_graphics_terminal_open = false
     g_graphics_terminal_minimized = false
     g_graphics_terminal_maximized = false
     g_graphics_term_x = g_graphics_restore_x
@@ -1232,12 +1276,12 @@ func graphics_mouse_event(dx: int, dy: int, buttons: int) -> int {
         g_graphics_context_icon = -1
         redraw = true
     } elif (left_pressed and g_graphics_start_open) {
-        menu_x: int = 12
-        menu_y: int = g_graphics_height - g_graphics_taskbar_height - 300
-        if (g_graphics_mouse_x >= menu_x and g_graphics_mouse_x < menu_x + 330 and
-            g_graphics_mouse_y >= menu_y + 78 and
-            g_graphics_mouse_y < menu_y + 78 + 5 * 36) {
-            selection: int = (g_graphics_mouse_y - menu_y - 78) / 36
+        menu_x: int = 0
+        menu_y: int = g_graphics_height - g_graphics_taskbar_height - 220
+        if (g_graphics_mouse_x >= menu_x + 28 and g_graphics_mouse_x < menu_x + 228 and
+            g_graphics_mouse_y >= menu_y + 30 and
+            g_graphics_mouse_y < menu_y + 30 + 5 * 30) {
+            selection: int = (g_graphics_mouse_y - menu_y - 30) / 30
             g_graphics_start_selection = selection
             g_graphics_start_open = false
             if (selection == 4) {
@@ -1289,37 +1333,35 @@ func graphics_mouse_event(dx: int, dy: int, buttons: int) -> int {
             redraw = true
         }
         bar_y: int = g_graphics_height - g_graphics_taskbar_height
-        if (g_graphics_mouse_y >= bar_y + 4 and g_graphics_mouse_y < bar_y + 30 and
-            g_graphics_mouse_x >= 12 and g_graphics_mouse_x < 124) {
+        if (g_graphics_mouse_y >= bar_y + 3 and g_graphics_mouse_y < bar_y + 25 and
+            g_graphics_mouse_x >= 2 and g_graphics_mouse_x < 60) {
             g_graphics_start_open = true
             g_graphics_start_selection = 0
             redraw = true
-        } elif (g_graphics_mouse_y >= bar_y + 4 and g_graphics_mouse_y < bar_y + 30 and
-            g_graphics_mouse_x >= 148 and g_graphics_mouse_x < 328) {
+        } elif (g_graphics_mouse_y >= bar_y + 3 and g_graphics_mouse_y < bar_y + 25 and
+            g_graphics_mouse_x >= 80 and g_graphics_mouse_x < 98) {
+            graphics_minimize_all_windows()
+            redraw = false
+        } elif (g_graphics_mouse_y >= bar_y + 3 and g_graphics_mouse_y < bar_y + 25 and
+            g_graphics_mouse_x >= 102 and g_graphics_mouse_x < 120) {
+            graphics_queue_desktop_app(1, -1)
+        } elif (g_graphics_mouse_y >= bar_y + 3 and g_graphics_mouse_y < bar_y + 25 and
+            g_graphics_mouse_x >= 124 and g_graphics_mouse_x < 142) {
             g_graphics_terminal_open = true
             g_graphics_terminal_minimized = false
             redraw = true
-        } elif (g_graphics_width >= 800 and
-            g_graphics_mouse_y >= bar_y + 4 and g_graphics_mouse_y < bar_y + 30 and
-            g_graphics_mouse_x >= 350 and g_graphics_mouse_x < 392) {
-            graphics_queue_desktop_app(1, -1)
-        } elif (g_graphics_width >= 800 and
-            g_graphics_mouse_y >= bar_y + 4 and g_graphics_mouse_y < bar_y + 30 and
-            g_graphics_mouse_x >= 408 and g_graphics_mouse_x < 450) {
+        } elif (g_graphics_mouse_y >= bar_y + 3 and g_graphics_mouse_y < bar_y + 25 and
+            g_graphics_mouse_x >= 146 and g_graphics_mouse_x < 164) {
             action = 3
-        } elif (g_graphics_width >= 800 and
-            g_graphics_mouse_y >= bar_y + 4 and g_graphics_mouse_y < bar_y + 30 and
-            g_graphics_mouse_x >= 466 and g_graphics_mouse_x < 508) {
-            graphics_queue_desktop_app(3, -1)
         } elif (g_graphics_terminal_open and not g_graphics_terminal_minimized and
             g_graphics_mouse_x >= g_graphics_term_x and
             g_graphics_mouse_x < g_graphics_term_x + g_graphics_term_w and
             g_graphics_mouse_y >= g_graphics_term_y + 1 and
             g_graphics_mouse_y < g_graphics_term_y +
-                g_graphics_window_titlebar_height + 1) {
-            controls_x: int = g_graphics_term_x + g_graphics_term_w - 86
-            if (g_graphics_mouse_x >= controls_x + 54 and
-                g_graphics_mouse_x < controls_x + 78) {
+                g_graphics_window_titlebar_height + 2) {
+            controls_x: int = g_graphics_term_x + g_graphics_term_w - 54
+            if (g_graphics_mouse_x >= controls_x + 36 and
+                g_graphics_mouse_x < controls_x + 52) {
                 g_graphics_terminal_open = false
                 g_graphics_terminal_minimized = false
                 g_graphics_terminal_maximized = false
@@ -1328,8 +1370,8 @@ func graphics_mouse_event(dx: int, dy: int, buttons: int) -> int {
                 g_graphics_term_w = g_graphics_restore_w
                 g_graphics_term_h = g_graphics_restore_h
                 redraw = true
-            } elif (g_graphics_mouse_x >= controls_x + 27 and
-                g_graphics_mouse_x < controls_x + 51) {
+            } elif (g_graphics_mouse_x >= controls_x + 18 and
+                g_graphics_mouse_x < controls_x + 34) {
                 if (g_graphics_terminal_maximized) {
                     g_graphics_terminal_maximized = false
                     g_graphics_term_x = g_graphics_restore_x
@@ -1345,7 +1387,7 @@ func graphics_mouse_event(dx: int, dy: int, buttons: int) -> int {
                 }
                 redraw = true
             } elif (g_graphics_mouse_x >= controls_x and
-                g_graphics_mouse_x < controls_x + 24) {
+                g_graphics_mouse_x < controls_x + 16) {
                 g_graphics_terminal_minimized = true
                 redraw = true
             } else {

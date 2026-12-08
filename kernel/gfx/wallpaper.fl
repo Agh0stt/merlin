@@ -10,13 +10,7 @@ func graphics_mix(a: int, b: int, m: int) -> int {
 }
 
 func graphics_wallpaper_row_color(y: int) -> int {
-    t: int = y * 255 / (g_graphics_height - 1)
-    if (g_graphics_theme != 0) {
-        if (t < 150) { return graphics_mix(0x123A54, 0x168E9B, t * 255 / 150) }
-        return graphics_mix(0x168E9B, 0x72D5B0, (t - 150) * 255 / 105)
-    }
-    if (t < 150) { return graphics_mix(0x514F9B, 0x7664C8, t * 255 / 150) }
-    return graphics_mix(0x7664C8, 0xC797EB, (t - 150) * 255 / 105)
+    return g_gfx_desktop_teal
 }
 
 func graphics_wall_span(x0: int, x1: int, y: int, color: int,
@@ -78,10 +72,14 @@ func graphics_fill_wallpaper(x: int, y: int, width: int, height: int) -> void {
     if (x + width > g_graphics_width) { width = g_graphics_width - x }
     if (y + height > g_graphics_height) { height = g_graphics_height - y }
     if (width <= 0 or height <= 0) { return }
+    if (g_graphics_wallpaper_rgba == 0) {
+        graphics_fill_rect(x, y, width, height, g_gfx_desktop_teal)
+        return
+    }
     glow_cx: int = g_graphics_width * 3 / 5
     glow_cy: int = g_graphics_height * 7 / 10
     glow_rx: int = g_graphics_width / 2
-    glow_ry: int = 300
+    glow_ry: int = 0
     rings: int = 24
     row: int = 0
     while (row < height) {
@@ -120,7 +118,7 @@ func graphics_fill_wallpaper(x: int, y: int, width: int, height: int) -> void {
         }
         row += 1
     }
-    if (g_graphics_theme == 0) {
+    if (g_graphics_theme == 2) {
         graphics_wallpaper_bubble(g_graphics_width * 4 / 5,
             g_graphics_height * 3 / 10,
             g_graphics_width / 6, g_graphics_height / 4)

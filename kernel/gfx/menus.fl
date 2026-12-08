@@ -1,53 +1,71 @@
 # Start menu, desktop context menu, and About dialog.
 
 func graphics_draw_start_menu() -> void {
-    menu_x: int = 12
-    menu_h: int = 300
+    menu_x: int = 0
+    menu_h: int = 220
     menu_y: int = g_graphics_height - g_graphics_taskbar_height - menu_h
-    graphics_theme_draw_menu_panel(menu_x, menu_y, 330, menu_h)
-    graphics_draw_logo(menu_x + 18, menu_y + 18)
-    graphics_draw_text_literal(menu_x + 48, menu_y + 13,
-        0x2E333C, 0xF5F6F8, "MerlinOS")
-    graphics_draw_text_literal(menu_x + 18, menu_y + 42,
-        0x686E79, 0xF5F6F8, "Quick launch")
-    graphics_fill_rect(menu_x + 16, menu_y + 70, 298, 1, 0xD5D6DE)
+    graphics_theme_draw_menu_panel(menu_x, menu_y, 228, menu_h)
+    graphics_fill_rect(menu_x + 3, menu_y + 3, 22, menu_h - 6,
+        g_gfx_window_title_active)
+    graphics_draw_logo(menu_x + 6, menu_y + 7)
+    graphics_draw_text_literal(menu_x + 8, menu_y + 98,
+        0xFFFFFF, g_gfx_window_title_active, "M")
+    graphics_draw_text_literal(menu_x + 8, menu_y + 110,
+        0xFFFFFF, g_gfx_window_title_active, "E")
+    graphics_draw_text_literal(menu_x + 8, menu_y + 122,
+        0xFFFFFF, g_gfx_window_title_active, "R")
+    graphics_draw_text_literal(menu_x + 8, menu_y + 134,
+        0xFFFFFF, g_gfx_window_title_active, "L")
+    graphics_draw_text_literal(menu_x + 8, menu_y + 146,
+        0xFFFFFF, g_gfx_window_title_active, "I")
+    graphics_draw_text_literal(menu_x + 8, menu_y + 158,
+        0xFFFFFF, g_gfx_window_title_active, "N")
+    graphics_fill_rect(menu_x + 29, menu_y + 6, 1, menu_h - 12,
+        g_gfx_shadow)
+    graphics_draw_text_literal(menu_x + 39, menu_y + 8,
+        0x000000, g_gfx_face, "MerlinOS")
+    graphics_fill_rect(menu_x + 34, menu_y + 27, 188, 1,
+        g_gfx_shadow)
 
     row: int = 0
     while (row < 5) {
-        item_y: int = menu_y + 78 + row * 36
-        row_background: int = 0xF1F0F4
+        item_y: int = menu_y + 31 + row * 30
+        row_background: int = g_gfx_face
+        text_color: int = 0x000000
         if (row == g_graphics_start_selection) {
-            graphics_fill_round_rect(menu_x + 10, item_y, 310, 32,
-                4, 0xDCE7F7, 15)
-            row_background = 0xDFE9F7
+            graphics_fill_rect(menu_x + 33, item_y, 190, 27,
+                g_gfx_window_title_active)
+            row_background = g_gfx_window_title_active
+            text_color = 0xFFFFFF
         }
         icon_kind: int = row
         if (icon_kind > 3) { icon_kind = 3 }
         if (row == 0) { icon_kind = 1 }
         if (row == 1) { icon_kind = 0 }
-        graphics_draw_icon(icon_kind, menu_x + 15, item_y + 3,
-            26, 0x7873B2)
-        if (row == 0) {
-            graphics_draw_text_literal(menu_x + 54, item_y + 6,
-                0x2E333C, row_background, "Terminal")
-        } elif (row == 1) {
-            graphics_draw_text_literal(menu_x + 54, item_y + 6,
-                0x2E333C, row_background, "Files")
-        } elif (row == 2) {
-            graphics_draw_text_literal(menu_x + 54, item_y + 6,
-                0x2E333C, row_background, "Notepad")
-        } elif (row == 3) {
-            graphics_draw_text_literal(menu_x + 54, item_y + 6,
-                0x2E333C, row_background, "Processes")
+        if (row < 4) {
+            graphics_draw_icon(icon_kind, menu_x + 39, item_y + 2,
+                22, 0xC0C0C0)
         } else {
-            graphics_draw_text_literal(menu_x + 54, item_y + 6,
-                0x2E333C, row_background, "About MerlinOS")
+            graphics_draw_logo(menu_x + 41, item_y + 6)
+        }
+        if (row == 0) {
+            graphics_draw_text_literal(menu_x + 68, item_y + 5,
+                text_color, row_background, "Terminal")
+        } elif (row == 1) {
+            graphics_draw_text_literal(menu_x + 68, item_y + 5,
+                text_color, row_background, "Files")
+        } elif (row == 2) {
+            graphics_draw_text_literal(menu_x + 68, item_y + 5,
+                text_color, row_background, "Notepad")
+        } elif (row == 3) {
+            graphics_draw_text_literal(menu_x + 68, item_y + 5,
+                text_color, row_background, "Processes")
+        } else {
+            graphics_draw_text_literal(menu_x + 68, item_y + 5,
+                text_color, row_background, "About MerlinOS")
         }
         row += 1
     }
-    graphics_fill_rect(menu_x + 16, menu_y + menu_h - 36, 298, 1, 0xD5D6DE)
-    graphics_draw_text_literal(menu_x + 18, menu_y + menu_h - 27,
-        0x686E79, 0xF5F6F8, "click / arrows / enter")
 }
 
 func graphics_draw_context_menu() -> void {
@@ -127,31 +145,28 @@ func graphics_draw_context_menu() -> void {
 }
 
 func graphics_draw_about_dialog() -> void {
-    dialog_w: int = 470
-    dialog_h: int = 236
+    dialog_w: int = 340
+    dialog_h: int = 166
     x: int = (g_graphics_width - dialog_w) / 2
     y: int = (g_graphics_height - dialog_h) / 2
-    graphics_draw_shadow(x, y, dialog_w, dialog_h)
-    graphics_fill_round_rect(x, y, dialog_w, dialog_h, 5,
-        g_gfx_window_frame, 15)
-    graphics_fill_round_rect(x + 1, y + 1, dialog_w - 2, dialog_h - 2,
-        4, 0xF4F3F6, 15)
-    graphics_theme_draw_window_titlebar(x + 1, y + 1,
-        dialog_w - 2, true)
-    graphics_fill_rect(x + 1, y + g_graphics_window_titlebar_height,
-        dialog_w - 2, 1, g_gfx_window_frame)
-    graphics_draw_text_literal(x + 14, y + 2, g_gfx_window_title_text,
-        g_gfx_window_title_active, "About MerlinOS")
-    graphics_draw_logo(x + 22, y + 72)
-    graphics_draw_text_literal(x + 68, y + 70, 0x303640,
-        0xF4F5F7, "MerlinOS / Kestrel")
-    graphics_draw_text_literal(x + 68, y + 101, 0x5C626D,
-        0xF4F5F7, "A small operating system built in Falcon.")
-    graphics_draw_text_literal(x + 68, y + 131, 0x5C626D,
-        0xF4F5F7, "Shell and programs run in ring 3.")
-    graphics_fill_rect(x + dialog_w - 146, y + dialog_h - 48,
-        124, 32, 0xE0E5EF)
-    graphics_draw_text_literal(x + dialog_w - 128, y + dialog_h - 42,
-        0x303640, 0xE0E5EF, "Close  Enter")
+    graphics_theme_bevel_rect(x, y, dialog_w, dialog_h, false)
+    graphics_fill_rect(x + 2, y + 2, dialog_w - 4, dialog_h - 4,
+        0xFFFFFF)
+    title_color: int = graphics_theme_draw_window_titlebar(
+        x + 2, y + 2, dialog_w - 4, true)
+    graphics_draw_text_literal(x + 7, y + 3, 0xFFFFFF,
+        title_color, "About MerlinOS")
+    graphics_theme_draw_window_button(x + dialog_w - 20, y + 4, 2)
+    graphics_draw_logo(x + 16, y + 52)
+    graphics_draw_text_literal(x + 52, y + 48, 0x000000,
+        0xFFFFFF, "MerlinOS / Kestrel")
+    graphics_draw_text_literal(x + 52, y + 68, 0x000000,
+        0xFFFFFF, "A small operating system built in Falcon.")
+    graphics_draw_text_literal(x + 52, y + 88, 0x000000,
+        0xFFFFFF, "Shell and apps run in ring 3.")
+    graphics_theme_draw_taskbar_button(x + dialog_w - 74,
+        y + dialog_h - 26, 62, 18, false)
+    graphics_draw_text_literal(x + dialog_w - 58,
+        y + dialog_h - 25, 0x000000, -1, "OK")
 }
 

@@ -1,63 +1,142 @@
 # Native desktop and executable icons.
 
 func graphics_draw_logo(x: int, y: int) -> void {
-    graphics_fill_rect(x, y, 7, 7, 0x71D5FF)
-    graphics_fill_rect(x + 9, y, 7, 7, 0xA88AFF)
-    graphics_fill_rect(x, y + 9, 7, 7, 0x58C9B4)
-    graphics_fill_rect(x + 9, y + 9, 7, 7, 0xE8C36D)
+    graphics_fill_rect(x, y, 16, 16, 0x000080)
+    graphics_fill_ellipse_ring(x + 8, y + 8, 6, 6, 1, 0xFFFFFF)
+    graphics_gui_draw_line(x + 3, y + 9, x + 13, y + 5, 0x60D8E8)
+    graphics_fill_rect(x + 7, y + 6, 4, 4, 0xF0D56A)
+}
+
+func graphics_draw_quick_launch_icon(kind: int, x: int, y: int) -> void {
+    # Four 16-color pixel-art shortcuts, drawn without scaled assets or AA.
+    if (kind == 0) {
+        graphics_fill_rect(x + 1, y + 1, 14, 14, 0x000000)
+        graphics_fill_rect(x + 2, y + 2, 12, 10, 0xFFFFFF)
+        graphics_fill_rect(x + 3, y + 3, 10, 8, 0x008080)
+        graphics_fill_rect(x + 3, y + 12, 10, 1, 0x808080)
+        graphics_fill_rect(x + 5, y + 13, 6, 1, 0x000000)
+        graphics_fill_rect(x + 4, y + 14, 8, 1, 0x000000)
+    } elif (kind == 1) {
+        graphics_fill_rect(x + 2, y + 5, 13, 9, 0x000000)
+        graphics_fill_rect(x + 3, y + 4, 7, 2, 0x000000)
+        graphics_fill_rect(x + 3, y + 6, 11, 6, 0xF2D65E)
+        graphics_fill_rect(x + 4, y + 7, 9, 1, 0xFFF2B0)
+        graphics_fill_rect(x + 3, y + 13, 11, 1, 0x8A6F1F)
+    } elif (kind == 2) {
+        graphics_fill_rect(x + 1, y + 2, 14, 11, 0x000000)
+        graphics_fill_rect(x + 2, y + 3, 12, 8, 0x000080)
+        graphics_fill_rect(x + 4, y + 5, 2, 1, 0xFFFFFF)
+        graphics_fill_rect(x + 4, y + 7, 5, 1, 0xFFFFFF)
+        graphics_fill_rect(x + 10, y + 9, 2, 1, 0x60D8E8)
+        graphics_fill_rect(x + 5, y + 13, 6, 1, 0x808080)
+        graphics_fill_rect(x + 4, y + 14, 8, 1, 0x000000)
+    } else {
+        graphics_fill_rect(x + 1, y + 2, 9, 8, 0x000000)
+        graphics_fill_rect(x + 2, y + 3, 7, 6, 0xFFFFFF)
+        graphics_fill_rect(x + 3, y + 4, 5, 4, 0x000080)
+        graphics_fill_rect(x + 6, y + 9, 1, 3, 0x000000)
+        graphics_fill_rect(x + 4, y + 11, 5, 1, 0x000000)
+        graphics_fill_rect(x + 7, y + 7, 8, 7, 0x000000)
+        graphics_fill_rect(x + 8, y + 8, 6, 5, 0x008080)
+        graphics_fill_rect(x + 9, y + 9, 4, 3, 0xFFFFFF)
+        graphics_fill_rect(x + 9, y + 14, 5, 1, 0x000000)
+    }
+}
+
+func graphics_draw_tray_icon(kind: int, x: int, y: int) -> void {
+    if (kind == 0) {
+        # Speaker and three crisp sound-wave steps.
+        graphics_fill_rect(x + 2, y + 6, 3, 5, 0x000000)
+        graphics_fill_rect(x + 5, y + 4, 3, 9, 0x000000)
+        graphics_fill_rect(x + 6, y + 5, 1, 7, 0xFFFFFF)
+        graphics_fill_rect(x + 9, y + 5, 1, 7, 0x000000)
+        graphics_fill_rect(x + 10, y + 4, 1, 9, 0x000000)
+        graphics_fill_rect(x + 12, y + 2, 1, 13, 0x000000)
+    } elif (kind == 1) {
+        # Network activity: monitor, cable and green link indicator.
+        graphics_fill_rect(x + 1, y + 2, 14, 10, 0x000000)
+        graphics_fill_rect(x + 2, y + 3, 12, 7, 0xFFFFFF)
+        graphics_fill_rect(x + 3, y + 4, 10, 5, 0x000080)
+        graphics_fill_rect(x + 5, y + 12, 6, 1, 0x000000)
+        graphics_fill_rect(x + 7, y + 10, 2, 2, 0x000000)
+        graphics_fill_rect(x + 11, y + 7, 2, 2, 0x00A000)
+    } else {
+        # Storage status, used as a simple system/drive indicator.
+        graphics_fill_rect(x + 2, y + 3, 12, 10, 0x000000)
+        graphics_fill_rect(x + 3, y + 4, 10, 8, 0xC0C0C0)
+        graphics_fill_rect(x + 4, y + 5, 8, 4, 0xFFFFFF)
+        graphics_fill_rect(x + 5, y + 10, 5, 1, 0x808080)
+        graphics_fill_rect(x + 11, y + 10, 1, 1, 0x00A000)
+    }
 }
 
 func graphics_draw_icon(kind: int, x: int, y: int, size: int, color: int) -> void {
     if (kind == 0) {
-        graphics_fill_rect(x + 3, y + 8, size - 6, size - 12, color)
-        graphics_fill_rect(x + 4, y + 4, size / 2, 7, color)
-        graphics_fill_rect(x + 6, y + 10, size - 12, 2, 0xE8F0FF)
+        # Yellow folder with dark outline, raised face, and a short tab.
+        graphics_fill_rect(x + 3, y + 7, size - 6, size - 10, 0x000000)
+        graphics_fill_rect(x + 5, y + 4, size / 2, 6, 0x8A6F1F)
+        graphics_fill_rect(x + 6, y + 5, size / 2 - 2, 4, 0xF5E59A)
+        graphics_fill_rect(x + 4, y + 9, size - 8, size - 14, 0xB39632)
+        graphics_fill_rect(x + 5, y + 9, size - 10, size - 16, 0xF2D65E)
+        graphics_fill_rect(x + 5, y + 9, size - 11, 1, 0xFFF2B0)
+        graphics_fill_rect(x + 5, y + size - 6, size - 10, 1, 0x8A6F1F)
+        graphics_fill_rect(x + size - 5, y + 10, 1, size - 16, 0x8A6F1F)
     } elif (kind == 1) {
-        graphics_fill_rect(x + 2, y + 3, size - 4, size - 6, 0x111724)
-        graphics_fill_rect(x + 2, y + 3, size - 4, 2, color)
-        graphics_gui_draw_line(x + 8, y + size / 2 - 2,
-            x + 13, y + size / 2 + 2, 0xF2F5FF)
-        graphics_gui_draw_line(x + 13, y + size / 2 + 2,
-            x + 8, y + size / 2 + 6, 0xF2F5FF)
-        graphics_fill_rect(x + 16, y + size / 2 + 5, 7, 2, 0xF2F5FF)
+        # Merlin Terminal: a small late-90s CRT monitor in a gray plastic case.
+        graphics_fill_rect(x + 4, y + 2, size - 8, size - 12, 0x000000)
+        graphics_fill_rect(x + 5, y + 3, size - 10, size - 14, 0xDFDFDF)
+        graphics_fill_rect(x + 7, y + 5, size - 14, size - 19, 0x000040)
+        graphics_fill_rect(x + 8, y + 7, 2, 1, 0xFFFFFF)
+        graphics_fill_rect(x + 8, y + 9, 5, 1, 0x60D8E8)
+        graphics_fill_rect(x + 10, y + size - 10, 3, 2, 0x808080)
+        graphics_fill_rect(x + 7, y + size - 8, size - 14, 2, 0x000000)
+        graphics_fill_rect(x + 5, y + 3, size - 11, 1, 0xFFFFFF)
+        graphics_fill_rect(x + 6, y + size - 14, size - 12, 1, 0x808080)
     } elif (kind == 2) {
-        graphics_fill_ellipse_ring(x + size / 2, y + size / 2,
-            size / 2 - 3, size / 2 - 3, 2, color)
-        graphics_gui_draw_line(x + 4, y + size / 2,
-            x + size - 4, y + size / 2, color)
-        graphics_gui_draw_line(x + size / 2, y + 4,
-            x + size / 2, y + size - 4, color)
+        # Network: two linked workstations, drawn with the same gray icon edges.
+        graphics_fill_rect(x + 3, y + 4, 12, 10, 0x000000)
+        graphics_fill_rect(x + 4, y + 5, 10, 8, 0xDFDFDF)
+        graphics_fill_rect(x + 6, y + 6, 6, 5, 0x000080)
+        graphics_fill_rect(x + 8, y + 14, 2, 3, 0x808080)
+        graphics_fill_rect(x + 6, y + 17, 6, 2, 0x000000)
+        graphics_fill_rect(x + 17, y + 13, 12, 10, 0x000000)
+        graphics_fill_rect(x + 18, y + 14, 10, 8, 0xDFDFDF)
+        graphics_fill_rect(x + 20, y + 15, 6, 5, 0x000080)
+        graphics_fill_rect(x + 22, y + 23, 2, 3, 0x808080)
+        graphics_fill_rect(x + 20, y + 26, 6, 2, 0x000000)
+        graphics_gui_draw_line(x + 11, y + 20, x + 18, y + 20, 0x000000)
     } elif (kind == 3) {
-        graphics_fill_rect(x + 4, y + 5, size - 8, 3, color)
-        graphics_fill_rect(x + 4, y + 12, size - 8, 3, color)
-        graphics_fill_rect(x + 4, y + 19, size - 8, 3, color)
-        graphics_fill_rect(x + 3, y + 5, 2, 3, 0xF1F3FA)
-        graphics_fill_rect(x + 3, y + 12, 2, 3, 0xF1F3FA)
-        graphics_fill_rect(x + 3, y + 19, 2, 3, 0xF1F3FA)
+        # Generic Merlin app/document symbol; deliberately no vendor mark.
+        graphics_fill_rect(x + 6, y + 2, size - 12, size - 4, 0x000000)
+        graphics_fill_rect(x + 7, y + 3, size - 14, size - 6, 0xFFFFFF)
+        graphics_fill_rect(x + 10, y + 8, size - 20, 1, 0x000080)
+        graphics_fill_rect(x + 10, y + 12, size - 18, 1, 0x808080)
+        graphics_fill_rect(x + 10, y + 16, size - 18, 1, 0x808080)
+        graphics_fill_rect(x + 10, y + 20, size - 18, 1, 0x808080)
     }
 }
 
-# Native 34px document mark for Falcon executables. The small gears and XF
+# Native 32px document mark for Falcon executables. The small gears and XF
 # badge are drawn from primitives so the icon needs no image asset or decoder.
 func graphics_draw_xf_icon(x: int, y: int) -> void {
     page: int = 0xECEEF2
-    edge: int = 0x74777D
+    edge: int = 0x000000
     gear: int = 0x4C4D51
-    graphics_fill_rect(x + 1, y + 1, 32, 32, page)
-    graphics_fill_rect(x, y + 1, 1, 32, edge)
-    graphics_fill_rect(x + 33, y + 1, 1, 32, edge)
-    graphics_fill_rect(x + 1, y, 25, 1, edge)
-    graphics_fill_rect(x + 1, y + 33, 32, 1, edge)
+    graphics_fill_rect(x + 1, y + 1, 30, 30, page)
+    graphics_fill_rect(x, y + 1, 1, 30, edge)
+    graphics_fill_rect(x + 31, y + 1, 1, 30, edge)
+    graphics_fill_rect(x + 1, y, 23, 1, edge)
+    graphics_fill_rect(x + 1, y + 31, 30, 1, edge)
 
     fold_row: int = 0
-    while (fold_row < 8) {
-        graphics_fill_rect(x + 26 + fold_row, y + 1 + fold_row,
+    while (fold_row < 7) {
+        graphics_fill_rect(x + 24 + fold_row, y + 1 + fold_row,
             7 - fold_row, 1, 0xD3D6DC)
         fold_row += 1
     }
-    graphics_gui_draw_line(x + 26, y + 1, x + 26, y + 8, edge)
-    graphics_gui_draw_line(x + 26, y + 8, x + 33, y + 8, edge)
-    graphics_gui_draw_line(x + 26, y + 1, x + 33, y + 8, edge)
+    graphics_gui_draw_line(x + 24, y + 1, x + 24, y + 7, edge)
+    graphics_gui_draw_line(x + 24, y + 7, x + 30, y + 7, edge)
+    graphics_gui_draw_line(x + 24, y + 1, x + 30, y + 7, edge)
 
     # Large cog.
     graphics_fill_rect(x + 12, y + 2, 5, 5, gear)
@@ -77,7 +156,7 @@ func graphics_draw_xf_icon(x: int, y: int) -> void {
     graphics_fill_rect(x + 26, y + 16, 4, 3, gear)
     graphics_fill_ellipse_ring(x + 23, y + 18, 4, 4, 2, gear)
 
-    graphics_fill_rect(x + 2, y + 24, 30, 8, gear)
+    graphics_fill_rect(x + 2, y + 24, 28, 7, gear)
     row: int = 0
     while (row < 6) {
         graphics_fill_rect(x + 8 + row, y + 25 + row, 2, 1, 0xFFFFFF)
