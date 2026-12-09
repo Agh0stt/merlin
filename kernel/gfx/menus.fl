@@ -2,7 +2,7 @@
 
 func graphics_draw_start_menu() -> void {
     menu_x: int = 0
-    menu_h: int = 220
+    menu_h: int = 320
     menu_y: int = g_graphics_height - g_graphics_taskbar_height - menu_h
     graphics_theme_draw_menu_panel(menu_x, menu_y, 228, menu_h)
     graphics_fill_rect(menu_x + 3, menu_y + 3, 22, menu_h - 6,
@@ -28,7 +28,7 @@ func graphics_draw_start_menu() -> void {
         g_gfx_shadow)
 
     row: int = 0
-    while (row < 5) {
+    while (row < 9) {
         item_y: int = menu_y + 31 + row * 30
         row_background: int = g_gfx_face
         text_color: int = 0x000000
@@ -41,8 +41,11 @@ func graphics_draw_start_menu() -> void {
         icon_id: int = 2
         if (row == 1) { icon_id = 4 }
         elif (row == 2) { icon_id = 5 }
-        elif (row == 3) { icon_id = 6 }
-        if (row < 4) {
+        elif (row == 3 or row == 6) { icon_id = 6 }
+        elif (row == 4) { icon_id = 8 }
+        elif (row == 5) { icon_id = 3 }
+        elif (row == 7) { icon_id = 9 }
+        if (row < 8) {
             if (not graphics_draw_gnome_icon(icon_id,
                 menu_x + 39, item_y + 2, 22)) {
                 fallback_kind: int = row
@@ -66,6 +69,18 @@ func graphics_draw_start_menu() -> void {
         } elif (row == 3) {
             graphics_draw_text_literal(menu_x + 68, item_y + 5,
                 text_color, row_background, "Processes")
+        } elif (row == 4) {
+            graphics_draw_text_literal(menu_x + 68, item_y + 5,
+                text_color, row_background, "Calculator")
+        } elif (row == 5) {
+            graphics_draw_text_literal(menu_x + 68, item_y + 5,
+                text_color, row_background, "Network")
+        } elif (row == 6) {
+            graphics_draw_text_literal(menu_x + 68, item_y + 5,
+                text_color, row_background, "System Information")
+        } elif (row == 7) {
+            graphics_draw_text_literal(menu_x + 68, item_y + 5,
+                text_color, row_background, "Settings")
         } else {
             graphics_draw_text_literal(menu_x + 68, item_y + 5,
                 text_color, row_background, "About MerlinOS")

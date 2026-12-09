@@ -85,6 +85,26 @@ typedef struct merlin_process_snapshot {
     int name_cells[32];
 } merlin_process_snapshot;
 
+typedef struct merlin_network_info {
+    unsigned int array_length;
+    unsigned int array_type;
+    int adapter_ready;
+    int configured;
+    int mac[6];
+    int ipv4[4];
+    int netmask[4];
+    int gateway[4];
+} merlin_network_info;
+
+typedef struct merlin_ping_result {
+    unsigned int array_length;
+    unsigned int array_type;
+    unsigned int bytes;
+    unsigned int sequence;
+    unsigned int ttl;
+    unsigned int time_ms;
+} merlin_ping_result;
+
 enum {
     MERLIN_GUI_TEXT_PRIMARY = 0x000000,
     MERLIN_GUI_TEXT_SECONDARY = 0x303030,
@@ -150,11 +170,16 @@ int merlin_fs_type(const char *path);
 /* Process info returns 1 for a live slot, 0 for an empty slot, negative on error. */
 int merlin_process_info(int slot, merlin_process_snapshot *snapshot);
 int merlin_process_kill(int pid);
+int merlin_uptime_seconds(void);
+int merlin_network_info_get(merlin_network_info *info);
+int merlin_network_dhcp(void);
+int merlin_network_ping(const char *ipv4, merlin_ping_result *result);
 /* Spawn returns the child's PID; optional argument becomes argv[1]. */
 int merlin_spawn(const char *program, const char *argument);
 /* Desktop settings are saved to persistent MerlinFS configuration. */
 int merlin_desktop_add_icon(const char *path);
 int merlin_desktop_set_wallpaper(const char *png_path);
+int merlin_desktop_set_theme(int theme);
 
 enum {
     MERLIN_FILE_DIRECTORY = 1,

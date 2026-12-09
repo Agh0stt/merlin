@@ -754,6 +754,44 @@ int merlin_process_kill(int pid)
     return merlin_syscall4(32, pid, 0, 0, 0);
 }
 
+int merlin_uptime_seconds(void)
+{
+    return merlin_syscall4(10, 0, 0, 0, 0);
+}
+
+int merlin_network_info_get(merlin_network_info *info)
+{
+    if (info == 0) { return -1; }
+    info->array_length = 20;
+    info->array_type = 0;
+    return merlin_syscall4(38, (int)info, 0, 0, 0);
+}
+
+int merlin_network_dhcp(void)
+{
+    return merlin_syscall4(39, 0, 0, 0, 0);
+}
+
+int merlin_network_ping(const char *ipv4, merlin_ping_result *result)
+{
+    struct merlin_text_cells {
+        unsigned int length;
+        unsigned int type;
+        int cells[31];
+    } text;
+    unsigned int length;
+    unsigned int i;
+    if (ipv4 == 0 || result == 0) { return -1; }
+    length = strlen(ipv4);
+    if (length == 0 || length > 31) { return -1; }
+    text.length = length;
+    text.type = 0;
+    for (i = 0; i < length; i++) { text.cells[i] = (unsigned char)ipv4[i]; }
+    result->array_length = 4;
+    result->array_type = 0;
+    return merlin_syscall4(40, (int)&text, (int)length, (int)result, 0);
+}
+
 int merlin_spawn(const char *program, const char *argument)
 {
     struct merlin_argv_cells {
@@ -831,6 +869,15 @@ int merlin_desktop_add_icon(const char *path)
 int merlin_desktop_set_wallpaper(const char *png_path)
 {
     return merlin_gui_path_request(11, png_path);
+}
+
+int merlin_desktop_set_theme(int theme)
+{
+    merlin_gui_request request;
+    if (theme < 0 || theme > 1) { return -1; }
+    merlin_gui_request_init(&request, 12);
+    request.x = theme;
+    return merlin_gui_submit(&request);
 }
 
 int merlin_window_open(const char *title, int width, int height)

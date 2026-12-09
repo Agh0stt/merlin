@@ -1108,6 +1108,14 @@ func syscall_desktop_service() -> void {
                 kfree(path)
             }
         }
+    } elif (action == 9) {
+        syscall_desktop_spawn("calculator.xf", 0, parent_pid)
+    } elif (action == 10) {
+        syscall_desktop_spawn("network.xf", 0, parent_pid)
+    } elif (action == 11) {
+        syscall_desktop_spawn("sysinfo.xf", 0, parent_pid)
+    } elif (action == 12) {
+        syscall_desktop_spawn("settings.xf", 0, parent_pid)
     }
 }
 
@@ -1446,6 +1454,8 @@ func syscall_gui_request(user_request: int) -> int {
             }
             if (path_copy != 0) { kfree(path_copy) }
         }
+    } elif (operation == 12) {
+        result = graphics_desktop_set_theme(__peek(request + 8))
     }
     kfree(request)
     return result

@@ -491,6 +491,8 @@ func graphics_window_icon_id(slot: int) -> int {
     if (kstreq(title, "Merlin Image Viewer")) { return 7 }
     if (kstreq(title, "Merlin Calculator")) { return 8 }
     if (kstreq(title, "Merlin Settings")) { return 9 }
+    if (kstreq(title, "Merlin Network")) { return 3 }
+    if (kstreq(title, "Merlin System Info")) { return 6 }
     return 12
 }
 

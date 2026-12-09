@@ -963,20 +963,20 @@ func graphics_keyboard_scancode(scancode: int) -> int {
         }
         if (scancode == 0x48) {
             g_graphics_start_selection -= 1
-            if (g_graphics_start_selection < 0) { g_graphics_start_selection = 4 }
+            if (g_graphics_start_selection < 0) { g_graphics_start_selection = 8 }
             graphics_redraw()
             return -1
         }
         if (scancode == 0x50) {
             g_graphics_start_selection += 1
-            if (g_graphics_start_selection >= 5) { g_graphics_start_selection = 0 }
+            if (g_graphics_start_selection >= 9) { g_graphics_start_selection = 0 }
             graphics_redraw()
             return -1
         }
         if (scancode == 0x1C) {
             selection: int = g_graphics_start_selection
             g_graphics_start_open = false
-            if (selection == 4) {
+            if (selection == 8) {
                 g_graphics_about_open = true
                 graphics_redraw()
                 return -1
@@ -989,6 +989,10 @@ func graphics_keyboard_scancode(scancode: int) -> int {
             if (selection == 1) { graphics_queue_desktop_app(1, -1) }
             if (selection == 2) { graphics_queue_desktop_app(2, -1) }
             if (selection == 3) { graphics_queue_desktop_app(3, -1) }
+            if (selection == 4) { graphics_queue_desktop_app(9, -1) }
+            if (selection == 5) { graphics_queue_desktop_app(10, -1) }
+            if (selection == 6) { graphics_queue_desktop_app(11, -1) }
+            if (selection == 7) { graphics_queue_desktop_app(12, -1) }
             return -1
         }
         return -1
@@ -1281,14 +1285,14 @@ func graphics_mouse_event(dx: int, dy: int, buttons: int) -> int {
         redraw = true
     } elif (left_pressed and g_graphics_start_open) {
         menu_x: int = 0
-        menu_y: int = g_graphics_height - g_graphics_taskbar_height - 220
+        menu_y: int = g_graphics_height - g_graphics_taskbar_height - 320
         if (g_graphics_mouse_x >= menu_x + 28 and g_graphics_mouse_x < menu_x + 228 and
             g_graphics_mouse_y >= menu_y + 30 and
-            g_graphics_mouse_y < menu_y + 30 + 5 * 30) {
+            g_graphics_mouse_y < menu_y + 30 + 9 * 30) {
             selection: int = (g_graphics_mouse_y - menu_y - 30) / 30
             g_graphics_start_selection = selection
             g_graphics_start_open = false
-            if (selection == 4) {
+            if (selection == 8) {
                 g_graphics_about_open = true
             } else {
                 if (selection == 0) {
@@ -1298,6 +1302,10 @@ func graphics_mouse_event(dx: int, dy: int, buttons: int) -> int {
                 if (selection == 1) { graphics_queue_desktop_app(1, -1) }
                 elif (selection == 2) { graphics_queue_desktop_app(2, -1) }
                 elif (selection == 3) { graphics_queue_desktop_app(3, -1) }
+                elif (selection == 4) { graphics_queue_desktop_app(9, -1) }
+                elif (selection == 5) { graphics_queue_desktop_app(10, -1) }
+                elif (selection == 6) { graphics_queue_desktop_app(11, -1) }
+                elif (selection == 7) { graphics_queue_desktop_app(12, -1) }
             }
             redraw = true
         } else {
@@ -1654,6 +1662,16 @@ func graphics_wallpaper_restore_cache(rebuild: bool) -> void {
     }
     graphics_update_wallpaper_cache()
     graphics_redraw()
+}
+
+func graphics_desktop_set_theme(theme: int) -> int {
+    if (not g_graphics_ready or (theme != 0 and theme != 1)) { return -1 }
+    g_graphics_theme = theme
+    graphics_theme_apply()
+    g_graphics_settings_dirty = true
+    graphics_update_wallpaper_cache()
+    graphics_redraw()
+    return 0
 }
 
 func graphics_config_append(output: int, position: int, text: int) -> int {
