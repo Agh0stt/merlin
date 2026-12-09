@@ -27,9 +27,10 @@ func graphics_desktop_icon_at(x: int, y: int) -> int {
         y >= g_graphics_height - g_graphics_taskbar_height) { return -1 }
     col: int = x / 75
     row: int = y / 75
+    if (col < 0 or col >= 2) { return -1 }
     slot: int = row * 2 + col
-    if (slot < 3) { return slot }
-    if (slot - 3 >= g_graphics_icon_count or slot >= 19) { return -1 }
+    if (slot < 4) { return slot }
+    if (slot - 4 >= g_graphics_icon_count or slot >= 20) { return -1 }
     return slot
 }
 
@@ -131,7 +132,7 @@ func graphics_draw_desktop() -> void {
     }
 
     slot: int = 0
-    while (slot < 19 and slot < g_graphics_icon_count + 3) {
+    while (slot < 20 and slot < g_graphics_icon_count + 4) {
         col: int = slot & 1
         row: int = slot / 2
         cell_x: int = col * 75
@@ -160,8 +161,14 @@ func graphics_draw_desktop() -> void {
             }
             graphics_draw_desktop_label(center_x, label_y,
                 "Network", 7, selected)
+        } elif (slot == 3) {
+            if (not graphics_draw_gnome_icon(10, icon_x, icon_y, 32)) {
+                graphics_draw_icon(3, icon_x, icon_y, 32, 0xC0C0C0)
+            }
+            graphics_draw_desktop_label(center_x, label_y,
+                "Trash", 5, selected)
         } else {
-            icon_index: int = slot - 3
+            icon_index: int = slot - 4
             icon_path: int = g_graphics_icon_paths + icon_index * 32
             name_start: int = 0
             name_len: int = 0
@@ -173,6 +180,10 @@ func graphics_draw_desktop() -> void {
             }
             if (graphics_desktop_icon_is_program(icon_index)) {
                 graphics_draw_xf_icon(icon_x, icon_y)
+            } elif (graphics_desktop_icon_is_directory(icon_index)) {
+                if (not graphics_draw_gnome_icon(1, icon_x, icon_y, 32)) {
+                    graphics_draw_icon(0, icon_x, icon_y, 32, 0xF0D56A)
+                }
             } else {
                 icon: int = 12
                 if (graphics_path_is_png(icon_path)) { icon = 7 }

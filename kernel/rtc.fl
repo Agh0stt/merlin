@@ -1,0 +1,97 @@
+# CMOS real-time clock access used by persistent desktop services.
+
+func rtc_read_register(index: int) -> int {
+    __outb(0x70, index & 0x7F)
+    return __inb(0x71) & 255
+}
+
+func rtc_decode(value: int, binary_mode: bool) -> int {
+    if (binary_mode) { return value }
+    return ((value >> 4) & 15) * 10 + (value & 15)
+}
+
+func rtc_leap_year(year: int) -> bool {
+    return (year % 4 == 0 and year % 100 != 0) or year % 400 == 0
+}
+
+func rtc_month_days(year: int, month: int) -> int {
+    if (month == 2) {
+        if (rtc_leap_year(year)) { return 29 }
+        return 28
+    }
+    if (month == 4 or month == 6 or month == 9 or month == 11) { return 30 }
+    return 31
+}
+
+# Writes days since 1970-01-01 and seconds since midnight to output[0..1].
+func rtc_read_time(output: int) -> bool {
+    if (output == 0) { return false }
+    attempt: int = 0
+    second: int = 0
+    minute: int = 0
+    hour: int = 0
+    day: int = 0
+    month: int = 0
+    year_short: int = 0
+    century: int = 0
+    status_b: int = 0
+    stable: bool = false
+    while (attempt < 5 and not stable) {
+        wait: int = 0
+        while ((rtc_read_register(0x0A) & 0x80) != 0 and wait < 10000) {
+            wait += 1
+        }
+        if (wait >= 10000) { return false }
+        second = rtc_read_register(0x00)
+        minute = rtc_read_register(0x02)
+        hour = rtc_read_register(0x04)
+        day = rtc_read_register(0x07)
+        month = rtc_read_register(0x08)
+        year_short = rtc_read_register(0x09)
+        century = rtc_read_register(0x32)
+        status_b = rtc_read_register(0x0B)
+        if (second == rtc_read_register(0x00)) { stable = true }
+        attempt += 1
+    }
+    if (not stable) { return false }
+
+    binary_mode: bool = (status_b & 0x04) != 0
+    hour_24: bool = (status_b & 0x02) != 0
+    pm: bool = (hour & 0x80) != 0
+    hour &= 0x7F
+    second = rtc_decode(second, binary_mode)
+    minute = rtc_decode(minute, binary_mode)
+    hour = rtc_decode(hour, binary_mode)
+    day = rtc_decode(day, binary_mode)
+    month = rtc_decode(month, binary_mode)
+    year_short = rtc_decode(year_short, binary_mode)
+    century = rtc_decode(century, binary_mode)
+    if (not hour_24) {
+        if (hour < 1 or hour > 12) { return false }
+        if (hour == 12) { hour = 0 }
+        if (pm) { hour += 12 }
+    }
+    year: int = 2000 + year_short
+    if (century >= 19 and century <= 99) { year = century * 100 + year_short }
+    elif (year_short >= 70) { year = 1900 + year_short }
+    if (year < 1970 or year > 9999 or month < 1 or month > 12 or
+        day < 1 or day > rtc_month_days(year, month) or hour > 23 or
+        minute > 59 or second > 59) { return false }
+
+    days: int = 0
+    current_year: int = 1970
+    while (current_year < year) {
+        days += 365
+        if (rtc_leap_year(current_year)) { days += 1 }
+        current_year += 1
+    }
+    current_month: int = 1
+    while (current_month < month) {
+        days += rtc_month_days(year, current_month)
+        current_month += 1
+    }
+    days += day - 1
+    __poke(output, days)
+    __poke(output + 4, hour * 3600 + minute * 60 + second)
+    return true
+}

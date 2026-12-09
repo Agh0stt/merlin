@@ -12,8 +12,8 @@
 #
 # Layout, in 512-byte sectors:
 #   sector 0       : superblock
-#   sectors 1-4    : file table -- 32 fixed-size 64-byte entries
-#   sectors 5..N    : file data, allocated by a persistent sector bitmap
+#   sectors 1-8    : file table -- 64 fixed-size 64-byte entries
+#   sectors 9..N    : file data, allocated by a persistent sector bitmap
 #   final sectors  : sector bitmap (1 bit per disk sector)
 #
 # Superblock (sector 0), all fields 4-byte ints:
@@ -22,8 +22,8 @@
 #                         needs to agree with it)
 #   +4  version           1
 #   +8  total_sectors
-#   +12 file_table_sectors  (always 4)
-#   +16 data_start_sector   (always 5)
+#   +12 file_table_sectors  (always 8)
+#   +16 data_start_sector   (always 9)
 #   +20 entry_count (files plus stored directories)
 #   +24 next_data_sector  (bitmap allocation hint)
 #   +28 bitmap_start_sector
@@ -73,9 +73,9 @@ func fs_init() -> bool {
     # Freestanding Falcon drops global initializers; set format constants
     # before any filesystem operation can use them.
     FS_MAGIC = 0x4D4C4653
-    FS_TABLE_SECTORS = 4
-    FS_DATA_START = 5
-    FS_MAX_FILES = 32
+    FS_TABLE_SECTORS = 8
+    FS_DATA_START = 9
+    FS_MAX_FILES = 64
 
     g_fs_sector_buf = kmalloc(512)
     g_fs_table_buf = kmalloc(512)
@@ -1241,7 +1241,7 @@ func fs_print_entry_child_name(entry_addr: int, directory: int) -> void {
 # them, and never consume file-table slots.
 func fs_list_entries(path: int, output: int, capacity: int) -> int {
     const FS_LIST_ENTRY_BYTES: int = 40
-    if (output == 0 or capacity < 0 or capacity > 40) { return -1 }
+    if (output == 0 or capacity < 0 or capacity > 64) { return -1 }
     g_fs_io_error = false
     if (not fs_ensure_mounted() or not fs_find(path) or not g_fs_found_is_dir) {
         return -1

@@ -639,7 +639,7 @@ int merlin_fs_list(const char *path, merlin_file_entry *entries,
 {
     merlin_falcon_name name;
     int length;
-    if (entries == 0 || capacity == 0 || capacity > 40) {
+    if (entries == 0 || capacity == 0 || capacity > 64) {
         return -1;
     }
     length = merlin_pack_path(&name, path);
@@ -790,6 +790,14 @@ int merlin_network_ping(const char *ipv4, merlin_ping_result *result)
     result->array_length = 4;
     result->array_type = 0;
     return merlin_syscall4(40, (int)&text, (int)length, (int)result, 0);
+}
+
+int merlin_clock_get(merlin_clock_time *time)
+{
+    if (time == 0) { return -1; }
+    time->array_length = 2;
+    time->array_type = 0;
+    return merlin_syscall4(43, (int)time, 0, 0, 0);
 }
 
 int merlin_spawn(const char *program, const char *argument)

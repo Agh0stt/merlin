@@ -9,8 +9,8 @@ from pathlib import Path
 SECTOR_SIZE = 512
 FS_MAGIC = 0x4D4C4653
 FS_VERSION = 1
-TABLE_SECTORS = 4
-DATA_START = 5
+TABLE_SECTORS = 8
+DATA_START = 9
 
 
 def fail(message: str) -> None:
@@ -93,7 +93,7 @@ def format_image(path: Path, sectors: int) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--sectors", type=int, default=65536)
+    parser.add_argument("--sectors", type=int, default=131072)
     parser.add_argument("image", type=Path)
     args = parser.parse_args()
     format_image(args.image, args.sectors)

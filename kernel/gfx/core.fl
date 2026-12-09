@@ -81,6 +81,7 @@ g_graphics_theme: int = 0
 g_graphics_settings_dirty: bool = false
 g_graphics_icon_paths: int = 0
 g_graphics_icon_count: int = 0
+g_graphics_icon_dir_mask: int = 0
 g_graphics_wallpaper_path: int = 0
 g_graphics_wallpaper_rgba: int = 0
 g_graphics_wallpaper_width: int = 0
@@ -803,6 +804,7 @@ func graphics_init(magic: int, info: int) -> bool {
     g_graphics_pending_icon = -1
     g_graphics_pending_parent = 1
     g_graphics_icon_count = 0
+    g_graphics_icon_dir_mask = 0
     g_graphics_icon_paths = kmalloc(8 * 32)
     g_graphics_wallpaper_path = kmalloc(32)
     g_graphics_wallpaper_rgba = 0
@@ -963,20 +965,20 @@ func graphics_keyboard_scancode(scancode: int) -> int {
         }
         if (scancode == 0x48) {
             g_graphics_start_selection -= 1
-            if (g_graphics_start_selection < 0) { g_graphics_start_selection = 8 }
+            if (g_graphics_start_selection < 0) { g_graphics_start_selection = 9 }
             graphics_redraw()
             return -1
         }
         if (scancode == 0x50) {
             g_graphics_start_selection += 1
-            if (g_graphics_start_selection >= 9) { g_graphics_start_selection = 0 }
+            if (g_graphics_start_selection >= 10) { g_graphics_start_selection = 0 }
             graphics_redraw()
             return -1
         }
         if (scancode == 0x1C) {
             selection: int = g_graphics_start_selection
             g_graphics_start_open = false
-            if (selection == 8) {
+            if (selection == 9) {
                 g_graphics_about_open = true
                 graphics_redraw()
                 return -1
@@ -993,6 +995,7 @@ func graphics_keyboard_scancode(scancode: int) -> int {
             if (selection == 5) { graphics_queue_desktop_app(10, -1) }
             if (selection == 6) { graphics_queue_desktop_app(11, -1) }
             if (selection == 7) { graphics_queue_desktop_app(12, -1) }
+            if (selection == 8) { graphics_queue_desktop_app(13, -1) }
             return -1
         }
         return -1
@@ -1238,16 +1241,17 @@ func graphics_mouse_event(dx: int, dy: int, buttons: int) -> int {
     } elif (left_pressed and g_graphics_context_open) {
         menu_x: int = g_graphics_context_x
         menu_y: int = g_graphics_context_y
+        menu_h: int = graphics_context_menu_height()
         if (menu_x + 224 > g_graphics_width) { menu_x = g_graphics_width - 224 }
-        if (menu_y + 132 > g_graphics_height - g_graphics_taskbar_height) {
-            menu_y = g_graphics_height - g_graphics_taskbar_height - 132
+        if (menu_y + menu_h > g_graphics_height - g_graphics_taskbar_height) {
+            menu_y = g_graphics_height - g_graphics_taskbar_height - menu_h
         }
         if (menu_x < 4) { menu_x = 4 }
         if (menu_y < 4) { menu_y = 4 }
         if (g_graphics_mouse_x >= menu_x and g_graphics_mouse_x < menu_x + 224 and
             g_graphics_mouse_y >= menu_y + 39 and g_graphics_mouse_y < menu_y + 67) {
-            if (g_graphics_context_icon >= 3) {
-                graphics_queue_desktop_app(6, g_graphics_context_icon - 3)
+            if (g_graphics_context_icon >= 4) {
+                graphics_queue_desktop_app(6, g_graphics_context_icon - 4)
             } elif (g_graphics_context_icon == 0) {
                 graphics_queue_desktop_app(1, -1)
             } elif (g_graphics_context_icon == 1) {
@@ -1256,13 +1260,15 @@ func graphics_mouse_event(dx: int, dy: int, buttons: int) -> int {
                 redraw = true
             } elif (g_graphics_context_icon == 2) {
                 action = 3
+            } elif (g_graphics_context_icon == 3) {
+                graphics_queue_desktop_app(13, -1)
             } else {
                 graphics_queue_desktop_app(5, -1)
             }
         } elif (g_graphics_mouse_x >= menu_x and g_graphics_mouse_x < menu_x + 224 and
             g_graphics_mouse_y >= menu_y + 67 and g_graphics_mouse_y < menu_y + 95) {
-            if (g_graphics_context_icon >= 3) {
-                graphics_queue_desktop_app(7, g_graphics_context_icon - 3)
+            if (g_graphics_context_icon >= 4) {
+                graphics_queue_desktop_app(7, g_graphics_context_icon - 4)
             } elif (g_graphics_context_icon < 0) {
                 if (g_graphics_theme == 0) { g_graphics_theme = 1 }
                 else { g_graphics_theme = 0 }
@@ -1273,26 +1279,31 @@ func graphics_mouse_event(dx: int, dy: int, buttons: int) -> int {
             }
         } elif (g_graphics_mouse_x >= menu_x and g_graphics_mouse_x < menu_x + 224 and
             g_graphics_mouse_y >= menu_y + 95 and g_graphics_mouse_y < menu_y + 123) {
-            if (g_graphics_context_icon >= 3 and
-                graphics_desktop_icon_can_uninstall(g_graphics_context_icon - 3)) {
-                graphics_queue_desktop_app(8, g_graphics_context_icon - 3)
-            } elif (g_graphics_context_icon < 0) {
+            if (g_graphics_context_icon >= 4 and
+                graphics_desktop_icon_can_uninstall(g_graphics_context_icon - 4)) {
+                graphics_queue_desktop_app(8, g_graphics_context_icon - 4)
+            } else {
                 graphics_queue_desktop_app(4, -1)
             }
+        } elif (menu_h == 160 and g_graphics_mouse_x >= menu_x and
+            g_graphics_mouse_x < menu_x + 224 and
+            g_graphics_mouse_y >= menu_y + 123 and
+            g_graphics_mouse_y < menu_y + 151) {
+            graphics_queue_desktop_app(4, -1)
         }
         g_graphics_context_open = false
         g_graphics_context_icon = -1
         redraw = true
     } elif (left_pressed and g_graphics_start_open) {
         menu_x: int = 0
-        menu_y: int = g_graphics_height - g_graphics_taskbar_height - 320
+        menu_y: int = g_graphics_height - g_graphics_taskbar_height - 350
         if (g_graphics_mouse_x >= menu_x + 28 and g_graphics_mouse_x < menu_x + 228 and
             g_graphics_mouse_y >= menu_y + 30 and
-            g_graphics_mouse_y < menu_y + 30 + 9 * 30) {
+            g_graphics_mouse_y < menu_y + 30 + 10 * 30) {
             selection: int = (g_graphics_mouse_y - menu_y - 30) / 30
             g_graphics_start_selection = selection
             g_graphics_start_open = false
-            if (selection == 8) {
+            if (selection == 9) {
                 g_graphics_about_open = true
             } else {
                 if (selection == 0) {
@@ -1306,6 +1317,7 @@ func graphics_mouse_event(dx: int, dy: int, buttons: int) -> int {
                 elif (selection == 5) { graphics_queue_desktop_app(10, -1) }
                 elif (selection == 6) { graphics_queue_desktop_app(11, -1) }
                 elif (selection == 7) { graphics_queue_desktop_app(12, -1) }
+                elif (selection == 8) { graphics_queue_desktop_app(13, -1) }
             }
             redraw = true
         } else {
@@ -1329,8 +1341,10 @@ func graphics_mouse_event(dx: int, dy: int, buttons: int) -> int {
                 redraw = true
             } elif (desktop_icon_id == 2) {
                 action = 3
+            } elif (desktop_icon_id == 3) {
+                graphics_queue_desktop_app(13, -1)
             } else {
-                graphics_queue_desktop_app(6, desktop_icon_id - 3)
+                graphics_queue_desktop_app(6, desktop_icon_id - 4)
             }
         } else {
             g_graphics_icon_last_click = desktop_icon_id
@@ -1482,6 +1496,13 @@ func graphics_desktop_icon_is_program(index: int) -> bool {
         __peekb(path + length - 2) == 120 and __peekb(path + length - 1) == 102
 }
 
+func graphics_desktop_icon_is_directory(index: int) -> bool {
+    if (index < 0 or index >= g_graphics_icon_count or index >= 8) {
+        return false
+    }
+    return (g_graphics_icon_dir_mask & (1 << index)) != 0
+}
+
 func graphics_desktop_icon_can_uninstall(index: int) -> bool {
     if (not graphics_desktop_icon_is_program(index)) { return false }
     path: int = g_graphics_icon_paths + index * 32
@@ -1501,11 +1522,20 @@ func graphics_desktop_icon_can_uninstall(index: int) -> bool {
     return true
 }
 
+func graphics_context_menu_height() -> int {
+    if (g_graphics_context_icon >= 4 and
+        graphics_desktop_icon_can_uninstall(g_graphics_context_icon - 4)) {
+        return 160
+    }
+    return 132
+}
+
 func graphics_desktop_add_icon(path: int) -> int {
     if (not g_graphics_ready or g_graphics_icon_paths == 0 or path == 0 or
-        not fs_ensure_mounted() or not fs_find(path) or g_fs_found_is_dir) {
+        not fs_ensure_mounted() or not fs_find(path)) {
         return -1
     }
+    is_directory: bool = g_fs_found_is_dir
     length: int = kstrlen(path)
     if (length < 1 or length > 31) { return -1 }
     slot: int = 0
@@ -1523,6 +1553,9 @@ func graphics_desktop_add_icon(path: int) -> int {
         __pokeb(destination + i, value)
         i += 1
     }
+    if (is_directory) {
+        g_graphics_icon_dir_mask = g_graphics_icon_dir_mask | (1 << g_graphics_icon_count)
+    }
     g_graphics_icon_count += 1
     g_graphics_settings_dirty = true
     graphics_redraw()
@@ -1533,7 +1566,18 @@ func graphics_desktop_remove_icon(index: int) -> bool {
     if (index < 0 or index >= g_graphics_icon_count or index >= 8) {
         return false
     }
-    slot: int = index
+    new_dir_mask: int = 0
+    slot: int = 0
+    while (slot < g_graphics_icon_count) {
+        old_slot: int = slot
+        if (slot >= index) { old_slot = slot + 1 }
+        if (old_slot < g_graphics_icon_count and
+            (g_graphics_icon_dir_mask & (1 << old_slot)) != 0) {
+            new_dir_mask = new_dir_mask | (1 << slot)
+        }
+        slot += 1
+    }
+    slot = index
     while (slot + 1 < g_graphics_icon_count) {
         destination: int = g_graphics_icon_paths + slot * 32
         source: int = destination + 32
@@ -1551,7 +1595,8 @@ func graphics_desktop_remove_icon(index: int) -> bool {
         i += 1
     }
     g_graphics_icon_count -= 1
-    removed_id: int = index + 3
+    g_graphics_icon_dir_mask = new_dir_mask
+    removed_id: int = index + 4
     if (g_graphics_icon_selected == removed_id) {
         g_graphics_icon_selected = -1
     } elif (g_graphics_icon_selected > removed_id) {
@@ -1751,6 +1796,7 @@ func graphics_load_settings() -> void {
         not fs_ensure_mounted()) {
         return
     }
+    g_graphics_icon_dir_mask = 0
     if (not fs_find("/etc/desktop.cfg")) {
         if (not g_fs_io_error and fs_create("/etc/desktop.cfg", 0)) {
             fs_write("/etc/desktop.cfg", "theme=0\n", 8)
@@ -1784,6 +1830,10 @@ func graphics_load_settings() -> void {
                 g_graphics_icon_count < 8) {
                 icon_path: int = g_graphics_icon_paths + g_graphics_icon_count * 32
                 if (graphics_parse_path_line(buffer, start, end, 5, icon_path)) {
+                    if (fs_find(icon_path) and g_fs_found_is_dir) {
+                        g_graphics_icon_dir_mask = g_graphics_icon_dir_mask |
+                            (1 << g_graphics_icon_count)
+                    }
                     g_graphics_icon_count += 1
                 }
             }

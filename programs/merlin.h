@@ -105,6 +105,13 @@ typedef struct merlin_ping_result {
     unsigned int time_ms;
 } merlin_ping_result;
 
+typedef struct merlin_clock_time {
+    unsigned int array_length;
+    unsigned int array_type;
+    int days_since_epoch;
+    int seconds_today;
+} merlin_clock_time;
+
 enum {
     MERLIN_GUI_TEXT_PRIMARY = 0x000000,
     MERLIN_GUI_TEXT_SECONDARY = 0x303030,
@@ -153,8 +160,8 @@ int merlin_gui_draw_pixels(int x, int y, int width, int height,
 /*
  * Persistent MerlinFS access. list returns an entry count; read returns bytes
  * read; write, mkdir, remove, copy, and move return 1 on success. Read buffers
- * are capped at 1 MiB and writes at 4 KiB. fs_type returns 1 for a file, 2 for
- * a directory, and -1 when the path cannot be resolved.
+ * are capped at 1 MiB and writes at 4 KiB. fs_list accepts up to 64 entries.
+ * fs_type returns 1 for a file, 2 for a directory, and -1 when unresolved.
  */
 int merlin_fs_list(const char *path, merlin_file_entry *entries,
     unsigned int capacity);
@@ -174,6 +181,8 @@ int merlin_uptime_seconds(void);
 int merlin_network_info_get(merlin_network_info *info);
 int merlin_network_dhcp(void);
 int merlin_network_ping(const char *ipv4, merlin_ping_result *result);
+/* RTC time split into a day count and seconds within that day. */
+int merlin_clock_get(merlin_clock_time *time);
 /* Spawn returns the child's PID; optional argument becomes argv[1]. */
 int merlin_spawn(const char *program, const char *argument);
 /* Desktop settings are saved to persistent MerlinFS configuration. */

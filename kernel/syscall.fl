@@ -15,9 +15,12 @@ import "graphics"
 import "pci"
 import "net"
 import "shell"
+import "rtc"
 
 g_user_shell_blob_addr: int = 0
 g_user_shell_blob_size: int = 0
+g_trash_service_pid: int = -1
+g_trash_service_last_tick: int = -100
 func syscall_user_range_valid(ptr: int, len: int, write_access: bool) -> bool {
     if (task_current_pd() <= 0) { return false }
     return vmm_user_range_valid(task_current_pd(), ptr, len, write_access)
@@ -153,7 +156,7 @@ func syscall_filesystem_list(path_ptr: int, path_len: int) -> int {
 func syscall_filesystem_entries(path_ptr: int, path_len: int,
     user_output: int, capacity: int) -> int {
     const FS_LIST_ENTRY_BYTES: int = 40
-    if (capacity < 1 or capacity > 40 or
+    if (capacity < 1 or capacity > 64 or
         not syscall_user_range_valid(user_output,
             capacity * FS_LIST_ENTRY_BYTES, true)) { return -1 }
     path: int = syscall_copy_resolved_path(path_ptr, path_len)
@@ -983,6 +986,15 @@ func syscall_process_spawn(user_array: int, words: int, argc: int, foreground: b
 }
 
 func syscall_desktop_spawn(program: int, argument: int, parent_pid: int) -> int {
+    return syscall_spawn_program_mode(program, argument, parent_pid, true)
+}
+
+func syscall_background_spawn(program: int, argument: int, parent_pid: int) -> int {
+    return syscall_spawn_program_mode(program, argument, parent_pid, false)
+}
+
+func syscall_spawn_program_mode(program: int, argument: int, parent_pid: int,
+    foreground: bool) -> int {
     if (program == 0) { return -1 }
     if (parent_pid <= 0 or task_pid_slot(parent_pid) <= 0) { parent_pid = 1 }
     program_len: int = kstrlen(program)
@@ -1045,7 +1057,7 @@ func syscall_desktop_spawn(program: int, argument: int, parent_pid: int) -> int 
         return load_result
     }
     task_mark_auto_reap(slot)
-    pid: int = task_publish_process(slot, true)
+    pid: int = task_publish_process(slot, foreground)
     if (pid < 0) {
         task_abort_process(slot)
         return -1
@@ -1054,6 +1066,15 @@ func syscall_desktop_spawn(program: int, argument: int, parent_pid: int) -> int 
 }
 
 func syscall_desktop_service() -> void {
+    if ((g_trash_service_pid < 0 or
+        task_pid_slot(g_trash_service_pid) < 1) and
+        g_tick_count - g_trash_service_last_tick >= 100) {
+        g_trash_service_last_tick = g_tick_count
+        if (fs_ensure_mounted()) {
+            g_trash_service_pid = syscall_background_spawn(
+                "trash.xf", "--service", 1)
+        }
+    }
     action: int = graphics_take_desktop_app()
     if (action == 0) { return }
     parent_pid: int = graphics_take_desktop_parent()
@@ -1085,8 +1106,11 @@ func syscall_desktop_service() -> void {
             __peekb(path + path_len - 3) == 112 and
             __peekb(path + path_len - 2) == 110 and
             __peekb(path + path_len - 1) == 103
+        is_directory: bool = fs_find(path) and g_fs_found_is_dir
         if (is_program) {
             syscall_desktop_spawn(path, 0, parent_pid)
+        } elif (is_directory) {
+            syscall_desktop_spawn("fileman.xf", path, parent_pid)
         } elif (is_png) {
             syscall_desktop_spawn("imageview.xf", path, parent_pid)
         } else {
@@ -1116,6 +1140,8 @@ func syscall_desktop_service() -> void {
         syscall_desktop_spawn("sysinfo.xf", 0, parent_pid)
     } elif (action == 12) {
         syscall_desktop_spawn("settings.xf", 0, parent_pid)
+    } elif (action == 13) {
+        syscall_desktop_spawn("trash.xf", 0, parent_pid)
     }
 }
 
@@ -1277,6 +1303,18 @@ func syscall_network_info(user_buf: int) -> int {
     if (values == 0) { return -1 }
     result: int = -1
     if (net_copy_info(values) and syscall_copy_to_user_words(user_buf, values, 20)) {
+        result = 0
+    }
+    kfree(values)
+    return result
+}
+
+func syscall_clock_info(user_array: int) -> int {
+    values: int = kmalloc(2 * 4)
+    if (values == 0) { return -1 }
+    result: int = -1
+    if (rtc_read_time(values) and
+        syscall_copy_to_user_words(user_array, values, 2)) {
         result = 0
     }
     kfree(values)
@@ -1504,6 +1542,7 @@ func syscall_dispatch(num: int, arg1: int, arg2: int, arg3: int, arg4: int, fram
     const SYS_NET_PING: int = 40
     const SYS_GUI: int = 41
     const SYS_FS_ENUM: int = 42
+    const SYS_CLOCK_INFO: int = 43
 
     if (num == SYS_EXIT) {
         task_exit_current(arg1 & 255)
@@ -1642,6 +1681,8 @@ func syscall_dispatch(num: int, arg1: int, arg2: int, arg3: int, arg4: int, fram
         if (net_dhcp()) { result = 1 }
     } elif (num == SYS_NET_PING) {
         result = syscall_network_ping(arg1, arg2, arg3)
+    } elif (num == SYS_CLOCK_INFO) {
+        result = syscall_clock_info(arg1)
     } elif (num == SYS_GUI) {
         result = syscall_gui_request(arg1)
     } elif (num == SYS_FS_ENUM) {

@@ -2,7 +2,7 @@
 
 func graphics_draw_start_menu() -> void {
     menu_x: int = 0
-    menu_h: int = 320
+    menu_h: int = 350
     menu_y: int = g_graphics_height - g_graphics_taskbar_height - menu_h
     graphics_theme_draw_menu_panel(menu_x, menu_y, 228, menu_h)
     graphics_fill_rect(menu_x + 3, menu_y + 3, 22, menu_h - 6,
@@ -28,7 +28,7 @@ func graphics_draw_start_menu() -> void {
         g_gfx_shadow)
 
     row: int = 0
-    while (row < 9) {
+    while (row < 10) {
         item_y: int = menu_y + 31 + row * 30
         row_background: int = g_gfx_face
         text_color: int = 0x000000
@@ -45,7 +45,8 @@ func graphics_draw_start_menu() -> void {
         elif (row == 4) { icon_id = 8 }
         elif (row == 5) { icon_id = 3 }
         elif (row == 7) { icon_id = 9 }
-        if (row < 8) {
+        elif (row == 8) { icon_id = 10 }
+        if (row < 9) {
             if (not graphics_draw_gnome_icon(icon_id,
                 menu_x + 39, item_y + 2, 22)) {
                 fallback_kind: int = row
@@ -81,6 +82,9 @@ func graphics_draw_start_menu() -> void {
         } elif (row == 7) {
             graphics_draw_text_literal(menu_x + 68, item_y + 5,
                 text_color, row_background, "Settings")
+        } elif (row == 8) {
+            graphics_draw_text_literal(menu_x + 68, item_y + 5,
+                text_color, row_background, "Trash")
         } else {
             graphics_draw_text_literal(menu_x + 68, item_y + 5,
                 text_color, row_background, "About MerlinOS")
@@ -94,7 +98,7 @@ func graphics_draw_context_menu() -> void {
     menu_x: int = g_graphics_context_x
     menu_y: int = g_graphics_context_y
     menu_w: int = 224
-    menu_h: int = 132
+    menu_h: int = graphics_context_menu_height()
     if (menu_x + menu_w > g_graphics_width) { menu_x = g_graphics_width - menu_w }
     if (menu_y + menu_h > g_graphics_height - g_graphics_taskbar_height) {
         menu_y = g_graphics_height - g_graphics_taskbar_height - menu_h
@@ -103,9 +107,9 @@ func graphics_draw_context_menu() -> void {
     if (menu_y < 4) { menu_y = 4 }
     graphics_theme_draw_menu_panel(menu_x, menu_y, menu_w, menu_h)
     menu_body: int = g_gfx_face
-    if (g_graphics_context_icon >= 3 and
-        g_graphics_context_icon - 3 < g_graphics_icon_count) {
-        icon_index: int = g_graphics_context_icon - 3
+    if (g_graphics_context_icon >= 4 and
+        g_graphics_context_icon - 4 < g_graphics_icon_count) {
+        icon_index: int = g_graphics_context_icon - 4
         icon_path: int = g_graphics_icon_paths + icon_index * 32
         name_start: int = 0
         name_len: int = 0
@@ -132,9 +136,11 @@ func graphics_draw_context_menu() -> void {
         if (graphics_desktop_icon_can_uninstall(icon_index)) {
             graphics_draw_text_literal(menu_x + 14, menu_y + 99,
                 g_gfx_dark, menu_body, "Uninstall program")
+            graphics_draw_text_literal(menu_x + 14, menu_y + 127,
+                g_gfx_dark, menu_body, "Create shortcut")
         } else {
             graphics_draw_text_literal(menu_x + 14, menu_y + 99,
-                g_gfx_shadow, menu_body, "Uninstall program")
+                g_gfx_dark, menu_body, "Create shortcut")
         }
         return
     } elif (g_graphics_context_icon >= 0) {
@@ -144,6 +150,9 @@ func graphics_draw_context_menu() -> void {
         } elif (g_graphics_context_icon == 1) {
             graphics_draw_text_literal(menu_x + 14, menu_y + 9,
                 g_gfx_window_title_inactive, menu_body, "Terminal")
+        } elif (g_graphics_context_icon == 3) {
+            graphics_draw_text_literal(menu_x + 14, menu_y + 9,
+                g_gfx_window_title_inactive, menu_body, "Trash")
         } else {
             graphics_draw_text_literal(menu_x + 14, menu_y + 9,
                 g_gfx_window_title_inactive, menu_body, "Network")
@@ -155,7 +164,7 @@ func graphics_draw_context_menu() -> void {
         graphics_draw_text_literal(menu_x + 14, menu_y + 71,
             g_gfx_shadow, menu_body, "System shortcut")
         graphics_draw_text_literal(menu_x + 14, menu_y + 99,
-            g_gfx_shadow, menu_body, "Cannot uninstall")
+            g_gfx_dark, menu_body, "Create shortcut")
         return
     }
     desktop_label: str = "Desktop"
@@ -173,7 +182,7 @@ func graphics_draw_context_menu() -> void {
     graphics_draw_text_literal(menu_x + 14, menu_y + 71,
         g_gfx_dark, menu_body, theme_action)
     graphics_draw_text_literal(menu_x + 14, menu_y + 99,
-        g_gfx_dark, menu_body, "Add new icon")
+        g_gfx_dark, menu_body, "Create shortcut")
 }
 
 func graphics_draw_about_dialog() -> void {

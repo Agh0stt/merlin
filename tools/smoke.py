@@ -17,7 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SECTOR_SIZE = 512
-DISK_SECTORS = 65536
+DISK_SECTORS = 131072
 FS_MAGIC = 0x4D4C4653
 
 
@@ -183,7 +183,7 @@ def new_test_image(tempdir: Path) -> Path:
     else:
         image.write_bytes(bytes(SECTOR_SIZE * DISK_SECTORS))
     if image.stat().st_size != SECTOR_SIZE * DISK_SECTORS:
-        raise SmokeFailure("base MerlinOS disk image is not 32 MiB")
+        raise SmokeFailure("base MerlinOS disk image is not 64 MiB")
     return image
 
 

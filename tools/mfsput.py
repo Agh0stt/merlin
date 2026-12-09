@@ -9,9 +9,9 @@ from pathlib import Path
 
 SECTOR = 512
 FS_MAGIC = 0x4D4C4653
-TABLE_SECTORS = 4
-DATA_START = 5
-MAX_FILES = 32
+TABLE_SECTORS = 8
+DATA_START = 9
+MAX_FILES = 64
 XF_HEADER = struct.Struct("<4sIIIIII")
 XF_HEADER_V2 = struct.Struct("<4sIIIIIIII")
 XF_IMPORT = struct.Struct("<32s32sI")

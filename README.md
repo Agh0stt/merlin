@@ -315,7 +315,7 @@ The shell and user programs invoke these 42 kernel calls through `int 0x80`:
 ## Persistent disk image
 
 `make run` and `make run-direct` attach `merlinos.img` as the primary-master
-IDE disk used by the ATA driver. The Makefile creates a blank 32 MiB image the
+IDE disk used by the ATA driver. The Makefile creates a blank 64 MiB image the
 first time it is needed and reuses it on later runs. Writes are flushed by the
 ATA driver. Normal VM reboots and closing QEMU keep the files in this image.
 `make clean` deliberately leaves it alone. Keep `merlinos.img` to keep your
@@ -419,7 +419,7 @@ using 28-bit LBA. It checks device status, bounds its polling loops, uses
 `IDENTIFY DEVICE` to get the actual sector count, and flushes the drive cache
 after each sector write.
 
-MerlinFS uses a fixed 32-entry table for files and user-created directories.
+MerlinFS uses a fixed 64-entry table for files and user-created directories.
 Its system directories are virtual. A persistent bitmap tracks data sectors;
 the bitmap is stored at the end of the filesystem, and legacy images gain it
 on first mount after their live extents are checked. `rm` returns a file's
@@ -429,7 +429,9 @@ extent, while `mv` changes a file's path without moving its data. File growth
 uses adjacent free sectors when possible, or allocates another contiguous
 extent and releases the old one after the update. The host-side `mfsput.py`
 installer uses the bitmap when available and keeps legacy allocations below
-the future bitmap area.
+the future bitmap area. To upgrade an older 32 MiB image while keeping its
+files, run `make resize-disk`; the tool creates a
+`merlinos.img.before-resize` backup before replacing the image.
 When MerlinFS is not found, the shell reports that it needs formatting instead
 of changing the disk. Names are limited to 31 characters. Shell input is
 limited to 127 characters, paths are limited to 31 bytes, and `cat` displays
