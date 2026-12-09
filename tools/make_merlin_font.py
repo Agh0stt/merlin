@@ -103,7 +103,7 @@ def main() -> None:
     # whose own metadata explicitly forbids embedding.
     if fs_type & 0x0002:
         raise SystemExit("font metadata marks this file as restricted for embedding")
-    font = ImageFont.truetype(io.BytesIO(sfnt), 14)
+    font = ImageFont.truetype(io.BytesIO(sfnt), 15)
     atlas = bytearray()
     for code in range(128):
         char = chr(code)
