@@ -603,6 +603,115 @@ int merlin_gui_draw_text(int x, int y, unsigned int color,
     return merlin_gui_submit(&request);
 }
 
+static int merlin_button_contains(const NewButton *button,
+    const merlin_window_event *event)
+{
+    return event->x >= button->x && event->y >= button->y &&
+        event->x - button->x < button->width &&
+        event->y - button->y < button->height;
+}
+
+static void merlin_button_draw_logo(int x, int y)
+{
+    merlin_gui_fill_rect(x, y, 16, 16, 0x000080);
+    merlin_gui_draw_line(x + 3, y + 10, x + 12, y + 4, 0xFFFFFF);
+    merlin_gui_draw_line(x + 4, y + 12, x + 13, y + 6, 0x60D8E8);
+    merlin_gui_fill_rect(x + 7, y + 6, 4, 4, 0xF0D56A);
+    merlin_gui_fill_rect(x + 3, y + 5, 2, 2, 0xFFFFFF);
+    merlin_gui_fill_rect(x + 11, y + 10, 2, 2, 0xFFFFFF);
+}
+
+int merlin_gui_new_button(NewButton *button)
+{
+    int result;
+    int text_x;
+    int text_y;
+    unsigned int label_length;
+    unsigned int label_width;
+
+    if (button == 0 || button->label == 0 || button->x < 0 ||
+        button->y < 0 || button->x > 1024 || button->y > 768 ||
+        button->width < 8 || button->height < 8 ||
+        button->width > 1024 || button->height > 768) {
+        return -1;
+    }
+    label_length = strlen(button->label);
+    if (label_length > 256) { return -1; }
+    label_width = label_length * 8;
+
+    result = merlin_gui_fill_rect(button->x, button->y,
+        button->width, button->height, 0xC0C0C0);
+    if (result < 0) { return result; }
+
+    if (button->pressed) {
+        merlin_gui_fill_rect(button->x, button->y,
+            button->width, 1, 0x808080);
+        merlin_gui_fill_rect(button->x, button->y,
+            1, button->height, 0x808080);
+        merlin_gui_fill_rect(button->x, button->y + button->height - 1,
+            button->width, 1, 0xFFFFFF);
+        merlin_gui_fill_rect(button->x + button->width - 1, button->y,
+            1, button->height, 0xFFFFFF);
+    } else {
+        merlin_gui_fill_rect(button->x, button->y,
+            button->width, 1, 0xFFFFFF);
+        merlin_gui_fill_rect(button->x, button->y,
+            1, button->height, 0xFFFFFF);
+        merlin_gui_fill_rect(button->x + 1, button->y + 1,
+            button->width - 2, 1, 0xDFDFDF);
+        merlin_gui_fill_rect(button->x + 1, button->y + 1,
+            1, button->height - 2, 0xDFDFDF);
+        merlin_gui_fill_rect(button->x + 1,
+            button->y + button->height - 2,
+            button->width - 2, 1, 0x808080);
+        merlin_gui_fill_rect(button->x + button->width - 2,
+            button->y + 1, 1, button->height - 2, 0x808080);
+        merlin_gui_fill_rect(button->x,
+            button->y + button->height - 1,
+            button->width, 1, 0x000000);
+        merlin_gui_fill_rect(button->x + button->width - 1,
+            button->y, 1, button->height, 0x000000);
+    }
+
+    text_y = button->y + (button->height - 16) / 2;
+    if ((button->flags & MERLIN_BUTTON_MERLIN_LOGO) != 0) {
+        merlin_button_draw_logo(button->x + 3,
+            button->y + (button->height - 16) / 2);
+        text_x = button->x + 23;
+    } else {
+        text_x = button->x + (button->width - (int)label_width) / 2;
+    }
+    return merlin_gui_draw_text(text_x, text_y, 0x000000, button->label);
+}
+
+int merlin_gui_button_event(NewButton *button,
+    const merlin_window_event *event)
+{
+    int inside;
+    if (button == 0 || event == 0 || button->x < 0 ||
+        button->y < 0 || button->x > 1024 || button->y > 768 ||
+        button->width < 8 || button->height < 8 ||
+        button->width > 1024 || button->height > 768) {
+        return -1;
+    }
+    inside = merlin_button_contains(button, event);
+    if (event->type == MERLIN_EVENT_BLUR) {
+        button->pressed = 0;
+        return 0;
+    }
+    if (event->type == MERLIN_EVENT_MOUSE_DOWN) {
+        button->pressed = inside && (event->buttons & 1) != 0;
+        return 0;
+    }
+    if (event->type == MERLIN_EVENT_MOUSE_UP) {
+        if ((event->buttons & 1) != 0) { return 0; }
+        inside = button->pressed && inside;
+        button->pressed = 0;
+        return inside;
+    }
+    return 0;
+}
+
 int merlin_gui_present(void)
 {
     merlin_gui_request request;

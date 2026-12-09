@@ -216,6 +216,14 @@ Build it with `make programs/gui_demo.xf`; `make install-gui-demo` updates both
 the installed `/lib/libc.dl` SDK exports and `/bin/gui_demo.xf` on the selected
 disk image (use `DISK_IMAGE=path/to/image.img` to select another image).
 
+The C GUI SDK includes the NewButton type and merlin_gui_new_button() /
+merlin_gui_button_event() helpers. NewButton draws a classic raised Merlin
+button, can include the Merlin logo with MERLIN_BUTTON_MERLIN_LOGO, tracks a
+mouse press and release inside the control, and draws a sunken bevel while
+pressed. gui_demo.c shows the original hand-drawn teal button and a separate
+NewButton beside it; both update the click counter. Applications call
+merlin_gui_present() after drawing and again after button input changes.
+
 Click Start to open Terminal, Files, Notepad, Processes, or About. Right-click
 an empty area of the desktop for wallpaper, theme, and icon actions. File
 Manager and Notepad can also be opened from the taskbar. Use the Network desktop

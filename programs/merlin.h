@@ -68,6 +68,25 @@ typedef struct merlin_window_event {
     unsigned int dropped_events;
 } merlin_window_event;
 
+/*
+ * NewButton is a reusable classic Merlin taskbar-style button. Set flags to
+ * MERLIN_BUTTON_MERLIN_LOGO to draw Merlin's small logo; pressed is managed
+ * by merlin_gui_button_event() and drives the sunken bevel while held.
+ */
+typedef struct NewButton {
+    int x;
+    int y;
+    int width;
+    int height;
+    const char *label;
+    unsigned int flags;
+    int pressed;
+} NewButton;
+
+enum {
+    MERLIN_BUTTON_MERLIN_LOGO = 1
+};
+
 typedef struct merlin_file_entry {
     char name[32];
     unsigned int size;
@@ -139,6 +158,10 @@ int merlin_gui_draw_line(int x1, int y1, int x2, int y2,
     unsigned int color);
 int merlin_gui_draw_text(int x, int y, unsigned int color,
     const char *text);
+int merlin_gui_new_button(NewButton *button);
+/* Returns 1 when a press begun inside is released inside, otherwise 0. */
+int merlin_gui_button_event(NewButton *button,
+    const merlin_window_event *event);
 int merlin_gui_present(void);
 int merlin_gui_reset_desktop(void);
 

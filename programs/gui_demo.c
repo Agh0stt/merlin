@@ -1,5 +1,7 @@
 #include "merlin.h"
 
+static NewButton g_count_button;
+
 static void draw_demo(int width, int height, int clicks)
 {
     char count_text[48];
@@ -17,7 +19,7 @@ static void draw_demo(int width, int height, int clicks)
 
     merlin_gui_draw_text(28, 154, 0x71D5F5, "Live input counter");
     merlin_gui_draw_text(28, 190, 0xC6D0E2,
-        "Click the teal button or press any key.");
+        "Try either button or press any key.");
 
     for (i = 0; i < 10; i++) {
         count_text[i] = '\0';
@@ -37,6 +39,14 @@ static void draw_demo(int width, int height, int clicks)
 
     merlin_gui_fill_rect(28, height - 72, 190, 44, 0x1D6D78);
     merlin_gui_draw_text(54, height - 60, 0xFFFFFF, "Count a click");
+
+    g_count_button.x = 230;
+    g_count_button.y = height - 72;
+    g_count_button.width = 190;
+    g_count_button.height = 44;
+    g_count_button.label = "NewButton";
+    g_count_button.flags = MERLIN_BUTTON_MERLIN_LOGO;
+    merlin_gui_new_button(&g_count_button);
     merlin_gui_draw_line(width - 96, height - 48,
         width - 36, height - 48, 0x71D5F5);
 }
@@ -65,12 +75,19 @@ int main(void)
                 merlin_window_close();
             }
             clicks++;
-        } else if (event.type == MERLIN_EVENT_MOUSE_DOWN) {
-            if (event.x >= 28 && event.x < 218 &&
+        } else if (event.type == MERLIN_EVENT_MOUSE_DOWN ||
+            event.type == MERLIN_EVENT_MOUSE_UP ||
+            event.type == MERLIN_EVENT_BLUR) {
+            if (event.type == MERLIN_EVENT_MOUSE_DOWN &&
+                event.x >= 28 && event.x < 218 &&
                 event.y >= (int)display.height - 72 &&
                 event.y < (int)display.height - 28) {
                 clicks++;
             }
+            int button_event = merlin_gui_button_event(&g_count_button,
+                &event);
+            if (button_event < 0) { return 1; }
+            if (button_event == 1) { clicks++; }
         } else if (event.type == MERLIN_EVENT_RESIZE) {
             display.width = (unsigned int)event.x;
             display.height = (unsigned int)event.y;
