@@ -483,9 +483,22 @@ func graphics_window_present(pid: int) -> int {
     return 0
 }
 
+func graphics_window_icon_id(slot: int) -> int {
+    title: int = graphics_window_ptr(slot) + 72
+    if (kstreq(title, "Merlin File Manager")) { return 4 }
+    if (kstreq(title, "Merlin Notepad")) { return 5 }
+    if (kstreq(title, "Merlin Processes")) { return 6 }
+    if (kstreq(title, "Merlin Image Viewer")) { return 7 }
+    if (kstreq(title, "Merlin Calculator")) { return 8 }
+    if (kstreq(title, "Merlin Settings")) { return 9 }
+    return 12
+}
+
 func graphics_draw_application_title(slot: int, x: int, y: int,
     color: int, background: int, right_limit: int) -> void {
     title: int = graphics_window_ptr(slot) + 72
+    if (graphics_draw_gnome_icon(graphics_window_icon_id(slot),
+        x, y, 16)) { x += 20 }
     index: int = 0
     while (index < 31) {
         character: int = __peekb(title + index)

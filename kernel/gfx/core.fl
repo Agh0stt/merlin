@@ -797,6 +797,7 @@ func graphics_init(magic: int, info: int) -> bool {
     g_graphics_icon_last_click = -1
     g_graphics_icon_last_click_tick = 0
     g_graphics_theme = 0
+    graphics_theme_apply()
     g_graphics_settings_dirty = false
     g_graphics_pending_app = 0
     g_graphics_pending_icon = -1
@@ -829,6 +830,7 @@ func graphics_init(magic: int, info: int) -> bool {
         g_graphics_wallpaper_cache = kmalloc(pixels * 4)
     }
     g_graphics_ready = true
+    graphics_load_color_icons()
     g_graphics_error_stage = 7
     graphics_update_wallpaper_cache()
     graphics_draw_desktop()
@@ -1258,7 +1260,9 @@ func graphics_mouse_event(dx: int, dy: int, buttons: int) -> int {
             if (g_graphics_context_icon >= 3) {
                 graphics_queue_desktop_app(7, g_graphics_context_icon - 3)
             } elif (g_graphics_context_icon < 0) {
-                g_graphics_theme = 1 - g_graphics_theme
+                if (g_graphics_theme == 0) { g_graphics_theme = 1 }
+                else { g_graphics_theme = 0 }
+                graphics_theme_apply()
                 g_graphics_settings_dirty = true
                 graphics_update_wallpaper_cache()
                 redraw = true
@@ -1769,6 +1773,7 @@ func graphics_load_settings() -> void {
         }
     }
     kfree(buffer)
+    graphics_theme_apply()
     if (__peekb(g_graphics_wallpaper_path) != 0) {
         graphics_desktop_set_wallpaper(g_graphics_wallpaper_path)
     }

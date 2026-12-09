@@ -38,13 +38,19 @@ func graphics_draw_start_menu() -> void {
             row_background = g_gfx_window_title_active
             text_color = 0xFFFFFF
         }
-        icon_kind: int = row
-        if (icon_kind > 3) { icon_kind = 3 }
-        if (row == 0) { icon_kind = 1 }
-        if (row == 1) { icon_kind = 0 }
+        icon_id: int = 2
+        if (row == 1) { icon_id = 4 }
+        elif (row == 2) { icon_id = 5 }
+        elif (row == 3) { icon_id = 6 }
         if (row < 4) {
-            graphics_draw_icon(icon_kind, menu_x + 39, item_y + 2,
-                22, 0xC0C0C0)
+            if (not graphics_draw_gnome_icon(icon_id,
+                menu_x + 39, item_y + 2, 22)) {
+                fallback_kind: int = row
+                if (row == 0) { fallback_kind = 1 }
+                elif (row == 1) { fallback_kind = 0 }
+                graphics_draw_icon(fallback_kind, menu_x + 39, item_y + 2,
+                    22, 0xC0C0C0)
+            }
         } else {
             graphics_draw_logo(menu_x + 41, item_y + 6)
         }
@@ -81,6 +87,7 @@ func graphics_draw_context_menu() -> void {
     if (menu_x < 4) { menu_x = 4 }
     if (menu_y < 4) { menu_y = 4 }
     graphics_theme_draw_menu_panel(menu_x, menu_y, menu_w, menu_h)
+    menu_body: int = g_gfx_face
     if (g_graphics_context_icon >= 3 and
         g_graphics_context_icon - 3 < g_graphics_icon_count) {
         icon_index: int = g_graphics_context_icon - 3
@@ -95,53 +102,63 @@ func graphics_draw_context_menu() -> void {
         if (title_len > 17) { title_len = 17 }
         if (title_len > 0) {
             graphics_draw_text_bytes_on(menu_x + 14, menu_y + 9,
-                0x73798A, 0xF5F6FA, icon_path + name_start, title_len)
+                g_gfx_window_title_inactive, menu_body,
+                icon_path + name_start, title_len)
         } else {
             graphics_draw_text_literal(menu_x + 14, menu_y + 9,
-                0x73798A, 0xF5F6FA, "Program")
+                g_gfx_window_title_inactive, menu_body, "Program")
         }
-        graphics_fill_rect(menu_x + 12, menu_y + 34, menu_w - 24, 1, 0xD8DAE2)
+        graphics_fill_rect(menu_x + 12, menu_y + 34, menu_w - 24, 1,
+            g_gfx_shadow)
         graphics_draw_text_literal(menu_x + 14, menu_y + 43,
-            0x252B3B, 0xF5F6FA, "Run")
+            g_gfx_dark, menu_body, "Run")
         graphics_draw_text_literal(menu_x + 14, menu_y + 71,
-            0x252B3B, 0xF5F6FA, "Remove from desktop")
+            g_gfx_dark, menu_body, "Remove from desktop")
         if (graphics_desktop_icon_can_uninstall(icon_index)) {
             graphics_draw_text_literal(menu_x + 14, menu_y + 99,
-                0x252B3B, 0xF5F6FA, "Uninstall program")
+                g_gfx_dark, menu_body, "Uninstall program")
         } else {
             graphics_draw_text_literal(menu_x + 14, menu_y + 99,
-                0xA0A4AE, 0xF5F6FA, "Uninstall program")
+                g_gfx_shadow, menu_body, "Uninstall program")
         }
         return
     } elif (g_graphics_context_icon >= 0) {
         if (g_graphics_context_icon == 0) {
             graphics_draw_text_literal(menu_x + 14, menu_y + 9,
-                0x73798A, 0xF5F6FA, "Files")
+                g_gfx_window_title_inactive, menu_body, "Files")
         } elif (g_graphics_context_icon == 1) {
             graphics_draw_text_literal(menu_x + 14, menu_y + 9,
-                0x73798A, 0xF5F6FA, "Terminal")
+                g_gfx_window_title_inactive, menu_body, "Terminal")
         } else {
             graphics_draw_text_literal(menu_x + 14, menu_y + 9,
-                0x73798A, 0xF5F6FA, "Network")
+                g_gfx_window_title_inactive, menu_body, "Network")
         }
-        graphics_fill_rect(menu_x + 12, menu_y + 34, menu_w - 24, 1, 0xD8DAE2)
+        graphics_fill_rect(menu_x + 12, menu_y + 34, menu_w - 24, 1,
+            g_gfx_shadow)
         graphics_draw_text_literal(menu_x + 14, menu_y + 43,
-            0x252B3B, 0xF5F6FA, "Run")
+            g_gfx_dark, menu_body, "Run")
         graphics_draw_text_literal(menu_x + 14, menu_y + 71,
-            0xA0A4AE, 0xF5F6FA, "System shortcut")
+            g_gfx_shadow, menu_body, "System shortcut")
         graphics_draw_text_literal(menu_x + 14, menu_y + 99,
-            0xA0A4AE, 0xF5F6FA, "Cannot uninstall")
+            g_gfx_shadow, menu_body, "Cannot uninstall")
         return
     }
+    desktop_label: str = "Desktop"
+    theme_action: str = "Switch to Sunset theme"
+    if (g_graphics_theme == 1) {
+        desktop_label = "Desktop - Sunset"
+        theme_action = "Switch to Classic theme"
+    }
     graphics_draw_text_literal(menu_x + 14, menu_y + 9,
-        0x73798A, 0xF5F6FA, "Desktop")
-    graphics_fill_rect(menu_x + 12, menu_y + 34, menu_w - 24, 1, 0xD8DAE2)
+        g_gfx_window_title_inactive, menu_body, desktop_label)
+    graphics_fill_rect(menu_x + 12, menu_y + 34, menu_w - 24, 1,
+        g_gfx_shadow)
     graphics_draw_text_literal(menu_x + 14, menu_y + 43,
-        0x252B3B, 0xF5F6FA, "Change wallpaper")
+        g_gfx_dark, menu_body, "Change wallpaper")
     graphics_draw_text_literal(menu_x + 14, menu_y + 71,
-        0x252B3B, 0xF5F6FA, "Change theme")
+        g_gfx_dark, menu_body, theme_action)
     graphics_draw_text_literal(menu_x + 14, menu_y + 99,
-        0x252B3B, 0xF5F6FA, "Add new icon")
+        g_gfx_dark, menu_body, "Add new icon")
 }
 
 func graphics_draw_about_dialog() -> void {
@@ -151,7 +168,7 @@ func graphics_draw_about_dialog() -> void {
     y: int = (g_graphics_height - dialog_h) / 2
     graphics_theme_bevel_rect(x, y, dialog_w, dialog_h, false)
     graphics_fill_rect(x + 2, y + 2, dialog_w - 4, dialog_h - 4,
-        0xFFFFFF)
+        g_gfx_window_body)
     title_color: int = graphics_theme_draw_window_titlebar(
         x + 2, y + 2, dialog_w - 4, true)
     graphics_draw_text_literal(x + 7, y + 3, 0xFFFFFF,
@@ -159,11 +176,11 @@ func graphics_draw_about_dialog() -> void {
     graphics_theme_draw_window_button(x + dialog_w - 20, y + 4, 2)
     graphics_draw_logo(x + 16, y + 52)
     graphics_draw_text_literal(x + 52, y + 48, 0x000000,
-        0xFFFFFF, "MerlinOS / Kestrel")
+        g_gfx_window_body, "MerlinOS / Kestrel")
     graphics_draw_text_literal(x + 52, y + 68, 0x000000,
-        0xFFFFFF, "A small operating system built in Falcon.")
+        g_gfx_window_body, "A small operating system built in Falcon.")
     graphics_draw_text_literal(x + 52, y + 88, 0x000000,
-        0xFFFFFF, "Shell and apps run in ring 3.")
+        g_gfx_window_body, "Shell and apps run in ring 3.")
     graphics_theme_draw_taskbar_button(x + dialog_w - 74,
         y + dialog_h - 26, 62, 18, false)
     graphics_draw_text_literal(x + dialog_w - 58,

@@ -100,7 +100,9 @@ func graphics_fill_wallpaper(x: int, y: int, width: int, height: int) -> void {
                     hw = (glow_rx * f / rings) * root / ry_k
                 }
                 if (hw >= 0) {
-                    color: int = graphics_mix(base, 0xD9B8FF,
+                    glow_color: int = 0xD9B8FF
+                    if (g_graphics_theme == 1) { glow_color = 0xF57900 }
+                    color: int = graphics_mix(base, glow_color,
                         (k + 1) * 70 / rings)
                     if (inner < 0) {
                         graphics_wall_span(glow_cx - hw, glow_cx + hw + 1,

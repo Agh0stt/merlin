@@ -89,10 +89,10 @@ static void draw_processes(void)
         "Live view of MerlinOS tasks");
 
     merlin_gui_fill_rect(14, 64, (int)display.width - 28, 30, 0xE7EAF1);
-    merlin_gui_draw_text(24, 70, 0x59647A, "PID");
-    merlin_gui_draw_text(100, 70, 0x59647A, "Process");
-    merlin_gui_draw_text(355, 70, 0x59647A, "State");
-    merlin_gui_draw_text(520, 70, 0x59647A, "Parent");
+    merlin_gui_draw_text(24, 70, MERLIN_GUI_TEXT_SECONDARY, "PID");
+    merlin_gui_draw_text(100, 70, MERLIN_GUI_TEXT_SECONDARY, "Process");
+    merlin_gui_draw_text(355, 70, MERLIN_GUI_TEXT_SECONDARY, "State");
+    merlin_gui_draw_text(520, 70, MERLIN_GUI_TEXT_SECONDARY, "Parent");
 
     for (row = 0; row < VISIBLE_ROWS; row++) {
         int item = g_scroll + row;
@@ -115,11 +115,12 @@ static void draw_processes(void)
             if (name[i] == '\0') { break; }
         }
         name[32] = '\0';
-        merlin_gui_draw_text(24, y + 3, 0x263044, pid_text);
-        merlin_gui_draw_text(100, y + 3, 0x263044, name);
-        merlin_gui_draw_text(355, y + 3, 0x59647A,
+        merlin_gui_draw_text(24, y + 3, MERLIN_GUI_TEXT_PRIMARY, pid_text);
+        merlin_gui_draw_text(100, y + 3, MERLIN_GUI_TEXT_PRIMARY, name);
+        merlin_gui_draw_text(355, y + 3, MERLIN_GUI_TEXT_SECONDARY,
             state_name(snapshot.state));
-        merlin_gui_draw_text(520, y + 3, 0x59647A, parent_text);
+        merlin_gui_draw_text(520, y + 3, MERLIN_GUI_TEXT_SECONDARY,
+            parent_text);
     }
 
     merlin_gui_fill_rect(0, (int)display.height - 40,
@@ -127,7 +128,8 @@ static void draw_processes(void)
     merlin_gui_fill_rect(18, (int)display.height - 34, 98, 28, 0xD9576F);
     merlin_gui_draw_text(42, (int)display.height - 27, 0xFFFFFF,
         "End task");
-    merlin_gui_draw_text(136, (int)display.height - 27, 0x566074,
+    merlin_gui_draw_text(136, (int)display.height - 27,
+        MERLIN_GUI_TEXT_SECONDARY,
         g_status);
     merlin_gui_present();
 }

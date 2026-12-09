@@ -344,18 +344,18 @@ static void draw_file_manager(void)
         (g_mode == 2 ? "Choose a PNG wallpaper" : "Files"));
 
     merlin_gui_fill_rect(12, 54, (int)display.width - 24, 36, 0xE8EAF1);
-    merlin_gui_draw_text(18, 62, 0x273044, "Up");
-    merlin_gui_draw_text(64, 62, 0x273044, "New file");
-    merlin_gui_draw_text(143, 62, 0x273044, "Folder");
-    merlin_gui_draw_text(208, 62, 0x273044,
+    merlin_gui_draw_text(18, 62, MERLIN_GUI_TEXT_PRIMARY, "Up");
+    merlin_gui_draw_text(64, 62, MERLIN_GUI_TEXT_PRIMARY, "New file");
+    merlin_gui_draw_text(143, 62, MERLIN_GUI_TEXT_PRIMARY, "Folder");
+    merlin_gui_draw_text(208, 62, MERLIN_GUI_TEXT_PRIMARY,
         g_mode == 2 ? "Apply" : "Open");
-    merlin_gui_draw_text(264, 62, 0x273044, "Delete");
+    merlin_gui_draw_text(264, 62, MERLIN_GUI_TEXT_PRIMARY, "Delete");
     if (g_mode == 1) {
-        merlin_gui_draw_text(330, 62, 0x4A59A8, "Add icon");
+        merlin_gui_draw_text(330, 62, 0x3547A0, "Add icon");
     } else if (g_mode == 2) {
-        merlin_gui_draw_text(330, 62, 0x4A59A8, "Use wallpaper");
+        merlin_gui_draw_text(330, 62, 0x3547A0, "Use wallpaper");
     }
-    merlin_gui_draw_text(18, 101, 0x69758A, g_directory);
+    merlin_gui_draw_text(18, 101, MERLIN_GUI_TEXT_SECONDARY, g_directory);
     merlin_gui_fill_rect(14, 128, (int)display.width - 28, 1, 0xD8DCE5);
 
     for (row = 0; row < VISIBLE_ROWS; row++) {
@@ -374,20 +374,21 @@ static void draw_file_manager(void)
                 row_text[length + 1] = '\0';
             }
         }
-        merlin_gui_draw_text(22, y + 3, 0x273044, row_text);
+        merlin_gui_draw_text(22, y + 3, MERLIN_GUI_TEXT_PRIMARY, row_text);
         if (!entry_is_directory(item)) {
             append_number(row_text, 0, g_entries[item].size);
             merlin_gui_draw_text((int)display.width - 108, y + 3,
-                0x69758A, row_text);
+                MERLIN_GUI_TEXT_SECONDARY, row_text);
         } else {
             merlin_gui_draw_text((int)display.width - 108, y + 3,
-                0x69758A, "folder");
+                MERLIN_GUI_TEXT_SECONDARY, "folder");
         }
     }
 
     merlin_gui_fill_rect(0, (int)display.height - 34,
         (int)display.width, 34, 0xE8EAF1);
-    merlin_gui_draw_text(18, (int)display.height - 27, 0x566074,
+    merlin_gui_draw_text(18, (int)display.height - 27,
+        MERLIN_GUI_TEXT_SECONDARY,
         g_status);
     merlin_gui_present();
 }

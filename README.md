@@ -6,36 +6,26 @@ The kernel's boot banner identifies the current code as **Stage 8**.
 
 ## Build and run
 
-Run these commands from this directory on Linux or WSL:
+Run the full build from this directory on Linux or WSL:
 
 ```sh
-make              # build kestrel.elf and the assembly/C/Falcon samples
-make programs/objects # build unlinked ELF32 .obj files
-make programs/libraries # build .lib static library and .ar archive
-make programs/hello.xf # build the standalone assembly program
-make programs/hello_c.xf # link and package the first C program
-make programs/libhello.dl # build the loadable dynamic library
-make programs/hello_dl.xf # build the program that loads the .dl library
-make programs/hello_auto.xf # build a program with automatic .dl imports
-make programs/hello_falcon.xf # compile Falcon source into a Merlin .xf
-make programs/gui_demo.xf # build the ring-3 C window/input SDK example
-make iso          # build merlinos.iso with GRUB
-make disk         # create the persistent 32 MiB disk image if missing
+make all-iso      # build merlinos.iso and install all apps/libraries into merlinos.img
 make run          # boot the ISO in QEMU using the SDL window
 make run-direct   # boot kestrel.elf directly with QEMU -kernel using SDL
 make run-headless # boot the ISO with serial output and no display
 make smoke        # clean build, install tests on a disposable disk, run QEMU checks
-make install-hello # add hello.xf to an already formatted merlinos.img
-make install-hello-c # add hello_c.xf to an already formatted merlinos.img
-make install-libhello install-hello-dl # add the dynamic library demo files
-make install-libc install-hello-auto # add libc.dl and its importing program
-make replace-hello-auto # replace hello_auto.xf after rebuilding it
-make install-hello-falcon # add the Falcon sample if not already installed
-make replace-hello-falcon # update an installed Falcon sample
-make install-gui-demo # update libc.dl and add/replace gui_demo.xf
-make install-desktop-apps # add/replace File Manager, Notepad, Processes, Image Viewer
 make clean        # remove generated build files
 ```
+
+`all-iso` builds the assembly objects, C and Falcon executables, static and
+dynamic libraries, desktop apps, kernel, and bootable ISO in one command. It
+also installs all `.xf` apps into `/bin`, runtime libraries and archives into
+`/lib`, and CRT objects/linker scripts into `/ld` on `merlinos.img`. A missing
+image is created and formatted; an existing MerlinFS image is updated in place,
+replacing matching system files while preserving other files. An existing
+nonblank, unrecognized image is left untouched and causes the install step to
+stop. Shut down QEMU before running the command so it is not using the image.
+Individual `install-*` targets remain available for selective updates.
 
 The Makefile builds `falcon/falconc` from `falcon/falconc.c` when needed.
 Required tools are GCC, GNU binutils with 32-bit x86 support (`as`, `ld`, and
@@ -60,8 +50,9 @@ sudo apt install build-essential grub-pc-bin grub-common xorriso mtools qemu-sys
 - A PS/2 mouse pointer with a clickable Start menu, terminal taskbar button,
   draggable terminal title bar, and working minimize, maximize, and close/reopen
   controls.
-- Desktop right-click actions for choosing a wallpaper, switching the theme, and
-  adding a persistent file icon. Desktop settings are stored in `/etc/desktop.cfg`.
+- Desktop right-click actions for choosing a wallpaper, switching between the
+  Classic and Sunset themes, and adding a persistent file icon. Theme selection
+  and desktop settings are stored in `/etc/desktop.cfg`.
 - Ring-3 File Manager, Notepad, Processes, and PNG Image Viewer applications
   built on the public Merlin GUI and filesystem SDK.
 - GDT, TSS, IDT exception handlers, remapped PIC, and a 100 Hz PIT timer.
@@ -404,6 +395,7 @@ programs/libc.dl        MDL1 dynamic C stdio library
 programs/hello.ld       Fixed-address linker script for `.xf` programs
 tools/mkxf.py           Build MRLN v1/v2 executable headers
 tools/mfsput.py         Add or replace a file in an existing MerlinFS image
+tools/mfsformat.py      Create an image; format only new or completely blank images
 tools/smoke.sh          Clean build and run the disposable-disk QEMU acceptance suite
 tools/smoke.py          Drive QEMU through its monitor and check serial output
 ```

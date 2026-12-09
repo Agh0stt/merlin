@@ -86,6 +86,12 @@ typedef struct merlin_process_snapshot {
 } merlin_process_snapshot;
 
 enum {
+    MERLIN_GUI_TEXT_PRIMARY = 0x000000,
+    MERLIN_GUI_TEXT_SECONDARY = 0x303030,
+    MERLIN_GUI_TEXT_MUTED = 0x505050
+};
+
+enum {
     MERLIN_EVENT_KEY_DOWN = 1,
     MERLIN_EVENT_KEY_UP = 2,
     MERLIN_EVENT_MOUSE_MOVE = 3,

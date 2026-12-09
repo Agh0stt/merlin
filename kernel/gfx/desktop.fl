@@ -143,15 +143,21 @@ func graphics_draw_desktop() -> void {
         selected: bool = (g_graphics_icon_selected == slot)
 
         if (slot == 0) {
-            graphics_draw_icon(0, icon_x, icon_y, 32, 0xF0D56A)
+            if (not graphics_draw_gnome_icon(0, icon_x, icon_y, 32)) {
+                graphics_draw_icon(0, icon_x, icon_y, 32, 0xF0D56A)
+            }
             graphics_draw_desktop_label(center_x, label_y,
                 "Home", 4, selected)
         } elif (slot == 1) {
-            graphics_draw_icon(1, icon_x, icon_y, 32, 0xC0C0C0)
+            if (not graphics_draw_gnome_icon(2, icon_x, icon_y, 32)) {
+                graphics_draw_icon(1, icon_x, icon_y, 32, 0xC0C0C0)
+            }
             graphics_draw_desktop_label(center_x, label_y,
                 "Terminal", 8, selected)
         } elif (slot == 2) {
-            graphics_draw_icon(2, icon_x, icon_y, 32, 0xC0C0C0)
+            if (not graphics_draw_gnome_icon(3, icon_x, icon_y, 32)) {
+                graphics_draw_icon(2, icon_x, icon_y, 32, 0xC0C0C0)
+            }
             graphics_draw_desktop_label(center_x, label_y,
                 "Network", 7, selected)
         } else {
@@ -168,7 +174,11 @@ func graphics_draw_desktop() -> void {
             if (graphics_desktop_icon_is_program(icon_index)) {
                 graphics_draw_xf_icon(icon_x, icon_y)
             } else {
-                graphics_draw_icon(0, icon_x, icon_y, 32, 0xF0D56A)
+                icon: int = 12
+                if (graphics_path_is_png(icon_path)) { icon = 7 }
+                if (not graphics_draw_gnome_icon(icon, icon_x, icon_y, 32)) {
+                    graphics_draw_icon(0, icon_x, icon_y, 32, 0xF0D56A)
+                }
             }
             graphics_draw_desktop_label(center_x, label_y,
                 icon_path + name_start, name_len - name_start, selected)

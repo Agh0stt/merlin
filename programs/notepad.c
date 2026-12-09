@@ -113,20 +113,22 @@ static void draw_editor(void)
         }
         line[count] = '\0';
         if (count > 0) {
-            merlin_gui_draw_text(18, 68 + row * 22, 0x252B3B, line);
+            merlin_gui_draw_text(18, 68 + row * 22,
+                MERLIN_GUI_TEXT_PRIMARY, line);
         }
     }
 
     merlin_gui_fill_rect(0, (int)display.height - 34,
         (int)display.width, 34, 0xE8EAF1);
-    merlin_gui_draw_text(18, (int)display.height - 27, 0x566074,
+    merlin_gui_draw_text(18, (int)display.height - 27,
+        MERLIN_GUI_TEXT_SECONDARY,
         g_status);
     strcpy(position_text, "Ln ");
     start = append_number(position_text, 3, cursor_line + 1);
     strcpy(position_text + start, ", Col ");
     start = append_number(position_text, start + 6, cursor_col + 1);
     merlin_gui_draw_text((int)display.width - 150,
-        (int)display.height - 27, 0x566074, position_text);
+        (int)display.height - 27, MERLIN_GUI_TEXT_SECONDARY, position_text);
     merlin_gui_present();
 }
 

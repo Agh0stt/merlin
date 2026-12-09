@@ -1,5 +1,4 @@
-# Merlin's classic desktop palette: flat teal work area, square gray surfaces,
-# dark blue active title bars, and the raised/sunken edges of late-90s GUIs.
+# Merlin desktop palettes: its classic look and the warm Sunset theme.
 
 g_gfx_desktop_teal: int = 0x008080
 g_gfx_face: int = 0xC0C0C0
@@ -22,6 +21,54 @@ g_gfx_window_control_top: int = 0xFFFFFF
 g_gfx_window_control_bottom: int = 0x000000
 g_gfx_window_control_ink: int = 0x000000
 g_gfx_window_close_hover: int = 0xC0C0C0
+g_gfx_window_body: int = 0xFFFFFF
+
+func graphics_theme_apply() -> void {
+    # Reset to the classic palette so switching back restores it exactly.
+    g_gfx_desktop_teal = 0x008080
+    g_gfx_face = 0xC0C0C0
+    g_gfx_highlight = 0xFFFFFF
+    g_gfx_light = 0xDFDFDF
+    g_gfx_shadow = 0x808080
+    g_gfx_dark = 0x000000
+    g_gfx_black = 0x000000
+    g_gfx_window_frame = 0x000000
+    g_gfx_window_shadow = 0x000000
+    g_gfx_window_title_active = 0x000080
+    g_gfx_window_title_inactive = 0x808080
+    g_gfx_window_title_top_active = 0x000080
+    g_gfx_window_title_top_inactive = 0x808080
+    g_gfx_window_title_bottom = 0x000000
+    g_gfx_window_title_text = 0xFFFFFF
+    g_gfx_window_title_text_inactive = 0xFFFFFF
+    g_gfx_window_control_fill = 0xC0C0C0
+    g_gfx_window_control_top = 0xFFFFFF
+    g_gfx_window_control_bottom = 0x000000
+    g_gfx_window_control_ink = 0x000000
+    g_gfx_window_close_hover = 0xC0C0C0
+    g_gfx_window_body = 0xFFFFFF
+
+    if (g_graphics_theme == 1) {
+        g_gfx_desktop_teal = 0xBF600C
+        g_gfx_face = 0xE1BA70
+        g_gfx_highlight = 0xFCE94F
+        g_gfx_light = 0xF0B143
+        g_gfx_shadow = 0x875B09
+        g_gfx_window_frame = 0x961605
+        g_gfx_window_shadow = 0x875B09
+        g_gfx_window_title_active = 0xBA1E09
+        g_gfx_window_title_inactive = 0x956E6E
+        g_gfx_window_title_top_active = 0xEF2929
+        g_gfx_window_title_top_inactive = 0xB77F19
+        g_gfx_window_title_bottom = 0x875B09
+        g_gfx_window_control_fill = 0xE1BA70
+        g_gfx_window_control_top = 0xFCE94F
+        g_gfx_window_control_bottom = 0x875B09
+        g_gfx_window_control_ink = 0x875B09
+        g_gfx_window_close_hover = 0xEF2929
+        g_gfx_window_body = 0xE1BA70
+    }
+}
 
 func graphics_blend_round_rect(x: int, y: int, width: int, height: int,
     radius: int, color: int, alpha: int) -> void {
@@ -53,7 +100,9 @@ func graphics_theme_bevel_rect(x: int, y: int, width: int,
 func graphics_theme_draw_taskbar(x: int, y: int,
     width: int, height: int) -> void {
     graphics_fill_rect(x, y, width, height, g_gfx_face)
-    graphics_fill_rect(x, y, width, 1, g_gfx_highlight)
+    top_edge: int = g_gfx_highlight
+    if (g_graphics_theme == 1) { top_edge = 0xE9D51A }
+    graphics_fill_rect(x, y, width, 1, top_edge)
 }
 
 func graphics_theme_draw_taskbar_button(x: int, y: int,
@@ -81,22 +130,40 @@ func graphics_theme_draw_window_titlebar(x: int, y: int,
     color: int = g_gfx_window_title_inactive
     if (focused) { color = g_gfx_window_title_active }
     graphics_fill_rect(x, y, width, g_graphics_window_titlebar_height, color)
+    if (g_graphics_theme == 1 and g_graphics_window_titlebar_height >= 4) {
+        top_color: int = g_gfx_window_title_top_inactive
+        if (focused) { top_color = g_gfx_window_title_top_active }
+        graphics_fill_rect(x, y, width, 2, top_color)
+        graphics_fill_rect(x, y + g_graphics_window_titlebar_height - 1,
+            width, 1, g_gfx_window_title_bottom)
+    }
     return color
 }
 
 func graphics_theme_draw_window_button(x: int, y: int,
     kind: int) -> void {
     graphics_theme_bevel_rect(x, y, 16, 14, false)
+    if (g_graphics_theme == 1) {
+        graphics_fill_rect(x + 2, y + 2, 12, 1,
+            g_gfx_window_control_top)
+    }
     if (kind == 0) {
-        graphics_fill_rect(x + 4, y + 9, 8, 2, g_gfx_black)
+        graphics_fill_rect(x + 4, y + 9, 8, 2,
+            g_gfx_window_control_ink)
     } elif (kind == 1) {
-        graphics_fill_rect(x + 4, y + 3, 8, 1, g_gfx_black)
-        graphics_fill_rect(x + 4, y + 3, 1, 7, g_gfx_black)
-        graphics_fill_rect(x + 11, y + 3, 1, 7, g_gfx_black)
-        graphics_fill_rect(x + 4, y + 9, 8, 1, g_gfx_black)
+        graphics_fill_rect(x + 4, y + 3, 8, 1,
+            g_gfx_window_control_ink)
+        graphics_fill_rect(x + 4, y + 3, 1, 7,
+            g_gfx_window_control_ink)
+        graphics_fill_rect(x + 11, y + 3, 1, 7,
+            g_gfx_window_control_ink)
+        graphics_fill_rect(x + 4, y + 9, 8, 1,
+            g_gfx_window_control_ink)
     } else {
-        graphics_gui_draw_line(x + 5, y + 4, x + 10, y + 9, g_gfx_black)
-        graphics_gui_draw_line(x + 10, y + 4, x + 5, y + 9, g_gfx_black)
+        graphics_gui_draw_line(x + 5, y + 4, x + 10, y + 9,
+            g_gfx_window_control_ink)
+        graphics_gui_draw_line(x + 10, y + 4, x + 5, y + 9,
+            g_gfx_window_control_ink)
     }
 }
 

@@ -15,11 +15,14 @@ CFLAGS     = -m32 -march=i386 -ffreestanding -fno-pic -fno-pie -fno-stack-protec
 DISK_IMAGE ?= merlinos.img
 DISK_SECTORS ?= 65536
 
-.PHONY: all iso run run-direct run-headless smoke clean falconc disk install-hello install-hello-c install-hello-dl install-hello-auto replace-hello-auto install-hello-falcon replace-hello-falcon install-libhello install-libc replace-libc install-test-programs install-gui-demo install-desktop-apps programs/objects programs/libraries
+.PHONY: all all-iso iso run run-direct run-headless smoke clean falconc disk install-all-apps install-hello install-hello-c install-hello-dl install-hello-auto replace-hello-auto install-hello-falcon replace-hello-falcon install-libhello install-libc replace-libc install-test-programs install-gui-demo install-desktop-apps programs/objects programs/libraries
 
 QEMU_NET = -netdev user,id=net0 -device rtl8139,netdev=net0
 
 all: kestrel.elf programs/hello.xf programs/hello_c.xf programs/hello_dl.xf programs/hello_auto.xf programs/hello_falcon.xf programs/libhello.dl programs/libc.dl programs/spin.xf programs/counter.xf programs/nullderef.xf programs/badop.xf programs/stress.xf programs/execprobe.xf programs/gui_demo.xf programs/fileman.xf programs/notepad.xf programs/processes.xf programs/imageview.xf programs/libraries
+
+# One-shot full build: kernel, user programs and libraries, boot ISO, and image.
+all-iso: all iso install-all-apps
 
 falconc: $(FALCONC)
 
@@ -254,6 +257,29 @@ install-test-programs: programs/hello.xf programs/hello_dl.xf programs/test-prog
 	python3 tools/mfsput.py --replace --name /lib/libc.dl "$(DISK_IMAGE)" programs/libc.dl
 	python3 tools/mfsput.py --replace --name /lib/libhello.dl "$(DISK_IMAGE)" programs/libhello.dl
 
+INSTALL_XF = hello hello_c hello_dl hello_auto hello_falcon spin counter nullderef badop stress execprobe gui_demo fileman notepad processes imageview
+INSTALL_RUNTIME_LIBS = libc libhello
+INSTALL_LINK_SUPPORT = crt0.obj crtbegin.obj crtend.obj import_stubs.obj
+INSTALL_LINK_SCRIPTS = hello.ld dynhello.ld libc.ld
+
+install-all-apps: all
+	python3 tools/mfsformat.py --sectors "$(DISK_SECTORS)" "$(DISK_IMAGE)"
+	@set -eu; \
+	for app in $(INSTALL_XF); do \
+		python3 tools/mfsput.py --replace --name "/bin/$$app.xf" "$(DISK_IMAGE)" "programs/$$app.xf"; \
+	done; \
+	for lib in $(INSTALL_RUNTIME_LIBS); do \
+		python3 tools/mfsput.py --replace --name "/lib/$$lib.dl" "$(DISK_IMAGE)" "programs/$$lib.dl"; \
+	done; \
+	python3 tools/mfsput.py --replace --name /lib/libmerlin.lib "$(DISK_IMAGE)" programs/libmerlin.lib; \
+	python3 tools/mfsput.py --replace --name /lib/runtime.ar "$(DISK_IMAGE)" programs/runtime.ar; \
+	for support in $(INSTALL_LINK_SUPPORT); do \
+		python3 tools/mfsput.py --replace --name "/ld/$$support" "$(DISK_IMAGE)" "programs/$$support"; \
+	done; \
+	for script in $(INSTALL_LINK_SCRIPTS); do \
+		python3 tools/mfsput.py --replace --name "/ld/$$script" "$(DISK_IMAGE)" "programs/$$script"; \
+	done
+
 install-hello: programs/hello.xf
 	python3 tools/mfsput.py --name /bin/hello.xf "$(DISK_IMAGE)" programs/hello.xf
 
@@ -342,7 +368,32 @@ kernel/png_kernel.o: kernel/png_kernel.c programs/lodepng.h
 kernel/lodepng_kernel.o: programs/lodepng.c programs/lodepng.h
 	$(CC) $(CFLAGS) -w -DLODEPNG_NO_COMPILE_ENCODER -DLODEPNG_NO_COMPILE_DISK -DLODEPNG_NO_COMPILE_ERROR_TEXT -DLODEPNG_NO_COMPILE_ALLOCATORS -Iprograms -c programs/lodepng.c -o kernel/lodepng_kernel.o
 
-KERNEL_OBJS = kernel/kernel.o kernel/png_kernel.o kernel/lodepng_kernel.o
+GNOME_ICON_ASSETS = \
+	assets/icons/gnome/user-home.png \
+	assets/icons/gnome/folder.png \
+	assets/icons/gnome/utilities-terminal.png \
+	assets/icons/gnome/network-workgroup.png \
+	assets/icons/gnome/system-file-manager.png \
+	assets/icons/gnome/accessories-text-editor.png \
+	assets/icons/gnome/utilities-system-monitor.png \
+	assets/icons/gnome/image-x-generic.png \
+	assets/icons/gnome/accessories-calculator.png \
+	assets/icons/gnome/preferences-system-windows.png \
+	assets/icons/gnome/user-trash.png \
+	assets/icons/gnome/drive-removable-media.png \
+	assets/icons/gnome/text-x-generic.png \
+	assets/icons/gnome/_16/user-desktop.png \
+	assets/icons/gnome/_16/system-file-manager.png \
+	assets/icons/gnome/_16/utilities-terminal.png \
+	assets/icons/gnome/_16/network-workgroup.png \
+	assets/icons/gnome/_16/audio-volume-high.png \
+	assets/icons/gnome/_16/network-transmit-receive.png \
+	assets/icons/gnome/_16/drive-harddisk.png
+
+kernel/gfx_icons.o: kernel/gfx_icons.s $(GNOME_ICON_ASSETS)
+	$(AS) kernel/gfx_icons.s -o kernel/gfx_icons.o
+
+KERNEL_OBJS = kernel/kernel.o kernel/png_kernel.o kernel/lodepng_kernel.o kernel/gfx_icons.o
 
 kestrel.elf: $(BOOT_OBJS) $(KERNEL_OBJS) boot/link.ld
 	$(LD) -T boot/link.ld $(BOOT_OBJS) $(KERNEL_OBJS) -o kestrel.elf
