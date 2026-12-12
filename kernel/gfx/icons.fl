@@ -1,7 +1,7 @@
 # Native desktop and executable icons.
 
 g_graphics_color_icons: int = 0
-g_graphics_color_icon_count: int = 20
+g_graphics_color_icon_count: int = 23
 
 extern func merlin_gfx_icon_png_ptr(index: int) -> int
 extern func merlin_gfx_icon_png_len(index: int) -> int
@@ -48,7 +48,7 @@ func graphics_load_color_icons() -> void {
     icon = 0
     while (icon < g_graphics_color_icon_count) {
         size: int = 32
-        if (icon >= 13) { size = 16 }
+        if (icon >= 13 and icon < 20) { size = 16 }
         data: int = merlin_gfx_icon_png_ptr(icon)
         length: int = merlin_gfx_icon_png_len(icon)
         rgba: int = graphics_decode_embedded_icon(data, length, size)
@@ -91,7 +91,7 @@ func graphics_draw_gnome_icon(icon: int, x: int, y: int,
     rgba: int = __peek(g_graphics_color_icons + icon * 4)
     if (rgba == 0) { return false }
     source_size: int = 32
-    if (icon >= 13) { source_size = 16 }
+    if (icon >= 13 and icon < 20) { source_size = 16 }
     graphics_draw_color_png_icon(rgba, source_size, x, y, target_size)
     return true
 }

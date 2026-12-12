@@ -79,6 +79,18 @@
 .Licon_disk16:
 .incbin "assets/icons/gnome/_16/drive-harddisk.png"
 .Licon_disk16_end:
+.balign 4
+.Licon_power_off:
+.incbin "assets/icons/power/power-off-red.png"
+.Licon_power_off_end:
+.balign 4
+.Licon_restart:
+.incbin "assets/icons/power/restart-green.png"
+.Licon_restart_end:
+.balign 4
+.Licon_cancel:
+.incbin "assets/icons/power/cancel-red.png"
+.Licon_cancel_end:
 
 .balign 4
 .Lmerlin_gfx_icon_ptrs:
@@ -88,6 +100,7 @@
 .long .Licon_text, .Licon_desktop16, .Licon_filemanager16
 .long .Licon_terminal16, .Licon_network16, .Licon_volume16
 .long .Licon_network_status16, .Licon_disk16
+.long .Licon_power_off, .Licon_restart, .Licon_cancel
 
 .Lmerlin_gfx_icon_lens:
 .long .Licon_home_end-.Licon_home
@@ -110,13 +123,16 @@
 .long .Licon_volume16_end-.Licon_volume16
 .long .Licon_network_status16_end-.Licon_network_status16
 .long .Licon_disk16_end-.Licon_disk16
+.long .Licon_power_off_end-.Licon_power_off
+.long .Licon_restart_end-.Licon_restart
+.long .Licon_cancel_end-.Licon_cancel
 
 .text
 .global merlin_gfx_icon_png_ptr
 .type merlin_gfx_icon_png_ptr,@function
 merlin_gfx_icon_png_ptr:
     movl 4(%esp), %eax
-    cmpl $20, %eax
+    cmpl $23, %eax
     jae .Lmerlin_gfx_icon_bad_index
     movl .Lmerlin_gfx_icon_ptrs(,%eax,4), %eax
     ret
@@ -125,7 +141,7 @@ merlin_gfx_icon_png_ptr:
 .type merlin_gfx_icon_png_len,@function
 merlin_gfx_icon_png_len:
     movl 4(%esp), %eax
-    cmpl $20, %eax
+    cmpl $23, %eax
     jae .Lmerlin_gfx_icon_bad_index
     movl .Lmerlin_gfx_icon_lens(,%eax,4), %eax
     ret

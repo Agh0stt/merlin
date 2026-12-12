@@ -17,6 +17,8 @@ import "net"
 import "shell"
 import "rtc"
 
+extern func merlin_poweroff() -> void
+
 g_user_shell_blob_addr: int = 0
 g_user_shell_blob_size: int = 0
 g_trash_service_pid: int = -1
@@ -652,10 +654,17 @@ func syscall_resolve_program_path(requested: int) -> int {
         path = fs_resolve_path(requested)
         if (path == 0) { return 0 }
         path_len = kstrlen(path)
-        if (path_len < 4 or path_len > 31 or
-            __peekb(path + path_len - 3) != 46 or
-            __peekb(path + path_len - 2) != 120 or
-            __peekb(path + path_len - 1) != 102) {
+        is_xf: bool = path_len >= 3 and
+            __peekb(path + path_len - 3) == 46 and
+            __peekb(path + path_len - 2) == 120 and
+            __peekb(path + path_len - 1) == 102
+        is_xins: bool = path_len >= 5 and
+            __peekb(path + path_len - 5) == 46 and
+            __peekb(path + path_len - 4) == 120 and
+            __peekb(path + path_len - 3) == 105 and
+            __peekb(path + path_len - 2) == 110 and
+            __peekb(path + path_len - 1) == 115
+        if (path_len < 4 or path_len > 31 or (not is_xf and not is_xins)) {
             kfree(path)
             return 0
         }
@@ -666,8 +675,14 @@ func syscall_resolve_program_path(requested: int) -> int {
         __peekb(requested + requested_len - 3) == 46 and
         __peekb(requested + requested_len - 2) == 120 and
         __peekb(requested + requested_len - 1) == 102
+    has_xins_suffix: bool = requested_len >= 5 and
+        __peekb(requested + requested_len - 5) == 46 and
+        __peekb(requested + requested_len - 4) == 120 and
+        __peekb(requested + requested_len - 3) == 105 and
+        __peekb(requested + requested_len - 2) == 110 and
+        __peekb(requested + requested_len - 1) == 115
     suffix_len: int = 3
-    if (has_suffix) { suffix_len = 0 }
+    if (has_suffix or has_xins_suffix) { suffix_len = 0 }
     path_len = 5 + requested_len + suffix_len
     if (path_len > 31) { return 0 }
     path = kmalloc(path_len + 1)
@@ -752,6 +767,7 @@ func syscall_process_load_xf(slot: int, path: int, flat: int, words: int, argc: 
     const XF_MAX_IMPORTS: int = 64
     const XF_MAX_IMAGE: int = 0x00100000
     const XF_MAGIC: int = 0x4E4C524D
+    const XINS_MAGIC: int = 0x534E4958
 
     if (not syscall_flat_args_valid(flat, words, argc)) { return -3 }
     if (not fs_ensure_mounted()) { return -2 }
@@ -823,7 +839,8 @@ func syscall_process_load_xf(slot: int, path: int, flat: int, words: int, argc: 
             valid_layout = true
         }
     }
-    if (magic != XF_MAGIC or not valid_layout or image_size <= 0 or
+    if ((magic != XF_MAGIC and magic != XINS_MAGIC) or
+        not valid_layout or image_size <= 0 or
         image_size > XF_MAX_IMAGE or entry_offset < 0 or entry_offset >= image_size or
         bss_size < 0 or bss_size > XF_MAX_IMAGE or image_size + bss_size > XF_MAX_IMAGE or
         stack_size < 4096 or stack_size > 262144) {
@@ -1066,6 +1083,14 @@ func syscall_spawn_program_mode(program: int, argument: int, parent_pid: int,
 }
 
 func syscall_desktop_service() -> void {
+    power_action: int = graphics_take_power_action()
+    if (power_action == 1) {
+        merlin_poweroff()
+        return
+    } elif (power_action == 2) {
+        shell_reboot()
+        return
+    }
     if ((g_trash_service_pid < 0 or
         task_pid_slot(g_trash_service_pid) < 1) and
         g_tick_count - g_trash_service_last_tick >= 100) {
@@ -1142,6 +1167,8 @@ func syscall_desktop_service() -> void {
         syscall_desktop_spawn("settings.xf", 0, parent_pid)
     } elif (action == 13) {
         syscall_desktop_spawn("trash.xf", 0, parent_pid)
+    } elif (action == 14) {
+        syscall_desktop_spawn("appmanager.xf", 0, parent_pid)
     }
 }
 

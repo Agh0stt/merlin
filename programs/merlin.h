@@ -69,9 +69,9 @@ typedef struct merlin_window_event {
 } merlin_window_event;
 
 /*
- * NewButton is a reusable classic Merlin taskbar-style button. Set flags to
- * MERLIN_BUTTON_MERLIN_LOGO to draw Merlin's small logo; pressed is managed
- * by merlin_gui_button_event() and drives the sunken bevel while held.
+ * NewButton keeps its original seven fields and click behavior. Call
+ * merlin_gui_button_init() to enable the additive type/state API: push,
+ * toggle, checkbox, radio, hover, held, disabled, and checked.
  */
 typedef struct NewButton {
     int x;
@@ -81,10 +81,33 @@ typedef struct NewButton {
     const char *label;
     unsigned int flags;
     int pressed;
+    /* Extended state is enabled by merlin_gui_button_init(); legacy buttons
+       that only fill the original fields keep their original behavior. */
+    int type;
+    int state;
+    int checked;
+    int armed;
+    int hovered;
+    int group;
 } NewButton;
 
 enum {
-    MERLIN_BUTTON_MERLIN_LOGO = 1
+    MERLIN_BUTTON_MERLIN_LOGO = 1,
+    MERLIN_BUTTON_DISABLED = 2,
+    MERLIN_BUTTON_NONCLICKABLE = 4
+};
+#define MERLIN_BUTTON_EXTENDED 0x80000000u
+
+enum {
+    MERLIN_BUTTON_TYPE_PUSH = 0,
+    MERLIN_BUTTON_TYPE_TOGGLE = 1,
+    MERLIN_BUTTON_TYPE_CHECKBOX = 2,
+    MERLIN_BUTTON_TYPE_RADIO = 3,
+    MERLIN_BUTTON_STATE_IDLE = 0,
+    MERLIN_BUTTON_STATE_HOVER = 1,
+    MERLIN_BUTTON_STATE_HELD = 2,
+    MERLIN_BUTTON_STATE_DISABLED = 3,
+    MERLIN_BUTTON_STATE_CHECKED = 4
 };
 
 typedef struct merlin_file_entry {
@@ -158,6 +181,18 @@ int merlin_gui_draw_line(int x1, int y1, int x2, int y2,
     unsigned int color);
 int merlin_gui_draw_text(int x, int y, unsigned int color,
     const char *text);
+int merlin_gui_button_init(NewButton *button, int x, int y,
+    int width, int height, const char *label, unsigned int flags);
+int merlin_gui_button_set_type(NewButton *button, int type, int group);
+int merlin_gui_button_set_enabled(NewButton *button, int enabled);
+int merlin_gui_button_set_clickable(NewButton *button, int clickable);
+int merlin_gui_button_set_held(NewButton *button, int held);
+int merlin_gui_button_set_checked(NewButton *button, int checked);
+int merlin_gui_button_is_checked(const NewButton *button);
+int merlin_gui_button_set_state(NewButton *button, int state);
+int merlin_gui_button_get_state(const NewButton *button);
+int merlin_gui_button_group_select(NewButton *buttons, unsigned int count,
+    unsigned int selected);
 int merlin_gui_new_button(NewButton *button);
 /* Returns 1 when a press begun inside is released inside, otherwise 0. */
 int merlin_gui_button_event(NewButton *button,
@@ -179,6 +214,121 @@ void merlin_yield(void);
 int merlin_sleep_ms(unsigned int milliseconds);
 int merlin_gui_draw_pixels(int x, int y, int width, int height,
     const unsigned int *rgb_pixels);
+
+/*
+ * Reusable modal dialogs and context popups, drawn inside the caller's
+ * managed window. Create either with New... or Make...; the names are
+ * aliases. DialogRun returns the selected app-defined result, or -1 for
+ * Escape/API failure. PopupRun returns the selected item value, or -1 when
+ * dismissed. Redraw the app surface after either Run call returns.
+ */
+typedef struct MerlinDialog MerlinDialog;
+typedef struct MerlinPopup MerlinPopup;
+
+enum {
+    MERLIN_DIALOG_MAX_BUTTONS = 4,
+    MERLIN_POPUP_MAX_ITEMS = 32,
+    MERLIN_UI_DISMISSED = -1
+};
+
+MerlinDialog *NewDialog(const char *title, const char *content,
+    int width, int height);
+MerlinDialog *MakeDialog(const char *title, const char *content,
+    int width, int height);
+int DialogSetTitle(MerlinDialog *dialog, const char *title);
+int DialogSetContent(MerlinDialog *dialog, const char *content);
+int DialogSetPosition(MerlinDialog *dialog, int x, int y);
+int DialogSetSize(MerlinDialog *dialog, int width, int height);
+int DialogAddButton(MerlinDialog *dialog, const char *label, int result);
+int DialogSetButtonLabel(MerlinDialog *dialog, unsigned int index,
+    const char *label);
+int DialogSetButtonEnabled(MerlinDialog *dialog, unsigned int index,
+    int enabled);
+int DialogSetDefaultButton(MerlinDialog *dialog, int index);
+int DialogSetCancelButton(MerlinDialog *dialog, int index);
+int DialogDraw(MerlinDialog *dialog);
+int DialogRun(MerlinDialog *dialog);
+void DialogDestroy(MerlinDialog *dialog);
+
+MerlinPopup *NewPopup(int x, int y, int width);
+MerlinPopup *MakePopup(int x, int y, int width);
+int PopupSetPosition(MerlinPopup *popup, int x, int y);
+int PopupSetWidth(MerlinPopup *popup, int width);
+int PopupAddItem(MerlinPopup *popup, const char *label, int value);
+int PopupAddSeparator(MerlinPopup *popup);
+int PopupSetItemEnabled(MerlinPopup *popup, unsigned int index,
+    int enabled);
+int PopupDraw(MerlinPopup *popup);
+int PopupRun(MerlinPopup *popup);
+void PopupDestroy(MerlinPopup *popup);
+
+/* Reusable form controls. Coordinates are local to the managed app window. */
+typedef struct MerlinTextField MerlinTextField;
+typedef struct MerlinListBox MerlinListBox;
+typedef struct MerlinComboBox MerlinComboBox;
+typedef struct MerlinUIContext MerlinUIContext;
+
+enum {
+    MERLIN_UI_EVENT_IGNORED = 0,
+    MERLIN_UI_EVENT_HANDLED = 1,
+    MERLIN_UI_EVENT_CHANGED = 2,
+    MERLIN_UI_EVENT_ACTIVATED = 3,
+    MERLIN_UI_EVENT_FOCUS_CHANGED = 4,
+    MERLIN_UI_MAX_CONTROLS = 32,
+    MERLIN_UI_MAX_ITEMS = 64,
+    MERLIN_UI_TEXT_MAX_CAPACITY = 1024
+};
+
+MerlinTextField *NewTextField(int x, int y, int width, int height,
+    const char *initial_value, unsigned int capacity);
+int TextFieldSetValue(MerlinTextField *field, const char *value);
+const char *TextFieldGetValue(const MerlinTextField *field);
+int TextFieldSetReadOnly(MerlinTextField *field, int read_only);
+int TextFieldSetEnabled(MerlinTextField *field, int enabled);
+int TextFieldSetBounds(MerlinTextField *field, int x, int y,
+    int width, int height);
+int TextFieldDraw(MerlinTextField *field);
+void TextFieldDestroy(MerlinTextField *field);
+
+MerlinListBox *NewListBox(int x, int y, int width, int height);
+int ListBoxAddItem(MerlinListBox *list, const char *label, int value);
+int ListBoxSetItemEnabled(MerlinListBox *list, unsigned int index,
+    int enabled);
+int ListBoxSetSelected(MerlinListBox *list, int index);
+int ListBoxGetSelectedIndex(const MerlinListBox *list);
+int ListBoxGetSelectedValue(const MerlinListBox *list, int *value);
+int ListBoxSetEnabled(MerlinListBox *list, int enabled);
+int ListBoxSetBounds(MerlinListBox *list, int x, int y,
+    int width, int height);
+int ListBoxScroll(MerlinListBox *list, int rows);
+int ListBoxDraw(MerlinListBox *list);
+void ListBoxDestroy(MerlinListBox *list);
+
+MerlinComboBox *NewComboBox(int x, int y, int width);
+int ComboBoxAddItem(MerlinComboBox *combo, const char *label, int value);
+int ComboBoxSetItemEnabled(MerlinComboBox *combo, unsigned int index,
+    int enabled);
+int ComboBoxSetSelected(MerlinComboBox *combo, int index);
+int ComboBoxGetSelectedIndex(const MerlinComboBox *combo);
+int ComboBoxGetSelectedValue(const MerlinComboBox *combo, int *value);
+int ComboBoxSetEnabled(MerlinComboBox *combo, int enabled);
+int ComboBoxSetBounds(MerlinComboBox *combo, int x, int y, int width);
+int ComboBoxDraw(MerlinComboBox *combo);
+void ComboBoxDestroy(MerlinComboBox *combo);
+
+/* UIAdd* returns a stable control index. UIHandleEvent returns a MERLIN_UI_EVENT_*
+   value and writes the activated control index, or -1 when none was activated. */
+MerlinUIContext *NewUIContext(void);
+int UIAddButton(MerlinUIContext *context, NewButton *button);
+int UIAddTextField(MerlinUIContext *context, MerlinTextField *field);
+int UIAddListBox(MerlinUIContext *context, MerlinListBox *list);
+int UIAddComboBox(MerlinUIContext *context, MerlinComboBox *combo);
+int UISetFocus(MerlinUIContext *context, int control_index);
+int UIGetFocus(const MerlinUIContext *context);
+int UIHandleEvent(MerlinUIContext *context,
+    const merlin_window_event *event, int *activated_control);
+int UIDraw(MerlinUIContext *context);
+void UIDestroy(MerlinUIContext *context);
 
 /*
  * Persistent MerlinFS access. list returns an entry count; read returns bytes
@@ -212,6 +362,29 @@ int merlin_spawn(const char *program, const char *argument);
 int merlin_desktop_add_icon(const char *path);
 int merlin_desktop_set_wallpaper(const char *png_path);
 int merlin_desktop_set_theme(int theme);
+
+/* Reusable, event-driven multi-page installer/setup wizard SDK. The wizard
+   uses the caller's managed window; WizardRun returns 1 on Finish, 0 on
+   Cancel, and a negative value when the display/input API fails. */
+typedef struct MerlinWizard MerlinWizard;
+MerlinWizard *CreateNewWizard(const char *title);
+int WizardSetWelcome(MerlinWizard *wizard, const char *heading,
+    const char *body);
+int WizardSetLicense(MerlinWizard *wizard, const char *text,
+    int require_acceptance);
+int WizardAddCheckbox(MerlinWizard *wizard, const char *label,
+    int initially_checked);
+int WizardAddRadio(MerlinWizard *wizard, const char *label, int group,
+    int initially_selected);
+int WizardAddTextField(MerlinWizard *wizard, const char *label,
+    const char *initial_value, unsigned int capacity);
+int WizardSetButtonLabels(MerlinWizard *wizard, const char *back,
+    const char *next, const char *cancel, const char *finish);
+int WizardRun(MerlinWizard *wizard);
+int WizardGetCheckbox(const MerlinWizard *wizard, unsigned int item);
+int WizardGetRadio(const MerlinWizard *wizard, int group);
+const char *WizardGetText(const MerlinWizard *wizard, unsigned int item);
+void WizardDestroy(MerlinWizard *wizard);
 
 enum {
     MERLIN_FILE_DIRECTORY = 1,

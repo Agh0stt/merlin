@@ -1,8 +1,29 @@
 # Start menu, desktop context menu, and About dialog.
 
+func graphics_draw_power_action_icon(kind: int, x: int, y: int,
+    background: int) -> void {
+    if (kind >= 0 and kind <= 2 and
+        graphics_draw_gnome_icon(20 + kind, x, y, 22)) { return }
+    if (kind == 0) {
+        graphics_fill_ellipse_ring(x + 11, y + 12, 8, 8, 2, 0xE34242)
+        graphics_fill_rect(x + 7, y + 1, 9, 6, background)
+        graphics_fill_rect(x + 10, y + 1, 4, 10, 0xE34242)
+    } elif (kind == 1) {
+        graphics_fill_ellipse_ring(x + 11, y + 12, 8, 8, 2, 0x37A853)
+        graphics_fill_rect(x + 9, y + 1, 4, 7, background)
+        graphics_fill_rect(x + 10, y + 1, 4, 8, 0x37A853)
+        graphics_gui_draw_line(x + 15, y + 4, x + 20, y + 8, 0x37A853)
+        graphics_gui_draw_line(x + 20, y + 8, x + 15, y + 9, 0x37A853)
+    } else {
+        graphics_fill_rect(x + 1, y + 1, 20, 20, 0xD94B54)
+        graphics_gui_draw_line(x + 6, y + 6, x + 16, y + 16, 0xFFFFFF)
+        graphics_gui_draw_line(x + 16, y + 6, x + 6, y + 16, 0xFFFFFF)
+    }
+}
+
 func graphics_draw_start_menu() -> void {
     menu_x: int = 0
-    menu_h: int = 350
+    menu_h: int = 390
     menu_y: int = g_graphics_height - g_graphics_taskbar_height - menu_h
     graphics_theme_draw_menu_panel(menu_x, menu_y, 228, menu_h)
     graphics_fill_rect(menu_x + 3, menu_y + 3, 22, menu_h - 6,
@@ -28,8 +49,8 @@ func graphics_draw_start_menu() -> void {
         g_gfx_shadow)
 
     row: int = 0
-    while (row < 10) {
-        item_y: int = menu_y + 31 + row * 30
+    while (row < 11) {
+        item_y: int = menu_y + 31 + row * 29
         row_background: int = g_gfx_face
         text_color: int = 0x000000
         if (row == g_graphics_start_selection) {
@@ -41,12 +62,12 @@ func graphics_draw_start_menu() -> void {
         icon_id: int = 2
         if (row == 1) { icon_id = 4 }
         elif (row == 2) { icon_id = 5 }
-        elif (row == 3 or row == 6) { icon_id = 6 }
+        elif (row == 3 or row == 6 or row == 9) { icon_id = 6 }
         elif (row == 4) { icon_id = 8 }
         elif (row == 5) { icon_id = 3 }
         elif (row == 7) { icon_id = 9 }
         elif (row == 8) { icon_id = 10 }
-        if (row < 9) {
+        if (row < 10) {
             if (not graphics_draw_gnome_icon(icon_id,
                 menu_x + 39, item_y + 2, 22)) {
                 fallback_kind: int = row
@@ -85,9 +106,64 @@ func graphics_draw_start_menu() -> void {
         } elif (row == 8) {
             graphics_draw_text_literal(menu_x + 68, item_y + 5,
                 text_color, row_background, "Trash")
+        } elif (row == 9) {
+            graphics_draw_text_literal(menu_x + 68, item_y + 5,
+                text_color, row_background, "App Manager")
         } else {
             graphics_draw_text_literal(menu_x + 68, item_y + 5,
                 text_color, row_background, "About MerlinOS")
+        }
+        row += 1
+    }
+    graphics_fill_rect(menu_x + 34, menu_y + 350, 188, 1, g_gfx_shadow)
+    graphics_fill_rect(menu_x + 34, menu_y + 351, 188, 1, 0xFFFFFF)
+    footer_background: int = g_gfx_face
+    footer_text: int = 0x000000
+    if (g_graphics_start_selection == 11) {
+        footer_background = g_gfx_window_title_active
+        footer_text = 0xFFFFFF
+        graphics_fill_rect(menu_x + 33, menu_y + 354, 190, 30,
+            footer_background)
+    }
+    graphics_draw_power_action_icon(0, menu_x + 40, menu_y + 359,
+        footer_background)
+    graphics_draw_text_literal(menu_x + 68, menu_y + 365,
+        footer_text, footer_background, "Shut down...")
+}
+
+func graphics_draw_power_dialog() -> void {
+    width: int = 360
+    height: int = 220
+    x: int = (g_graphics_width - width) / 2
+    y: int = (g_graphics_height - height) / 2
+    if (x < 4) { x = 4 }
+    if (y < 4) { y = 4 }
+    graphics_theme_draw_menu_panel(x, y, width, height)
+    graphics_theme_draw_window_titlebar(x + 3, y + 3, width - 6, true)
+    graphics_draw_text_literal(x + 12, y + 7, 0xFFFFFF,
+        g_gfx_window_title_active, "Power options")
+    graphics_draw_text_literal(x + 18, y + 42, 0x000000, g_gfx_face,
+        "Choose an action for MerlinOS:")
+    row: int = 0
+    while (row < 3) {
+        item_y: int = y + 59 + row * 44
+        background: int = g_gfx_face
+        text_color: int = 0x000000
+        if (row == g_graphics_power_selection) {
+            background = g_gfx_window_title_active
+            text_color = 0xFFFFFF
+            graphics_fill_rect(x + 14, item_y, width - 28, 40, background)
+        }
+        graphics_draw_power_action_icon(row, x + 24, item_y + 8, background)
+        if (row == 0) {
+            graphics_draw_text_literal(x + 60, item_y + 12, text_color,
+                background, "Shut down")
+        } elif (row == 1) {
+            graphics_draw_text_literal(x + 60, item_y + 12, text_color,
+                background, "Restart")
+        } else {
+            graphics_draw_text_literal(x + 60, item_y + 12, text_color,
+                background, "Cancel")
         }
         row += 1
     }

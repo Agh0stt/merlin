@@ -1,6 +1,9 @@
 #include "merlin.h"
 
 static NewButton g_count_button;
+static NewButton g_toggle_button;
+static NewButton g_disabled_button;
+static NewButton g_radio_buttons[2];
 
 static void draw_demo(int width, int height, int clicks)
 {
@@ -47,6 +50,11 @@ static void draw_demo(int width, int height, int clicks)
     g_count_button.label = "NewButton";
     g_count_button.flags = MERLIN_BUTTON_MERLIN_LOGO;
     merlin_gui_new_button(&g_count_button);
+    merlin_gui_new_button(&g_toggle_button);
+    merlin_gui_new_button(&g_disabled_button);
+    merlin_gui_new_button(&g_radio_buttons[0]);
+    merlin_gui_new_button(&g_radio_buttons[1]);
+    merlin_gui_draw_text(28, height - 153, 0xC6D0E2, "Button states:");
     merlin_gui_draw_line(width - 96, height - 48,
         width - 36, height - 48, 0x71D5F5);
 }
@@ -61,6 +69,23 @@ int main(void)
         puts("Could not create a Merlin application window.");
         return 1;
     }
+
+    merlin_gui_button_init(&g_toggle_button, 28, (int)display.height - 132,
+        150, 34, "Toggle", 0);
+    merlin_gui_button_set_type(&g_toggle_button,
+        MERLIN_BUTTON_TYPE_TOGGLE, 0);
+    merlin_gui_button_init(&g_disabled_button, 190,
+        (int)display.height - 132, 150, 34, "Disabled", 0);
+    merlin_gui_button_set_enabled(&g_disabled_button, 0);
+    merlin_gui_button_init(&g_radio_buttons[0], 350,
+        (int)display.height - 132, 100, 34, "Choice A", 0);
+    merlin_gui_button_set_type(&g_radio_buttons[0],
+        MERLIN_BUTTON_TYPE_RADIO, 1);
+    merlin_gui_button_init(&g_radio_buttons[1], 458,
+        (int)display.height - 132, 110, 34, "Choice B", 0);
+    merlin_gui_button_set_type(&g_radio_buttons[1],
+        MERLIN_BUTTON_TYPE_RADIO, 1);
+    merlin_gui_button_set_checked(&g_radio_buttons[0], 1);
 
     draw_demo((int)display.width, (int)display.height, clicks);
     merlin_gui_present();
@@ -77,6 +102,7 @@ int main(void)
             clicks++;
         } else if (event.type == MERLIN_EVENT_MOUSE_DOWN ||
             event.type == MERLIN_EVENT_MOUSE_UP ||
+            event.type == MERLIN_EVENT_MOUSE_MOVE ||
             event.type == MERLIN_EVENT_BLUR) {
             if (event.type == MERLIN_EVENT_MOUSE_DOWN &&
                 event.x >= 28 && event.x < 218 &&
@@ -88,9 +114,28 @@ int main(void)
                 &event);
             if (button_event < 0) { return 1; }
             if (button_event == 1) { clicks++; }
+            button_event = merlin_gui_button_event(&g_toggle_button, &event);
+            if (button_event < 0) { return 1; }
+            if (button_event == 1) { clicks++; }
+            button_event = merlin_gui_button_event(&g_disabled_button, &event);
+            if (button_event < 0) { return 1; }
+            for (int i = 0; i < 2; i++) {
+                button_event = merlin_gui_button_event(&g_radio_buttons[i],
+                    &event);
+                if (button_event < 0) { return 1; }
+                if (button_event == 1) {
+                    merlin_gui_button_group_select(g_radio_buttons, 2,
+                        (unsigned int)i);
+                    clicks++;
+                }
+            }
         } else if (event.type == MERLIN_EVENT_RESIZE) {
             display.width = (unsigned int)event.x;
             display.height = (unsigned int)event.y;
+            g_toggle_button.y = (int)display.height - 132;
+            g_disabled_button.y = (int)display.height - 132;
+            g_radio_buttons[0].y = (int)display.height - 132;
+            g_radio_buttons[1].y = (int)display.height - 132;
             draw_demo((int)display.width, (int)display.height, clicks);
             merlin_gui_present();
             continue;

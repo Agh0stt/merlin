@@ -25,7 +25,8 @@ image is created and formatted; an existing MerlinFS image is updated in place,
 replacing matching system files while preserving other files. An existing
 nonblank, unrecognized image is left untouched and causes the install step to
 stop. Shut down QEMU before running the command so it is not using the image.
-Individual `install-*` targets remain available for selective updates.
+The image also receives the `.xins` installer demo and the reusable wizard
+library. Individual `install-*` targets remain available for selective updates.
 
 The Makefile builds `falcon/falconc` from `falcon/falconc.c` when needed.
 Required tools are GCC, GNU binutils with 32-bit x86 support (`as`, `ld`, and
@@ -50,11 +51,15 @@ sudo apt install build-essential grub-pc-bin grub-common xorriso mtools qemu-sys
 - A PS/2 mouse pointer with a clickable Start menu, terminal taskbar button,
   draggable terminal title bar, and working minimize, maximize, and close/reopen
   controls.
+- Start-menu power controls using the bundled red shutdown, green restart, and
+  red cancel icons, operable with keyboard and mouse.
 - Desktop right-click actions for choosing a wallpaper, switching between the
   Classic and Sunset themes, and adding a persistent file icon. Theme selection
   and desktop settings are stored in `/etc/desktop.cfg`.
 - Ring-3 File Manager, Notepad, Processes, and PNG Image Viewer applications
   built on the public Merlin GUI and filesystem SDK.
+- Merlin App Manager for launching, setting up, and safely removing installed
+  `.xf` applications and `.xins` installer packages.
 - GDT, TSS, IDT exception handlers, remapped PIC, and a 100 Hz PIT timer.
 - A page-frame bitmap allocator, a free-list kernel heap, and a shared
   supervisor-only kernel map with private user address spaces.
@@ -192,6 +197,77 @@ wallpaper settings. The included File Manager browses MerlinFS, creates and
 removes files and folders, copies and moves files with C/X then V, opens
 programs and images, and is also used by the desktop pickers. Notepad edits and
 saves small text files. Processes lists live tasks and can end user processes.
+
+`NewButton` preserves its original fields and click behavior. The extended API
+adds initialization, push/toggle/checkbox/radio types, hover and held states,
+disabled and non-clickable states, checked state, and radio-group selection.
+`programs/gui_demo.c` shows the original button beside the new states.
+
+`NewDialog`/`MakeDialog` and `NewPopup`/`MakePopup` add reusable UI
+overlays inside a managed application window. A dialog title, body, size,
+button labels, result values, default action, and cancel action are
+configured by the application. A popup accepts labeled items, app-defined
+return values, separators, and disabled items. `DialogRun` and `PopupRun`
+handle keyboard and mouse input; redraw the app after they return. The APIs
+are declared in `programs/merlin.h` and included in `libmerlin.lib` and
+`libc.dl`. For example:
+
+```c
+MerlinDialog *dialog = NewDialog("Save changes?",
+    "Save before closing this document?", 360, 190);
+DialogAddButton(dialog, "Save", 1);
+DialogAddButton(dialog, "Discard", 2);
+DialogAddButton(dialog, "Cancel", 3);
+DialogSetDefaultButton(dialog, 0);
+DialogSetCancelButton(dialog, 2);
+int choice = DialogRun(dialog);
+DialogDestroy(dialog);
+```
+
+Use `PopupAddItem(popup, "Open", 10)` to add a popup action;
+`PopupRun` returns its configured value or `MERLIN_UI_DISMISSED`.
+
+The form-control API adds editable single-line text fields, scrollable list
+boxes, combo boxes, and a shared `MerlinUIContext` for keyboard focus. Register
+controls in tab order with `UIAdd*`, call `UIHandleEvent` for each window event,
+and redraw using `UIDraw`; Tab and Shift+Tab move focus, Enter/Space activate
+controls, and the optional activation output identifies the activated control.
+Text fields support cursor navigation, insertion, Backspace and Delete. Lists
+support selection, scrolling, Home/End and page navigation; combo boxes open
+with Enter/Space or Alt+Down and support keyboard and mouse selection. Text
+fields are limited to `MERLIN_UI_TEXT_MAX_CAPACITY` bytes and list/combo boxes
+to `MERLIN_UI_MAX_ITEMS` entries. A context owns only its registration table;
+applications destroy each widget separately, then call `UIDestroy`.
+
+```c
+merlin_window_event event;
+int activated = -1;
+MerlinTextField *name = NewTextField(24, 24, 240, 24, "", 80);
+MerlinListBox *choices = NewListBox(24, 64, 240, 120);
+MerlinComboBox *mode = NewComboBox(24, 200, 240);
+MerlinUIContext *ui = NewUIContext();
+ListBoxAddItem(choices, "First choice", 10);
+ComboBoxAddItem(mode, "Standard", 1);
+UIAddTextField(ui, name);
+UIAddListBox(ui, choices);
+UIAddComboBox(ui, mode);
+UISetFocus(ui, 0);
+/* In the window loop, feed each event through UIHandleEvent, then call UIDraw. */
+merlin_window_wait_event(&event);
+UIHandleEvent(ui, &event, &activated);
+UIDraw(ui);
+```
+`CreateNewWizard` SDK builds a multi-page managed window with custom text and
+button labels, optional license acceptance, checkboxes, radio groups, and
+editable text fields. Link against `programs/wizard.lib` after
+`programs/libmerlin.lib`.
+
+An `.xins` installer is a runnable program image with the normal validated
+layout and an `XINS` magic header. `tools/mkxf.py --xins` writes that marker;
+the kernel accepts it through the normal process loader. The bundled
+`programs/installer_demo.xins` copies `/bin/hello.xf` into `/home` or adds a
+desktop shortcut. Open App Manager from Start to run an app or set up an
+installer; the installer can also be launched as `installer_demo.xins`.
 
 PNG decoding uses the upstream [LodePNG](https://github.com/lvandeve/lodepng)
 decoder, with its license retained in `programs/LODEPNG-LICENSE.txt`. The Image

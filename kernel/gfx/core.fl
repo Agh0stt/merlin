@@ -42,6 +42,8 @@ g_graphics_error_stage: int = 0
 g_graphics_start_open: bool = false
 g_graphics_start_selection: int = 0
 g_graphics_about_open: bool = false
+g_graphics_power_open: bool = false
+g_graphics_power_selection: int = 2
 g_graphics_terminal_open: bool = false
 g_graphics_terminal_minimized: bool = false
 g_graphics_terminal_maximized: bool = false
@@ -90,6 +92,7 @@ g_graphics_wallpaper_cache: int = 0
 g_graphics_pending_app: int = 0
 g_graphics_pending_icon: int = -1
 g_graphics_pending_parent: int = 1
+g_graphics_pending_power: int = 0
 
 extern func merlin_png_decode32(input: int, input_size: int,
     width_out: int, height_out: int, rgba_out: int) -> int
@@ -855,6 +858,7 @@ func graphics_redraw() -> void {
     if (g_graphics_start_open) { graphics_draw_start_menu() }
     if (g_graphics_context_open) { graphics_draw_context_menu() }
     if (g_graphics_about_open) { graphics_draw_about_dialog() }
+    if (g_graphics_power_open) { graphics_draw_power_dialog() }
     graphics_present()
 }
 
@@ -921,6 +925,7 @@ func graphics_redraw_region(x: int, y: int, width: int, height: int) -> void {
     if (g_graphics_start_open) { graphics_draw_start_menu() }
     if (g_graphics_context_open) { graphics_draw_context_menu() }
     if (g_graphics_about_open) { graphics_draw_about_dialog() }
+    if (g_graphics_power_open) { graphics_draw_power_dialog() }
     g_graphics_clip_active = false
     graphics_present_rect(x, y, width, height)
 }
@@ -929,6 +934,7 @@ func graphics_desktop_reset() -> bool {
     if (not g_graphics_ready) { return false }
     g_graphics_start_open = false
     g_graphics_about_open = false
+    g_graphics_power_open = false
     g_graphics_terminal_open = false
     g_graphics_terminal_minimized = false
     g_graphics_terminal_maximized = false
@@ -942,6 +948,35 @@ func graphics_desktop_reset() -> bool {
 
 func graphics_keyboard_scancode(scancode: int) -> int {
     if (not g_graphics_ready) { return 0 }
+    if (g_graphics_power_open) {
+        if (scancode == 0x01) {
+            g_graphics_power_open = false
+            graphics_redraw()
+            return -1
+        }
+        if (scancode == 0x48 or scancode == 0x4B) {
+            g_graphics_power_selection -= 1
+            if (g_graphics_power_selection < 0) {
+                g_graphics_power_selection = 2
+            }
+            graphics_redraw()
+            return -1
+        }
+        if (scancode == 0x50 or scancode == 0x4D) {
+            g_graphics_power_selection += 1
+            if (g_graphics_power_selection > 2) {
+                g_graphics_power_selection = 0
+            }
+            graphics_redraw()
+            return -1
+        }
+        if (scancode == 0x1C) {
+            graphics_queue_power_action(g_graphics_power_selection)
+            graphics_redraw()
+            return -1
+        }
+        return -1
+    }
     if (g_graphics_context_open) {
         if (scancode == 0x01) {
             g_graphics_context_open = false
@@ -965,20 +1000,26 @@ func graphics_keyboard_scancode(scancode: int) -> int {
         }
         if (scancode == 0x48) {
             g_graphics_start_selection -= 1
-            if (g_graphics_start_selection < 0) { g_graphics_start_selection = 9 }
+            if (g_graphics_start_selection < 0) { g_graphics_start_selection = 11 }
             graphics_redraw()
             return -1
         }
         if (scancode == 0x50) {
             g_graphics_start_selection += 1
-            if (g_graphics_start_selection >= 10) { g_graphics_start_selection = 0 }
+            if (g_graphics_start_selection >= 12) { g_graphics_start_selection = 0 }
             graphics_redraw()
             return -1
         }
         if (scancode == 0x1C) {
             selection: int = g_graphics_start_selection
             g_graphics_start_open = false
-            if (selection == 9) {
+            if (selection == 11) {
+                g_graphics_power_open = true
+                g_graphics_power_selection = 2
+                graphics_redraw()
+                return -1
+            }
+            if (selection == 10) {
                 g_graphics_about_open = true
                 graphics_redraw()
                 return -1
@@ -996,6 +1037,7 @@ func graphics_keyboard_scancode(scancode: int) -> int {
             if (selection == 6) { graphics_queue_desktop_app(11, -1) }
             if (selection == 7) { graphics_queue_desktop_app(12, -1) }
             if (selection == 8) { graphics_queue_desktop_app(13, -1) }
+            if (selection == 9) { graphics_queue_desktop_app(14, -1) }
             return -1
         }
         return -1
@@ -1185,7 +1227,8 @@ func graphics_mouse_event(dx: int, dy: int, buttons: int) -> int {
             g_graphics_mouse_x, g_graphics_mouse_y)
     }
 
-    if (right_pressed and not g_graphics_start_open and not g_graphics_about_open) {
+    if (right_pressed and not g_graphics_start_open and
+        not g_graphics_about_open and not g_graphics_power_open) {
         app_under_pointer: int = graphics_window_top_at(
             g_graphics_mouse_x, g_graphics_mouse_y)
         if (not terminal_under_pointer and app_under_pointer < 0 and
@@ -1209,7 +1252,8 @@ func graphics_mouse_event(dx: int, dy: int, buttons: int) -> int {
         }
     }
 
-    if (graphics_window_mouse_event(dx, dy, buttons, left_pressed)) {
+    if (not g_graphics_power_open and
+        graphics_window_mouse_event(dx, dy, buttons, left_pressed)) {
         g_graphics_mouse_buttons = buttons
         g_graphics_cursor_defer = false
         graphics_cursor_show()
@@ -1235,7 +1279,22 @@ func graphics_mouse_event(dx: int, dy: int, buttons: int) -> int {
         if (not left_down) { g_graphics_dragging = false }
     }
 
-    if (left_pressed and g_graphics_about_open) {
+    if (left_pressed and g_graphics_power_open) {
+        dialog_x: int = (g_graphics_width - 360) / 2
+        dialog_y: int = (g_graphics_height - 220) / 2
+        if (g_graphics_mouse_x >= dialog_x + 20 and
+            g_graphics_mouse_x < dialog_x + 340 and
+            g_graphics_mouse_y >= dialog_y + 58 and
+            g_graphics_mouse_y < dialog_y + 190) {
+            choice: int = (g_graphics_mouse_y - dialog_y - 58) / 44
+            if (choice < 0) { choice = 0 }
+            if (choice > 2) { choice = 2 }
+            graphics_queue_power_action(choice)
+        } else {
+            g_graphics_power_open = false
+        }
+        redraw = true
+    } elif (left_pressed and g_graphics_about_open) {
         g_graphics_about_open = false
         redraw = true
     } elif (left_pressed and g_graphics_context_open) {
@@ -1296,14 +1355,15 @@ func graphics_mouse_event(dx: int, dy: int, buttons: int) -> int {
         redraw = true
     } elif (left_pressed and g_graphics_start_open) {
         menu_x: int = 0
-        menu_y: int = g_graphics_height - g_graphics_taskbar_height - 350
+        menu_y: int = g_graphics_height - g_graphics_taskbar_height - 390
         if (g_graphics_mouse_x >= menu_x + 28 and g_graphics_mouse_x < menu_x + 228 and
             g_graphics_mouse_y >= menu_y + 30 and
-            g_graphics_mouse_y < menu_y + 30 + 10 * 30) {
-            selection: int = (g_graphics_mouse_y - menu_y - 30) / 30
+            g_graphics_mouse_y < menu_y + 350) {
+            selection: int = (g_graphics_mouse_y - menu_y - 30) / 29
+            if (selection > 10) { selection = 10 }
             g_graphics_start_selection = selection
             g_graphics_start_open = false
-            if (selection == 9) {
+            if (selection == 10) {
                 g_graphics_about_open = true
             } else {
                 if (selection == 0) {
@@ -1318,7 +1378,17 @@ func graphics_mouse_event(dx: int, dy: int, buttons: int) -> int {
                 elif (selection == 6) { graphics_queue_desktop_app(11, -1) }
                 elif (selection == 7) { graphics_queue_desktop_app(12, -1) }
                 elif (selection == 8) { graphics_queue_desktop_app(13, -1) }
+                elif (selection == 9) { graphics_queue_desktop_app(14, -1) }
             }
+            redraw = true
+        } elif (g_graphics_mouse_x >= menu_x + 28 and
+            g_graphics_mouse_x < menu_x + 228 and
+            g_graphics_mouse_y >= menu_y + 350 and
+            g_graphics_mouse_y < menu_y + 388) {
+            g_graphics_start_selection = 11
+            g_graphics_start_open = false
+            g_graphics_power_open = true
+            g_graphics_power_selection = 2
             redraw = true
         } else {
             g_graphics_start_open = false
@@ -1876,6 +1946,18 @@ func graphics_take_desktop_app() -> int {
 
 func graphics_take_desktop_parent() -> int {
     return g_graphics_pending_parent
+}
+
+func graphics_queue_power_action(action: int) -> void {
+    if (action < 0 or action > 2) { return }
+    if (action < 2) { g_graphics_pending_power = action + 1 }
+    g_graphics_power_open = false
+}
+
+func graphics_take_power_action() -> int {
+    action: int = g_graphics_pending_power
+    g_graphics_pending_power = 0
+    return action
 }
 
 func graphics_take_desktop_icon_index() -> int {

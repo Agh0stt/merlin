@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 
 MAGIC = b"MRLN"
+XINS_MAGIC = b"XINS"
 HEADER_V1 = struct.Struct("<4sIIIIII")
 HEADER_V2 = struct.Struct("<4sIIIIIIII")
 IMPORT = struct.Struct("<32s32sI")
@@ -41,6 +42,8 @@ def main() -> None:
     parser.add_argument("elf", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--stack-size", type=int, default=DEFAULT_STACK)
+    parser.add_argument("--xins", action="store_true",
+        help="write an XINS-marked runnable installer image")
     parser.add_argument("--import", dest="imports", action="append", default=[], metavar="SYMBOL=LIBRARY")
     args = parser.parse_args()
 
@@ -99,7 +102,7 @@ def main() -> None:
 
     if imports:
         header = HEADER_V2.pack(
-            MAGIC,
+            XINS_MAGIC if args.xins else MAGIC,
             2,
             HEADER_V2.size,
             len(payload),
@@ -114,7 +117,9 @@ def main() -> None:
         )
     else:
         header = HEADER_V1.pack(
-            MAGIC, 1, HEADER_V1.size, len(payload), entry_offset, bss_size, args.stack_size
+            XINS_MAGIC if args.xins else MAGIC,
+            1, HEADER_V1.size, len(payload), entry_offset, bss_size,
+            args.stack_size
         )
         import_table = b""
     output = header + payload + import_table

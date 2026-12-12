@@ -621,11 +621,181 @@ static void merlin_button_draw_logo(int x, int y)
     merlin_gui_fill_rect(x + 11, y + 10, 2, 2, 0xFFFFFF);
 }
 
+int merlin_gui_button_init(NewButton *button, int x, int y,
+    int width, int height, const char *label, unsigned int flags)
+{
+    if (button == 0 || label == 0 || x < 0 || y < 0 ||
+        width < 8 || height < 8 || x > 1024 || y > 768 ||
+        width > 1024 || height > 768) {
+        return -1;
+    }
+    button->x = x;
+    button->y = y;
+    button->width = width;
+    button->height = height;
+    button->label = label;
+    button->flags = flags | MERLIN_BUTTON_EXTENDED;
+    button->pressed = 0;
+    button->type = MERLIN_BUTTON_TYPE_PUSH;
+    button->state = MERLIN_BUTTON_STATE_IDLE;
+    button->checked = 0;
+    button->armed = 0;
+    button->hovered = 0;
+    button->group = 0;
+    return 0;
+}
+
+int merlin_gui_button_set_type(NewButton *button, int type, int group)
+{
+    if (button == 0 || type < MERLIN_BUTTON_TYPE_PUSH ||
+        type > MERLIN_BUTTON_TYPE_RADIO || group < 0) {
+        return -1;
+    }
+    button->flags |= MERLIN_BUTTON_EXTENDED;
+    button->type = type;
+    button->group = group;
+    if (type == MERLIN_BUTTON_TYPE_PUSH) { button->checked = 0; }
+    return 0;
+}
+
+int merlin_gui_button_set_enabled(NewButton *button, int enabled)
+{
+    if (button == 0) { return -1; }
+    if (enabled) {
+        button->flags &= ~MERLIN_BUTTON_DISABLED;
+        if (button->state == MERLIN_BUTTON_STATE_DISABLED) {
+            button->state = MERLIN_BUTTON_STATE_IDLE;
+        }
+    } else {
+        button->flags |= MERLIN_BUTTON_DISABLED;
+        button->pressed = 0;
+        button->armed = 0;
+        button->state = MERLIN_BUTTON_STATE_DISABLED;
+    }
+    return 0;
+}
+
+int merlin_gui_button_set_clickable(NewButton *button, int clickable)
+{
+    if (button == 0) { return -1; }
+    if (clickable) { button->flags &= ~MERLIN_BUTTON_NONCLICKABLE; }
+    else {
+        button->flags |= MERLIN_BUTTON_NONCLICKABLE;
+        button->pressed = 0;
+        button->armed = 0;
+    }
+    return 0;
+}
+
+int merlin_gui_button_set_held(NewButton *button, int held)
+{
+    if (button == 0) { return -1; }
+    button->flags |= MERLIN_BUTTON_EXTENDED;
+    button->pressed = held != 0;
+    button->state = held ? MERLIN_BUTTON_STATE_HELD :
+        (button->checked ? MERLIN_BUTTON_STATE_CHECKED :
+        (button->hovered ? MERLIN_BUTTON_STATE_HOVER :
+        MERLIN_BUTTON_STATE_IDLE));
+    return 0;
+}
+
+int merlin_gui_button_set_checked(NewButton *button, int checked)
+{
+    if (button == 0 || !(button->flags & MERLIN_BUTTON_EXTENDED) ||
+        button->type == MERLIN_BUTTON_TYPE_PUSH) {
+        return -1;
+    }
+    button->checked = checked != 0;
+    if (!button->pressed) {
+        button->state = button->checked ? MERLIN_BUTTON_STATE_CHECKED :
+            (button->hovered ? MERLIN_BUTTON_STATE_HOVER :
+            MERLIN_BUTTON_STATE_IDLE);
+    }
+    return 0;
+}
+
+int merlin_gui_button_is_checked(const NewButton *button)
+{
+    if (button == 0 || !(button->flags & MERLIN_BUTTON_EXTENDED)) {
+        return 0;
+    }
+    return button->checked != 0;
+}
+
+int merlin_gui_button_set_state(NewButton *button, int state)
+{
+    if (button == 0 || state < MERLIN_BUTTON_STATE_IDLE ||
+        state > MERLIN_BUTTON_STATE_CHECKED) {
+        return -1;
+    }
+    button->flags |= MERLIN_BUTTON_EXTENDED;
+    if (state == MERLIN_BUTTON_STATE_DISABLED) {
+        return merlin_gui_button_set_enabled(button, 0);
+    }
+    if (button->flags & MERLIN_BUTTON_DISABLED) {
+        merlin_gui_button_set_enabled(button, 1);
+    }
+    if (state == MERLIN_BUTTON_STATE_CHECKED) {
+        if (button->type == MERLIN_BUTTON_TYPE_PUSH) { return -1; }
+        return merlin_gui_button_set_checked(button, 1);
+    }
+    button->state = state;
+    button->hovered = state == MERLIN_BUTTON_STATE_HOVER;
+    button->pressed = state == MERLIN_BUTTON_STATE_HELD;
+    button->armed = 0;
+    if (state == MERLIN_BUTTON_STATE_IDLE &&
+        button->type != MERLIN_BUTTON_TYPE_PUSH) {
+        button->checked = 0;
+    }
+    return 0;
+}
+
+int merlin_gui_button_get_state(const NewButton *button)
+{
+    if (button == 0 || !(button->flags & MERLIN_BUTTON_EXTENDED)) {
+        return -1;
+    }
+    if (button->flags & MERLIN_BUTTON_DISABLED) {
+        return MERLIN_BUTTON_STATE_DISABLED;
+    }
+    return button->state;
+}
+
+int merlin_gui_button_group_select(NewButton *buttons, unsigned int count,
+    unsigned int selected)
+{
+    unsigned int i;
+    int group;
+    if (buttons == 0 || count == 0 || count > 64 || selected >= count ||
+        !(buttons[selected].flags & MERLIN_BUTTON_EXTENDED) ||
+        buttons[selected].type != MERLIN_BUTTON_TYPE_RADIO) {
+        return -1;
+    }
+    group = buttons[selected].group;
+    for (i = 0; i < count; i++) {
+        if (!(buttons[i].flags & MERLIN_BUTTON_EXTENDED) ||
+            buttons[i].type != MERLIN_BUTTON_TYPE_RADIO ||
+            buttons[i].group != group) {
+            continue;
+        }
+        buttons[i].checked = i == selected;
+        buttons[i].state = buttons[i].checked ?
+            MERLIN_BUTTON_STATE_CHECKED : MERLIN_BUTTON_STATE_IDLE;
+    }
+    return 0;
+}
+
 int merlin_gui_new_button(NewButton *button)
 {
     int result;
     int text_x;
     int text_y;
+    int text_color = 0x000000;
+    int extended;
+    int disabled;
+    int held;
+    int checked;
+    int hover;
     unsigned int label_length;
     unsigned int label_width;
 
@@ -638,12 +808,32 @@ int merlin_gui_new_button(NewButton *button)
     label_length = strlen(button->label);
     if (label_length > 256) { return -1; }
     label_width = label_length * 8;
+    extended = (button->flags & MERLIN_BUTTON_EXTENDED) != 0;
+    disabled = (button->flags & MERLIN_BUTTON_DISABLED) != 0;
+    held = button->pressed != 0;
+    checked = 0;
+    hover = 0;
+    if (extended) {
+        held = held || button->state == MERLIN_BUTTON_STATE_HELD;
+        checked = button->checked != 0;
+        hover = button->hovered != 0 ||
+            button->state == MERLIN_BUTTON_STATE_HOVER;
+    }
+    if (disabled) {
+        text_color = 0x777777;
+        checked = 0;
+        hover = 0;
+        held = 0;
+    }
 
     result = merlin_gui_fill_rect(button->x, button->y,
-        button->width, button->height, 0xC0C0C0);
+        button->width, button->height,
+        disabled ? 0xD0D0D0 : (hover ? 0xDDEAF7 : 0xC0C0C0));
     if (result < 0) { return result; }
 
-    if (button->pressed) {
+    if (held || (checked && (extended &&
+        (button->type == MERLIN_BUTTON_TYPE_TOGGLE ||
+        button->type == MERLIN_BUTTON_TYPE_CHECKBOX)))) {
         merlin_gui_fill_rect(button->x, button->y,
             button->width, 1, 0x808080);
         merlin_gui_fill_rect(button->x, button->y,
@@ -681,7 +871,38 @@ int merlin_gui_new_button(NewButton *button)
     } else {
         text_x = button->x + (button->width - (int)label_width) / 2;
     }
-    return merlin_gui_draw_text(text_x, text_y, 0x000000, button->label);
+    if (extended && (button->type == MERLIN_BUTTON_TYPE_CHECKBOX ||
+        button->type == MERLIN_BUTTON_TYPE_RADIO)) {
+        int mark_x = button->x + 6;
+        int mark_y = button->y + (button->height - 12) / 2;
+        if (button->type == MERLIN_BUTTON_TYPE_RADIO) {
+            merlin_gui_fill_rect(mark_x + 4, mark_y, 4, 1, 0x808080);
+            merlin_gui_fill_rect(mark_x + 2, mark_y + 1, 8, 1, 0x808080);
+            merlin_gui_fill_rect(mark_x + 1, mark_y + 2, 10, 1, 0x808080);
+            merlin_gui_fill_rect(mark_x, mark_y + 4, 12, 4, 0x808080);
+            merlin_gui_fill_rect(mark_x + 1, mark_y + 8, 10, 1, 0x808080);
+            merlin_gui_fill_rect(mark_x + 2, mark_y + 9, 8, 1, 0xFFFFFF);
+            merlin_gui_fill_rect(mark_x + 4, mark_y + 10, 4, 1, 0xFFFFFF);
+            if (checked) {
+                merlin_gui_fill_rect(mark_x + 4, mark_y + 4, 4, 4,
+                    0x000080);
+            }
+        } else {
+            merlin_gui_fill_rect(mark_x, mark_y, 12, 12, 0xFFFFFF);
+            merlin_gui_fill_rect(mark_x, mark_y, 12, 1, 0x808080);
+            merlin_gui_fill_rect(mark_x, mark_y, 1, 12, 0x808080);
+            merlin_gui_fill_rect(mark_x + 11, mark_y, 1, 12, 0xFFFFFF);
+            merlin_gui_fill_rect(mark_x, mark_y + 11, 12, 1, 0xFFFFFF);
+            if (checked) {
+                merlin_gui_draw_line(mark_x + 2, mark_y + 6,
+                    mark_x + 5, mark_y + 9, 0x000080);
+                merlin_gui_draw_line(mark_x + 5, mark_y + 9,
+                    mark_x + 10, mark_y + 2, 0x000080);
+            }
+        }
+        text_x = mark_x + 18;
+    }
+    return merlin_gui_draw_text(text_x, text_y, text_color, button->label);
 }
 
 int merlin_gui_button_event(NewButton *button,
@@ -697,15 +918,74 @@ int merlin_gui_button_event(NewButton *button,
     inside = merlin_button_contains(button, event);
     if (event->type == MERLIN_EVENT_BLUR) {
         button->pressed = 0;
+        if (button->flags & MERLIN_BUTTON_EXTENDED) {
+            button->armed = 0;
+            button->hovered = 0;
+            button->state = (button->flags & MERLIN_BUTTON_DISABLED) ?
+                MERLIN_BUTTON_STATE_DISABLED : (button->checked ?
+                MERLIN_BUTTON_STATE_CHECKED : MERLIN_BUTTON_STATE_IDLE);
+        }
+        return 0;
+    }
+    if (event->type == MERLIN_EVENT_MOUSE_MOVE &&
+        (button->flags & MERLIN_BUTTON_EXTENDED)) {
+        button->hovered = inside;
+        button->pressed = button->armed && inside &&
+            (event->buttons & 1) != 0;
+        button->state = (button->flags & MERLIN_BUTTON_DISABLED) ?
+            MERLIN_BUTTON_STATE_DISABLED : (button->pressed ?
+            MERLIN_BUTTON_STATE_HELD : (inside ? MERLIN_BUTTON_STATE_HOVER :
+            (button->checked ? MERLIN_BUTTON_STATE_CHECKED :
+            MERLIN_BUTTON_STATE_IDLE)));
         return 0;
     }
     if (event->type == MERLIN_EVENT_MOUSE_DOWN) {
+        if ((button->flags & MERLIN_BUTTON_DISABLED) ||
+            (button->flags & MERLIN_BUTTON_NONCLICKABLE)) {
+            button->pressed = 0;
+            if (button->flags & MERLIN_BUTTON_EXTENDED) {
+                button->armed = 0;
+            }
+            return 0;
+        }
+        if (button->flags & MERLIN_BUTTON_EXTENDED) {
+            button->hovered = inside;
+            button->armed = inside && (event->buttons & 1) != 0;
+            button->pressed = button->armed;
+            button->state = button->pressed ? MERLIN_BUTTON_STATE_HELD :
+                (inside ? MERLIN_BUTTON_STATE_HOVER :
+                MERLIN_BUTTON_STATE_IDLE);
+            return 0;
+        }
         button->pressed = inside && (event->buttons & 1) != 0;
         return 0;
     }
     if (event->type == MERLIN_EVENT_MOUSE_UP) {
         if ((event->buttons & 1) != 0) { return 0; }
-        inside = button->pressed && inside;
+        if (button->flags & MERLIN_BUTTON_EXTENDED) {
+            int clicked = button->armed && inside &&
+                !(button->flags & MERLIN_BUTTON_DISABLED) &&
+                !(button->flags & MERLIN_BUTTON_NONCLICKABLE);
+            button->armed = 0;
+            button->pressed = 0;
+            button->hovered = inside;
+            if (clicked) {
+                if (button->type == MERLIN_BUTTON_TYPE_TOGGLE ||
+                    button->type == MERLIN_BUTTON_TYPE_CHECKBOX) {
+                    button->checked = !button->checked;
+                } else if (button->type == MERLIN_BUTTON_TYPE_RADIO) {
+                    button->checked = 1;
+                }
+            }
+            button->state = (button->flags & MERLIN_BUTTON_DISABLED) ?
+                MERLIN_BUTTON_STATE_DISABLED : (button->checked ?
+                MERLIN_BUTTON_STATE_CHECKED : (inside ?
+                MERLIN_BUTTON_STATE_HOVER : MERLIN_BUTTON_STATE_IDLE));
+            return clicked;
+        }
+        inside = button->pressed && inside &&
+            !(button->flags & MERLIN_BUTTON_DISABLED) &&
+            !(button->flags & MERLIN_BUTTON_NONCLICKABLE);
         button->pressed = 0;
         return inside;
     }
