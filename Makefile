@@ -15,11 +15,11 @@ CFLAGS     = -m32 -march=i386 -ffreestanding -fno-pic -fno-pie -fno-stack-protec
 DISK_IMAGE ?= merlinos.img
 DISK_SECTORS ?= 131072
 
-.PHONY: all all-iso iso run run-direct run-headless smoke clean falconc disk resize-disk install-all-apps install-hello install-hello-c install-hello-dl install-hello-auto replace-hello-auto install-hello-falcon replace-hello-falcon install-libhello install-libc replace-libc install-test-programs install-gui-demo install-desktop-apps install-system-apps install-appmanager install-wizard-demo programs/objects programs/libraries
+.PHONY: all all-iso iso run run-direct run-headless smoke clean falconc disk resize-disk install-all-apps install-hello install-hello-c install-fd-demo install-hello-dl install-hello-auto replace-hello-auto install-hello-falcon replace-hello-falcon install-libhello install-libc replace-libc install-test-programs install-gui-demo install-desktop-apps install-system-apps install-appmanager install-wizard-demo programs/objects programs/libraries
 
 QEMU_NET = -netdev user,id=net0 -device rtl8139,netdev=net0
 
-all: kestrel.elf programs/hello.xf programs/hello_c.xf programs/hello_dl.xf programs/hello_auto.xf programs/hello_falcon.xf programs/libhello.dl programs/libc.dl programs/spin.xf programs/counter.xf programs/nullderef.xf programs/badop.xf programs/stress.xf programs/execprobe.xf programs/gui_demo.xf programs/fileman.xf programs/notepad.xf programs/processes.xf programs/imageview.xf programs/calculator.xf programs/network.xf programs/sysinfo.xf programs/settings.xf programs/trash.xf programs/appmanager.xf programs/installer_demo.xins programs/libraries
+all: kestrel.elf programs/hello.xf programs/hello_c.xf programs/fd_demo.xf programs/hello_dl.xf programs/hello_auto.xf programs/hello_falcon.xf programs/libhello.dl programs/libc.dl programs/spin.xf programs/counter.xf programs/nullderef.xf programs/badop.xf programs/stress.xf programs/execprobe.xf programs/gui_demo.xf programs/fileman.xf programs/notepad.xf programs/processes.xf programs/imageview.xf programs/calculator.xf programs/network.xf programs/sysinfo.xf programs/settings.xf programs/trash.xf programs/appmanager.xf programs/installer_demo.xins programs/libraries
 
 # One-shot full build: kernel, user programs and libraries, boot ISO, and image.
 all-iso: all iso install-all-apps
@@ -70,6 +70,9 @@ programs/crtend.obj: programs/crtend.s
 
 programs/hello_c.obj: programs/hello.c programs/merlin.h
 	$(CC) $(CFLAGS) -Iprograms -c programs/hello.c -o programs/hello_c.obj
+
+programs/fd_demo.obj: programs/fd_demo.c programs/merlin.h
+	$(CC) $(CFLAGS) -Iprograms -c programs/fd_demo.c -o programs/fd_demo.obj
 
 programs/gui_demo.obj: programs/gui_demo.c programs/merlin.h
 	$(CC) $(CFLAGS) -Iprograms -c programs/gui_demo.c -o programs/gui_demo.obj
@@ -155,7 +158,7 @@ programs/import_stubs.obj: programs/import_stubs.s
 programs/dynhello.obj: programs/dynhello.c programs/merlin.h
 	$(CC) $(CFLAGS) -Iprograms -c programs/dynhello.c -o programs/dynhello.obj
 
-programs/objects: programs/crt0.obj programs/crtbegin.obj programs/crtend.obj programs/hello_c.obj programs/gui_demo.obj programs/appmanager.obj programs/wizard.obj programs/installer_demo.obj programs/fileman.obj programs/notepad.obj programs/processes.obj programs/imageview.obj programs/calculator.obj programs/network.obj programs/sysinfo.obj programs/settings.obj programs/trash.obj programs/trash_api.obj programs/lodepng.obj programs/hello_dl.obj programs/hello_auto.obj programs/import_stubs.obj programs/libc.obj programs/dialogs.obj programs/controls.obj programs/dynhello.obj programs/spin.obj programs/counter.obj programs/nullderef.obj programs/badop.obj programs/stress.obj programs/execprobe.obj
+programs/objects: programs/crt0.obj programs/crtbegin.obj programs/crtend.obj programs/hello_c.obj programs/fd_demo.obj programs/gui_demo.obj programs/appmanager.obj programs/wizard.obj programs/installer_demo.obj programs/fileman.obj programs/notepad.obj programs/processes.obj programs/imageview.obj programs/calculator.obj programs/network.obj programs/sysinfo.obj programs/settings.obj programs/trash.obj programs/trash_api.obj programs/lodepng.obj programs/hello_dl.obj programs/hello_auto.obj programs/import_stubs.obj programs/libc.obj programs/dialogs.obj programs/controls.obj programs/dynhello.obj programs/spin.obj programs/counter.obj programs/nullderef.obj programs/badop.obj programs/stress.obj programs/execprobe.obj
 
 programs/fileman.elf: programs/crt0.obj programs/crtbegin.obj programs/fileman.obj programs/trash_api.obj programs/libmerlin.lib programs/crtend.obj programs/hello.ld
 	$(LD) -T programs/hello.ld programs/crt0.obj programs/crtbegin.obj programs/fileman.obj programs/trash_api.obj programs/libmerlin.lib programs/crtend.obj -o programs/fileman.elf
@@ -229,7 +232,7 @@ programs/installer_demo.xins: programs/installer_demo.elf tools/mkxf.py
 programs/libmerlin.lib: programs/libc.obj programs/dialogs.obj programs/controls.obj
 	$(AR) rcs programs/libmerlin.lib programs/libc.obj programs/dialogs.obj programs/controls.obj
 
-programs/runtime.ar: programs/crt0.obj programs/crtbegin.obj programs/crtend.obj programs/hello_c.obj programs/gui_demo.obj programs/appmanager.obj programs/wizard.obj programs/installer_demo.obj programs/fileman.obj programs/notepad.obj programs/processes.obj programs/imageview.obj programs/calculator.obj programs/network.obj programs/sysinfo.obj programs/settings.obj programs/trash.obj programs/trash_api.obj programs/lodepng.obj programs/hello_dl.obj programs/hello_auto.obj programs/import_stubs.obj programs/libc.obj programs/dialogs.obj programs/controls.obj programs/dynhello.obj programs/spin.obj programs/counter.obj programs/nullderef.obj programs/badop.obj programs/stress.obj programs/execprobe.obj
+programs/runtime.ar: programs/crt0.obj programs/crtbegin.obj programs/crtend.obj programs/hello_c.obj programs/fd_demo.obj programs/gui_demo.obj programs/appmanager.obj programs/wizard.obj programs/installer_demo.obj programs/fileman.obj programs/notepad.obj programs/processes.obj programs/imageview.obj programs/calculator.obj programs/network.obj programs/sysinfo.obj programs/settings.obj programs/trash.obj programs/trash_api.obj programs/lodepng.obj programs/hello_dl.obj programs/hello_auto.obj programs/import_stubs.obj programs/libc.obj programs/dialogs.obj programs/controls.obj programs/dynhello.obj programs/spin.obj programs/counter.obj programs/nullderef.obj programs/badop.obj programs/stress.obj programs/execprobe.obj
 	$(AR) rcs programs/runtime.ar $^
 
 programs/libraries: programs/libmerlin.lib programs/runtime.ar programs/wizard.lib
@@ -239,6 +242,12 @@ programs/hello_c.elf: programs/crt0.obj programs/crtbegin.obj programs/hello_c.o
 
 programs/hello_c.xf: programs/hello_c.elf tools/mkxf.py
 	python3 tools/mkxf.py programs/hello_c.elf programs/hello_c.xf
+
+programs/fd_demo.elf: programs/crt0.obj programs/crtbegin.obj programs/fd_demo.obj programs/libmerlin.lib programs/crtend.obj programs/hello.ld
+	$(LD) -T programs/hello.ld programs/crt0.obj programs/crtbegin.obj programs/fd_demo.obj programs/libmerlin.lib programs/crtend.obj -o programs/fd_demo.elf
+
+programs/fd_demo.xf: programs/fd_demo.elf tools/mkxf.py
+	python3 tools/mkxf.py programs/fd_demo.elf programs/fd_demo.xf
 
 programs/gui_demo.elf: programs/crt0.obj programs/crtbegin.obj programs/gui_demo.obj programs/libmerlin.lib programs/crtend.obj programs/hello.ld
 	$(LD) -T programs/hello.ld programs/crt0.obj programs/crtbegin.obj programs/gui_demo.obj programs/libmerlin.lib programs/crtend.obj -o programs/gui_demo.elf
@@ -262,7 +271,7 @@ programs/libc.elf: programs/libc.obj programs/dialogs.obj programs/controls.obj 
 	$(LD) -T programs/libc.ld programs/libc.obj programs/dialogs.obj programs/controls.obj -o programs/libc.elf
 
 programs/libc.dl: programs/libc.elf tools/mkdl.py Makefile
-	python3 tools/mkdl.py programs/libc.elf programs/libc.dl --export printf --export puts --export putchar --export memcpy --export memmove --export memset --export memcmp --export strlen --export strcmp --export strcpy --export strncpy --export realloc --export merlin_gui_get_info --export merlin_gui_fill_rect --export merlin_gui_draw_line --export merlin_gui_draw_text --export merlin_gui_button_init --export merlin_gui_button_set_type --export merlin_gui_button_set_enabled --export merlin_gui_button_set_clickable --export merlin_gui_button_set_held --export merlin_gui_button_set_checked --export merlin_gui_button_is_checked --export merlin_gui_button_set_state --export merlin_gui_button_get_state --export merlin_gui_button_group_select --export merlin_gui_new_button --export merlin_gui_button_event --export merlin_gui_draw_pixels --export merlin_gui_present --export merlin_gui_reset_desktop --export merlin_window_open --export merlin_window_poll_event --export merlin_window_wait_event --export merlin_window_close --export merlin_yield --export merlin_sleep_ms --export merlin_fs_list --export merlin_fs_read --export merlin_fs_write --export merlin_fs_mkdir --export merlin_fs_remove --export merlin_fs_copy --export merlin_fs_move --export merlin_fs_type --export merlin_process_info --export merlin_process_kill --export merlin_spawn --export merlin_desktop_add_icon --export merlin_desktop_set_wallpaper --export merlin_desktop_set_theme --export merlin_uptime_seconds --export merlin_network_info_get --export merlin_network_dhcp --export merlin_network_ping --export merlin_clock_get --export NewDialog --export MakeDialog --export DialogSetTitle --export DialogSetContent --export DialogSetPosition --export DialogSetSize --export DialogAddButton --export DialogSetButtonLabel --export DialogSetButtonEnabled --export DialogSetDefaultButton --export DialogSetCancelButton --export DialogDraw --export DialogRun --export DialogDestroy --export NewPopup --export MakePopup --export PopupSetPosition --export PopupSetWidth --export PopupAddItem --export PopupAddSeparator --export PopupSetItemEnabled --export PopupDraw --export PopupRun --export PopupDestroy --export NewTextField --export TextFieldSetValue --export TextFieldGetValue --export TextFieldSetReadOnly --export TextFieldSetEnabled --export TextFieldSetBounds --export TextFieldDraw --export TextFieldDestroy --export NewListBox --export ListBoxAddItem --export ListBoxSetItemEnabled --export ListBoxSetSelected --export ListBoxGetSelectedIndex --export ListBoxGetSelectedValue --export ListBoxSetEnabled --export ListBoxSetBounds --export ListBoxScroll --export ListBoxDraw --export ListBoxDestroy --export NewComboBox --export ComboBoxAddItem --export ComboBoxSetItemEnabled --export ComboBoxSetSelected --export ComboBoxGetSelectedIndex --export ComboBoxGetSelectedValue --export ComboBoxSetEnabled --export ComboBoxSetBounds --export ComboBoxDraw --export ComboBoxDestroy --export NewUIContext --export UIAddButton --export UIAddTextField --export UIAddListBox --export UIAddComboBox --export UISetFocus --export UIGetFocus --export UIHandleEvent --export UIDraw --export UIDestroy
+	python3 tools/mkdl.py programs/libc.elf programs/libc.dl --export printf --export puts --export putchar --export memcpy --export memmove --export memset --export memcmp --export strlen --export strcmp --export strcpy --export strncpy --export realloc --export merlin_gui_get_info --export merlin_gui_fill_rect --export merlin_gui_draw_line --export merlin_gui_draw_text --export merlin_gui_button_init --export merlin_gui_button_set_type --export merlin_gui_button_set_enabled --export merlin_gui_button_set_clickable --export merlin_gui_button_set_held --export merlin_gui_button_set_checked --export merlin_gui_button_is_checked --export merlin_gui_button_set_state --export merlin_gui_button_get_state --export merlin_gui_button_group_select --export merlin_gui_new_button --export merlin_gui_button_event --export merlin_gui_draw_pixels --export merlin_gui_present --export merlin_gui_reset_desktop --export merlin_window_open --export merlin_window_poll_event --export merlin_window_wait_event --export merlin_window_close --export merlin_yield --export merlin_sleep_ms --export merlin_fs_list --export merlin_fs_read --export merlin_fs_write --export merlin_fs_mkdir --export merlin_fs_remove --export merlin_fs_copy --export merlin_fs_move --export merlin_fs_type --export merlin_fd_open --export merlin_fd_close --export merlin_fd_read --export merlin_fd_write --export merlin_fd_seek --export merlin_fd_stat --export merlin_process_info --export merlin_process_kill --export merlin_spawn --export merlin_desktop_add_icon --export merlin_desktop_set_wallpaper --export merlin_desktop_set_theme --export merlin_uptime_seconds --export merlin_network_info_get --export merlin_network_dhcp --export merlin_network_ping --export merlin_clock_get --export NewDialog --export MakeDialog --export DialogSetTitle --export DialogSetContent --export DialogSetPosition --export DialogSetSize --export DialogAddButton --export DialogSetButtonLabel --export DialogSetButtonEnabled --export DialogSetDefaultButton --export DialogSetCancelButton --export DialogDraw --export DialogRun --export DialogDestroy --export NewPopup --export MakePopup --export PopupSetPosition --export PopupSetWidth --export PopupAddItem --export PopupAddSeparator --export PopupSetItemEnabled --export PopupDraw --export PopupRun --export PopupDestroy --export NewTextField --export TextFieldSetValue --export TextFieldGetValue --export TextFieldSetReadOnly --export TextFieldSetEnabled --export TextFieldSetBounds --export TextFieldDraw --export TextFieldDestroy --export NewListBox --export ListBoxAddItem --export ListBoxSetItemEnabled --export ListBoxSetSelected --export ListBoxGetSelectedIndex --export ListBoxGetSelectedValue --export ListBoxSetEnabled --export ListBoxSetBounds --export ListBoxScroll --export ListBoxDraw --export ListBoxDestroy --export NewComboBox --export ComboBoxAddItem --export ComboBoxSetItemEnabled --export ComboBoxSetSelected --export ComboBoxGetSelectedIndex --export ComboBoxGetSelectedValue --export ComboBoxSetEnabled --export ComboBoxSetBounds --export ComboBoxDraw --export ComboBoxDestroy --export NewUIContext --export UIAddButton --export UIAddTextField --export UIAddListBox --export UIAddComboBox --export UISetFocus --export UIGetFocus --export UIHandleEvent --export UIDraw --export UIDestroy
 
 programs/hello_auto.elf: programs/crt0.obj programs/crtbegin.obj programs/crtend.obj programs/hello_auto.obj programs/import_stubs.obj programs/hello.ld
 	$(LD) -T programs/hello.ld programs/crt0.obj programs/crtbegin.obj programs/hello_auto.obj programs/import_stubs.obj programs/crtend.obj -o programs/hello_auto.elf
@@ -335,7 +344,7 @@ install-test-programs: programs/hello.xf programs/hello_dl.xf programs/test-prog
 	python3 tools/mfsput.py --replace --name /lib/libc.dl "$(DISK_IMAGE)" programs/libc.dl
 	python3 tools/mfsput.py --replace --name /lib/libhello.dl "$(DISK_IMAGE)" programs/libhello.dl
 
-INSTALL_XF = hello hello_c hello_dl hello_auto hello_falcon spin counter nullderef badop stress execprobe gui_demo fileman notepad processes imageview calculator network sysinfo settings trash appmanager
+INSTALL_XF = hello hello_c fd_demo hello_dl hello_auto hello_falcon spin counter nullderef badop stress execprobe gui_demo fileman notepad processes imageview calculator network sysinfo settings trash appmanager
 INSTALL_XINS = installer_demo
 INSTALL_RUNTIME_LIBS = libc libhello
 INSTALL_LINK_SUPPORT = crt0.obj crtbegin.obj crtend.obj import_stubs.obj
@@ -368,6 +377,9 @@ install-hello: programs/hello.xf
 
 install-hello-c: programs/hello_c.xf
 	python3 tools/mfsput.py --name /bin/hello_c.xf "$(DISK_IMAGE)" programs/hello_c.xf
+
+install-fd-demo: programs/fd_demo.xf
+	python3 tools/mfsput.py --replace --name /bin/fd_demo.xf "$(DISK_IMAGE)" programs/fd_demo.xf
 
 install-hello-dl: programs/hello_dl.xf
 	python3 tools/mfsput.py --name /bin/hello_dl.xf "$(DISK_IMAGE)" programs/hello_dl.xf
@@ -418,7 +430,7 @@ install-desktop-apps: programs/fileman.xf programs/notepad.xf programs/processes
 replace-hello-falcon: programs/hello_falcon.xf
 	python3 tools/mfsput.py --replace --name /bin/hello_falcon.xf "$(DISK_IMAGE)" programs/hello_falcon.xf
 
-KFL_SRCS = kernel/kernel.fl kernel/kstd.fl kernel/kmalloc.fl kernel/vga.fl kernel/graphics.fl kernel/gfx/core.fl kernel/gfx/theme.fl kernel/gfx/desktop.fl kernel/gfx/taskbar.fl kernel/gfx/window.fl kernel/gfx/terminal.fl kernel/gfx/menus.fl kernel/gfx/icons.fl kernel/gfx/wallpaper.fl kernel/interrupts.fl kernel/pic.fl kernel/keyboard.fl kernel/mouse.fl kernel/pmm.fl kernel/vmm.fl kernel/fs.fl kernel/pci.fl kernel/net.fl kernel/rtc.fl kernel/shell.fl kernel/syscall.fl kernel/tasking.fl
+KFL_SRCS = kernel/kernel.fl kernel/kstd.fl kernel/kmalloc.fl kernel/vga.fl kernel/graphics.fl kernel/gfx/core.fl kernel/gfx/theme.fl kernel/gfx/desktop.fl kernel/gfx/taskbar.fl kernel/gfx/window.fl kernel/gfx/terminal.fl kernel/gfx/menus.fl kernel/gfx/icons.fl kernel/gfx/wallpaper.fl kernel/interrupts.fl kernel/pic.fl kernel/keyboard.fl kernel/mouse.fl kernel/pmm.fl kernel/vmm.fl kernel/fs.fl kernel/pci.fl kernel/net.fl kernel/rtc.fl kernel/shell.fl kernel/syscall.fl kernel/syscall_fd.fl kernel/tasking.fl
 
 kernel/kernel.s: $(KFL_SRCS) $(FALCONC)
 	$(FALCONC) kernel/kernel.fl --freestanding -Ikernel -o kernel/kernel.s

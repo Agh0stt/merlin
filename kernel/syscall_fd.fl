@@ -1,0 +1,292 @@
+# syscall_fd.fl - additive per-process MerlinFS descriptor API.
+#
+# Descriptors 3..18 are private to each process slot. Slots are tagged with
+# the owning PID, so a recycled scheduler slot cannot inherit stale handles.
+# Existing path-based filesystem syscalls remain independent and unchanged.
+
+import "fs"
+import "kmalloc"
+import "tasking"
+import "vmm"
+
+const SYSCALL_FD_LIMIT: int = 16
+const SYSCALL_FD_FIRST: int = 3
+const SYSCALL_FD_ENTRY_BYTES: int = 48
+const SYSCALL_FD_READ: int = 1
+const SYSCALL_FD_WRITE: int = 2
+const SYSCALL_FD_CREATE: int = 4
+const SYSCALL_FD_TRUNC: int = 8
+const SYSCALL_FD_APPEND: int = 16
+
+g_syscall_fd_table: int = 0
+
+func syscall_fd_user_range(ptr: int, len: int, write_access: bool) -> bool {
+    if (task_current_pd() <= 0 or ptr <= 0 or len < 0) { return false }
+    return vmm_user_range_valid(task_current_pd(), ptr, len, write_access)
+}
+
+func syscall_fd_copy_from_user(kernel_dst: int, user_src: int, len: int) -> bool {
+    if (kernel_dst == 0 or not syscall_fd_user_range(user_src, len, false)) {
+        return false
+    }
+    i: int = 0
+    while (i < len) {
+        __pokeb(kernel_dst + i, __peekb(user_src + i))
+        i += 1
+    }
+    return true
+}
+
+func syscall_fd_copy_to_user(user_dst: int, kernel_src: int, len: int) -> bool {
+    if (kernel_src == 0 or not syscall_fd_user_range(user_dst, len, true)) {
+        return false
+    }
+    i: int = 0
+    while (i < len) {
+        __pokeb(user_dst + i, __peekb(kernel_src + i))
+        i += 1
+    }
+    return true
+}
+
+func syscall_fd_copy_path(user_ptr: int, path_len: int) -> int {
+    if (path_len < 1 or path_len > 31 or
+        not syscall_fd_user_range(user_ptr, 8 + path_len * 4, false)) {
+        return 0
+    }
+    raw: int = kmalloc(path_len + 1)
+    if (raw == 0) {
+        if (raw != 0) { kfree(raw) }
+        return 0
+    }
+    i: int = 0
+    while (i < path_len) {
+        c: int = __peek(user_ptr + 8 + i * 4)
+        if (c <= 0 or c > 127) {
+            kfree(raw)
+            return 0
+        }
+        __pokeb(raw + i, c)
+        i += 1
+    }
+    __pokeb(raw + path_len, 0)
+    path: int = fs_resolve_path(raw)
+    kfree(raw)
+    return path
+}
+
+func syscall_fd_ensure_init() -> bool {
+    if (g_syscall_fd_table != 0) { return true }
+    table: int = kmalloc(32 * SYSCALL_FD_LIMIT * SYSCALL_FD_ENTRY_BYTES)
+    if (table == 0) { return false }
+    i: int = 0
+    while (i < 32 * SYSCALL_FD_LIMIT * SYSCALL_FD_ENTRY_BYTES) {
+        __pokeb(table + i, 0)
+        i += 1
+    }
+    g_syscall_fd_table = table
+    return true
+}
+
+func syscall_fd_entry(slot: int, index: int) -> int {
+    return g_syscall_fd_table +
+        (slot * SYSCALL_FD_LIMIT + index) * SYSCALL_FD_ENTRY_BYTES
+}
+
+func syscall_fd_validate(fd: int, write_access: bool) -> int {
+    if (fd < SYSCALL_FD_FIRST or fd >= SYSCALL_FD_FIRST + SYSCALL_FD_LIMIT or
+        not syscall_fd_ensure_init()) { return 0 }
+    slot: int = task_current_slot()
+    if (slot < 0 or slot >= 32) { return 0 }
+    entry: int = syscall_fd_entry(slot, fd - SYSCALL_FD_FIRST)
+    pid: int = task_current_pid()
+    if (__peek(entry) != pid or __peek(entry + 4) != 1) { return 0 }
+    flags: int = __peek(entry + 8)
+    if (write_access and (flags & SYSCALL_FD_WRITE) == 0) { return 0 }
+    if (not write_access and (flags & SYSCALL_FD_READ) == 0) { return 0 }
+    return entry
+}
+
+func syscall_fd_open(path_ptr: int, path_len: int, flags: int) -> int {
+    const ALLOWED_FLAGS: int = 31
+    if (not syscall_fd_ensure_init() or flags < 0 or
+        (flags & ALLOWED_FLAGS) != flags or (flags & 3) == 0 or
+        ((flags & SYSCALL_FD_TRUNC) != 0 and
+            (flags & SYSCALL_FD_WRITE) == 0) or
+        ((flags & SYSCALL_FD_APPEND) != 0 and
+            (flags & SYSCALL_FD_WRITE) == 0)) { return -1 }
+    path: int = syscall_fd_copy_path(path_ptr, path_len)
+    if (path == 0 or fs_string_equals(path, "/")) {
+        if (path != 0) { kfree(path) }
+        return -1
+    }
+    g_fs_io_error = false
+    found: bool = fs_find(path)
+    if (g_fs_io_error) {
+        kfree(path)
+        return -1
+    }
+    if (not found) {
+        if ((flags & SYSCALL_FD_CREATE) == 0 or
+            not fs_create(path, 0)) {
+            kfree(path)
+            return -1
+        }
+        g_fs_io_error = false
+        if (not fs_find(path) or g_fs_io_error) {
+            kfree(path)
+            return -1
+        }
+    }
+    if (g_fs_found_is_dir) {
+        kfree(path)
+        return -1
+    }
+    if ((flags & SYSCALL_FD_TRUNC) != 0 and not fs_write(path, 0, 0)) {
+        kfree(path)
+        return -1
+    }
+    offset: int = 0
+    if ((flags & SYSCALL_FD_APPEND) != 0) { offset = g_fs_found_size }
+
+    slot: int = task_current_slot()
+    pid: int = task_current_pid()
+    i: int = 0
+    while (i < SYSCALL_FD_LIMIT) {
+        entry: int = syscall_fd_entry(slot, i)
+        if (__peek(entry) != pid or __peek(entry + 4) == 0) {
+            __poke(entry, pid)
+            __poke(entry + 4, 1)
+            __poke(entry + 8, flags)
+            __poke(entry + 12, offset)
+            j: int = 0
+            while (j < 32) {
+                __pokeb(entry + 16 + j, __peekb(path + j))
+                j += 1
+            }
+            kfree(path)
+            return SYSCALL_FD_FIRST + i
+        }
+        i += 1
+    }
+    kfree(path)
+    return -1
+}
+
+func syscall_fd_close(fd: int) -> int {
+    entry: int = syscall_fd_validate(fd, false)
+    if (entry == 0) {
+        # A write-only descriptor is still closable.
+        entry = syscall_fd_validate(fd, true)
+    }
+    if (entry == 0) { return -1 }
+    __poke(entry + 4, 0)
+    __poke(entry + 8, 0)
+    __poke(entry + 12, 0)
+    return 0
+}
+
+func syscall_fd_read(fd: int, user_buffer: int, count: int) -> int {
+    entry: int = syscall_fd_validate(fd, false)
+    if (entry == 0 or count < 0 or count > 4096 or
+        not syscall_fd_user_range(user_buffer, count, true)) { return -1 }
+    if (count == 0) { return 0 }
+    path: int = entry + 16
+    offset: int = __peek(entry + 12)
+    buffer: int = kmalloc(count)
+    if (buffer == 0) { return -1 }
+    read_count: int = fs_read_range(path, buffer, offset, count)
+    if (read_count < 0) {
+        kfree(buffer)
+        return -1
+    }
+    if (read_count > 0 and not syscall_fd_copy_to_user(user_buffer, buffer, read_count)) {
+        kfree(buffer)
+        return -1
+    }
+    kfree(buffer)
+    __poke(entry + 12, offset + read_count)
+    return read_count
+}
+
+func syscall_fd_write(fd: int, user_buffer: int, count: int) -> int {
+    entry: int = syscall_fd_validate(fd, true)
+    if (entry == 0 or count < 0 or count > 4096 or
+        not syscall_fd_user_range(user_buffer, count, false)) { return -1 }
+    if (count == 0) { return 0 }
+    path: int = entry + 16
+    offset: int = __peek(entry + 12)
+    if ((__peek(entry + 8) & SYSCALL_FD_APPEND) != 0) {
+        g_fs_io_error = false
+        if (not fs_find(path) or g_fs_io_error or g_fs_found_is_dir) { return -1 }
+        offset = g_fs_found_size
+    }
+    buffer: int = kmalloc(count)
+    if (buffer == 0) { return -1 }
+    if (not syscall_fd_copy_from_user(buffer, user_buffer, count)) {
+        kfree(buffer)
+        return -1
+    }
+    written: int = fs_write_range(path, buffer, offset, count)
+    kfree(buffer)
+    if (written < 0) { return -1 }
+    __poke(entry + 12, offset + written)
+    return written
+}
+
+func syscall_fd_seek(fd: int, offset: int, whence: int) -> int {
+    entry: int = syscall_fd_validate(fd, false)
+    if (entry == 0) { entry = syscall_fd_validate(fd, true) }
+    if (entry == 0 or whence < 0 or whence > 2 or offset < -0x7FFFFE00 or
+        offset > 0x7FFFFE00) { return -1 }
+    base: int = 0
+    if (whence == 1) { base = __peek(entry + 12) }
+    elif (whence == 2) {
+        path: int = entry + 16
+        g_fs_io_error = false
+        if (not fs_find(path) or g_fs_io_error or g_fs_found_is_dir) { return -1 }
+        base = g_fs_found_size
+    }
+    if (offset < 0 and -offset > base) { return -1 }
+    if (offset > 0x7FFFFE00 - base) { return -1 }
+    target: int = base + offset
+    __poke(entry + 12, target)
+    return target
+}
+
+func syscall_fd_stat(fd: int, user_info: int) -> int {
+    entry: int = syscall_fd_validate(fd, false)
+    if (entry == 0) { entry = syscall_fd_validate(fd, true) }
+    if (entry == 0 or not syscall_fd_user_range(user_info, 16, true)) { return -1 }
+    path: int = entry + 16
+    g_fs_io_error = false
+    if (not fs_find(path) or g_fs_io_error or g_fs_found_is_dir) { return -1 }
+    info: int = kmalloc(16)
+    if (info == 0) { return -1 }
+    __poke(info, g_fs_found_size)
+    __poke(info + 4, 1) # regular file
+    __poke(info + 8, __peek(entry + 12))
+    __poke(info + 12, __peek(entry + 8))
+    copied: bool = syscall_fd_copy_to_user(user_info, info, 16)
+    kfree(info)
+    if (not copied) { return -1 }
+    return 0
+}
+
+func syscall_fd_close_process(pid: int) -> void {
+    if (pid <= 0 or g_syscall_fd_table == 0) { return }
+    slot: int = 0
+    while (slot < 32) {
+        i: int = 0
+        while (i < SYSCALL_FD_LIMIT) {
+            entry: int = syscall_fd_entry(slot, i)
+            if (__peek(entry) == pid) {
+                __poke(entry + 4, 0)
+                __poke(entry + 8, 0)
+                __poke(entry + 12, 0)
+            }
+            i += 1
+        }
+        slot += 1
+    }
+}

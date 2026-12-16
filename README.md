@@ -71,7 +71,7 @@ sudo apt install build-essential grub-pc-bin grub-common xorriso mtools qemu-sys
   `dhcp` command retries if the boot request fails.
 - ATA PIO reads and writes, plus MerlinFS with path-based directories and files.
 - A DPL-3 `int 0x80` gate for kernel services. The shell runs in ring 3;
-  its drivers and filesystem operations run in ring 0 through 42 syscalls.
+  its drivers and filesystem operations run in ring 0 through 49 syscalls.
 - A round-robin, 32-slot process scheduler with timer preemption, sleep, wait,
   kill, blocking input, per-process page directories, guarded kernel stacks,
   per-process heaps, and process-local dynamic libraries.
@@ -349,7 +349,7 @@ example still demonstrates explicit `merlin_dlopen`/`merlin_dlsym` calls with
 
 ### Ring-3 syscall interface
 
-The shell and user programs invoke these 42 kernel calls through `int 0x80`:
+The shell and user programs invoke these 49 kernel calls through `int 0x80`:
 
 | Number | Name | Purpose |
 |---:|---|---|
@@ -395,6 +395,22 @@ The shell and user programs invoke these 42 kernel calls through `int 0x80`:
 | 40 | `net_ping` | Send an IPv4 ICMP echo request |
 | 41 | `gui` | Query display info and draw validated GUI primitives |
 | 42 | `fs_enum` | Return structured directory entries for GUI applications |
+| 43 | `clock_info` | Return the RTC day count and seconds within the day |
+| 44 | `fd_open` | Open a regular file with read/write/create/truncate/append flags |
+| 45 | `fd_close` | Close a process-local file descriptor |
+| 46 | `fd_read` | Read up to 4 KiB at the descriptor's current offset |
+| 47 | `fd_write` | Write up to 4 KiB at the descriptor's current offset |
+| 48 | `fd_seek` | Move the descriptor offset relative to start/current/end |
+| 49 | `fd_stat` | Return file size, type, offset and open flags for a descriptor |
+
+The descriptor SDK is `merlin_fd_open/close/read/write/seek/stat` in
+`programs/merlin.h`; descriptors 3–18 are private to each process and are
+closed automatically when that process exits. Reads and writes use raw byte
+buffers, unlike the older Falcon-array `fs_read`/`fs_write` interface. Each
+descriptor transfer is capped at 4 KiB. `programs/fd_demo.c` demonstrates
+create, write, seek, read, stat and close; `make all` builds it as
+`programs/fd_demo.xf`. Run `make install-fd-demo` to add it to the existing
+disk image without formatting the image.
 
 ## Persistent disk image
 

@@ -1023,6 +1023,45 @@ static int merlin_pack_path(merlin_falcon_name *name, const char *path)
     return merlin_make_name(name, path);
 }
 
+int merlin_fd_open(const char *path, int flags)
+{
+    merlin_falcon_name name;
+    int length = merlin_pack_path(&name, path);
+    if (length < 0) { return -1; }
+    return merlin_syscall4(44, (int)&name, length, flags, 0);
+}
+
+int merlin_fd_close(int fd)
+{
+    return merlin_syscall4(45, fd, 0, 0, 0);
+}
+
+int merlin_fd_read(int fd, void *buffer, unsigned int count)
+{
+    if ((buffer == 0 && count != 0) || count > 4096u) { return -1; }
+    return merlin_syscall4(46, fd, (int)buffer, (int)count, 0);
+}
+
+int merlin_fd_write(int fd, const void *buffer, unsigned int count)
+{
+    if ((buffer == 0 && count != 0) || count > 4096u) { return -1; }
+    return merlin_syscall4(47, fd, (int)buffer, (int)count, 0);
+}
+
+int merlin_fd_seek(int fd, int offset, int whence)
+{
+    if (whence < MERLIN_SEEK_SET || whence > MERLIN_SEEK_END) {
+        return -1;
+    }
+    return merlin_syscall4(48, fd, offset, whence, 0);
+}
+
+int merlin_fd_stat(int fd, merlin_fd_info *info)
+{
+    if (info == 0) { return -1; }
+    return merlin_syscall4(49, fd, (int)info, 0, 0);
+}
+
 int merlin_fs_list(const char *path, merlin_file_entry *entries,
     unsigned int capacity)
 {

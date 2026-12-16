@@ -16,6 +16,7 @@ import "pci"
 import "net"
 import "shell"
 import "rtc"
+import "syscall_fd"
 
 extern func merlin_poweroff() -> void
 
@@ -1570,6 +1571,13 @@ func syscall_dispatch(num: int, arg1: int, arg2: int, arg3: int, arg4: int, fram
     const SYS_GUI: int = 41
     const SYS_FS_ENUM: int = 42
     const SYS_CLOCK_INFO: int = 43
+    # Appended descriptor calls. IDs 1..43 retain their current values.
+    const SYS_FD_OPEN: int = 44
+    const SYS_FD_CLOSE: int = 45
+    const SYS_FD_READ: int = 46
+    const SYS_FD_WRITE: int = 47
+    const SYS_FD_SEEK: int = 48
+    const SYS_FD_STAT: int = 49
 
     if (num == SYS_EXIT) {
         task_exit_current(arg1 & 255)
@@ -1578,7 +1586,8 @@ func syscall_dispatch(num: int, arg1: int, arg2: int, arg3: int, arg4: int, fram
 
     if (num >= SYS_FS_LIST and num <= SYS_MV or num == SYS_EXEC or
         num == SYS_DLOPEN or num == SYS_SPAWN or num == SYS_FS_STATS or
-        num == SYS_FS_DU or num == SYS_FS_TYPE or num == SYS_FS_ENUM) {
+        num == SYS_FS_DU or num == SYS_FS_TYPE or num == SYS_FS_ENUM or
+        (num >= SYS_FD_OPEN and num <= SYS_FD_STAT)) {
         syscall_fs_enter()
     }
 
@@ -1714,6 +1723,18 @@ func syscall_dispatch(num: int, arg1: int, arg2: int, arg3: int, arg4: int, fram
         result = syscall_gui_request(arg1)
     } elif (num == SYS_FS_ENUM) {
         result = syscall_filesystem_entries(arg1, arg2, arg3, arg4)
+    } elif (num == SYS_FD_OPEN) {
+        result = syscall_fd_open(arg1, arg2, arg3)
+    } elif (num == SYS_FD_CLOSE) {
+        result = syscall_fd_close(arg1)
+    } elif (num == SYS_FD_READ) {
+        result = syscall_fd_read(arg1, arg2, arg3)
+    } elif (num == SYS_FD_WRITE) {
+        result = syscall_fd_write(arg1, arg2, arg3)
+    } elif (num == SYS_FD_SEEK) {
+        result = syscall_fd_seek(arg1, arg2, arg3)
+    } elif (num == SYS_FD_STAT) {
+        result = syscall_fd_stat(arg1, arg2)
     }
     task_syscall_exit()
     return result

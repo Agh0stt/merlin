@@ -17,6 +17,7 @@ extern func enter_user_mode(entry: int, stack: int) -> void
 extern func get_user_shell_blob_info() -> void
 extern func task_idle_halt() -> void
 extern func graphics_window_destroy_for_pid(pid: int) -> void
+extern func syscall_fd_close_process(pid: int) -> void
 
 g_task_table: int = 0
 g_task_current: int = 0
@@ -767,6 +768,7 @@ func task_exit_current(code: int) -> void {
     pid: int = task_get(slot, g_task_off_pid)
     parent: int = task_get(slot, g_task_off_parent)
     graphics_window_destroy_for_pid(pid)
+    syscall_fd_close_process(pid)
     task_set(slot, g_task_off_exit, code & 255)
     task_set(slot, g_task_off_state, 6) # ZOMBIE
     task_set(slot, g_task_off_resources_released, 0)
@@ -870,6 +872,7 @@ func task_terminate_process(pid: int, exit_code: int) -> int {
     slot: int = task_pid_slot(pid)
     if (slot < 1) { return -1 }
     if (task_get(slot, g_task_off_state) == 6) { return 0 }
+    syscall_fd_close_process(pid)
     task_set(slot, g_task_off_exit, exit_code & 255)
     task_set(slot, g_task_off_state, 6)
     graphics_window_destroy_for_pid(pid)

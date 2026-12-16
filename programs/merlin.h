@@ -347,6 +347,32 @@ int merlin_fs_copy(const char *source, const char *destination);
 int merlin_fs_move(const char *source, const char *destination);
 int merlin_fs_type(const char *path);
 
+/* Additive descriptor API (syscall IDs 44-49). Descriptors are per-process,
+   limited to 16 open files per process, and currently identify regular files.
+   Open flags are a bitmask; READ or WRITE is required. CREATE, TRUNC and APPEND
+   each require WRITE. Calls return byte counts/offsets, 0 on close/stat success,
+   and a negative value on error. */
+#define MERLIN_FD_READ   1
+#define MERLIN_FD_WRITE  2
+#define MERLIN_FD_CREATE 4
+#define MERLIN_FD_TRUNC  8
+#define MERLIN_FD_APPEND 16
+#define MERLIN_SEEK_SET  0
+#define MERLIN_SEEK_CUR  1
+#define MERLIN_SEEK_END  2
+typedef struct merlin_fd_info {
+    unsigned int size_bytes;
+    unsigned int type;       /* 1 = regular file */
+    unsigned int offset;
+    unsigned int open_flags;
+} merlin_fd_info;
+int merlin_fd_open(const char *path, int flags);
+int merlin_fd_close(int fd);
+int merlin_fd_read(int fd, void *buffer, unsigned int count);
+int merlin_fd_write(int fd, const void *buffer, unsigned int count);
+int merlin_fd_seek(int fd, int offset, int whence);
+int merlin_fd_stat(int fd, merlin_fd_info *info);
+
 /* Process info returns 1 for a live slot, 0 for an empty slot, negative on error. */
 int merlin_process_info(int slot, merlin_process_snapshot *snapshot);
 int merlin_process_kill(int pid);

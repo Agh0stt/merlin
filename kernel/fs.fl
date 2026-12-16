@@ -1161,6 +1161,190 @@ func fs_read(name: int, buf: int, max_size: int) -> int {
     return n
 }
 
+# Additive offset-based read for descriptor syscalls. It reads only the
+# requested sector span, so applications do not need a buffer the size of the
+# entire file. Returns 0 at or beyond EOF and -1 on invalid paths or I/O error.
+func fs_read_range(name: int, buf: int, offset: int, count: int) -> int {
+    g_fs_io_error = false
+    if (buf == 0 or offset < 0 or count < 0 or count > 0x7FFFFE00 or
+        not fs_ensure_mounted()) { return -1 }
+    if (not fs_find(name) or g_fs_io_error or g_fs_found_is_dir) { return -1 }
+    if (offset >= g_fs_found_size or count == 0) { return 0 }
+    available: int = g_fs_found_size - offset
+    length: int = count
+    if (length > available) { length = available }
+    position: int = offset
+    copied: int = 0
+    while (copied < length) {
+        sector_index: int = position / 512
+        sector_offset: int = position % 512
+        ata_read_sector(g_fs_found_start_sector + sector_index, g_fs_sector_buf)
+        if (g_ata_status == 0) {
+            g_fs_io_error = true
+            return -1
+        }
+        chunk: int = 512 - sector_offset
+        if (chunk > length - copied) { chunk = length - copied }
+        i: int = 0
+        while (i < chunk) {
+            __pokeb(buf + copied + i, __peekb(g_fs_sector_buf + sector_offset + i))
+            i += 1
+        }
+        copied += chunk
+        position += chunk
+    }
+    return copied
+}
+
+# Additive offset-based write. It preserves existing bytes, zero-fills holes,
+# grows allocation transactionally before publishing the larger file size,
+# and never reads or allocates the whole file in RAM.
+func fs_write_range(name: int, buf: int, offset: int, count: int) -> int {
+    g_fs_io_error = false
+    if ((buf == 0 and count != 0) or offset < 0 or count < 0 or
+        count > 4096 or offset > 0x7FFFFE00 - count or
+        not fs_ensure_mounted()) { return -1 }
+    if (not fs_find(name) or g_fs_io_error or g_fs_found_is_dir) { return -1 }
+    if (count == 0) { return 0 }
+
+    old_size: int = g_fs_found_size
+    old_start: int = g_fs_found_start_sector
+    old_alloc: int = g_fs_found_alloc_sectors
+    end_offset: int = offset + count
+    new_size: int = old_size
+    if (end_offset > new_size) { new_size = end_offset }
+    required: int = (new_size + 511) / 512
+    if (required == 0) { required = 1 }
+    target_start: int = old_start
+    reserved_start: int = -1
+    reserved_count: int = 0
+    relocated: bool = false
+
+    if (required > old_alloc) {
+        extra: int = required - old_alloc
+        adjacent: bool = false
+        if (old_start + old_alloc <= g_fs_bitmap_start) {
+            adjacent = fs_bitmap_range_matches(old_start + old_alloc, extra, false)
+        }
+        if (g_fs_io_error) { return -1 }
+        if (adjacent) {
+            reserved_start = old_start + old_alloc
+            reserved_count = extra
+            if (not fs_bitmap_change_range(reserved_start, reserved_count, true)) {
+                return -1
+            }
+        } else {
+            target_start = fs_bitmap_allocate(required)
+            if (target_start < 0) { return -1 }
+            reserved_start = target_start
+            reserved_count = required
+            relocated = true
+        }
+    }
+
+    if (relocated) {
+        old_data_sectors: int = (old_size + 511) / 512
+        s: int = 0
+        while (s < old_data_sectors) {
+            ata_read_sector(old_start + s, g_fs_sector_buf)
+            if (g_ata_status == 0) {
+                g_fs_io_error = true
+                fs_bitmap_change_range(reserved_start, reserved_count, false)
+                return -1
+            }
+            ata_write_sector(target_start + s, g_fs_sector_buf)
+            if (g_ata_status == 0) {
+                g_fs_io_error = true
+                fs_bitmap_change_range(reserved_start, reserved_count, false)
+                return -1
+            }
+            s += 1
+        }
+    }
+
+    first_sector: int = offset / 512
+    old_content_sectors: int = (old_size + 511) / 512
+    if (old_size < offset and old_size / 512 < first_sector) {
+        first_sector = old_size / 512
+    }
+    last_sector: int = (end_offset - 1) / 512
+    sector_index: int = first_sector
+    while (sector_index <= last_sector) {
+        sector_byte: int = 0
+        if (sector_index < old_content_sectors) {
+            ata_read_sector(target_start + sector_index, g_fs_sector_buf)
+            if (g_ata_status == 0) {
+                g_fs_io_error = true
+                if (reserved_count > 0) {
+                    fs_bitmap_change_range(reserved_start, reserved_count, false)
+                }
+                return -1
+            }
+        } else {
+            sector_byte = 0
+            while (sector_byte < 512) {
+                __pokeb(g_fs_sector_buf + sector_byte, 0)
+                sector_byte += 1
+            }
+        }
+        sector_base: int = sector_index * 512
+        sector_byte = 0
+        while (sector_byte < 512) {
+            absolute: int = sector_base + sector_byte
+            if (absolute >= offset and absolute < end_offset) {
+                __pokeb(g_fs_sector_buf + sector_byte, __peekb(buf + absolute - offset))
+            } elif (absolute >= old_size and absolute < offset) {
+                __pokeb(g_fs_sector_buf + sector_byte, 0)
+            }
+            sector_byte += 1
+        }
+        ata_write_sector(target_start + sector_index, g_fs_sector_buf)
+        if (g_ata_status == 0) {
+            g_fs_io_error = true
+            if (reserved_count > 0) {
+                fs_bitmap_change_range(reserved_start, reserved_count, false)
+            }
+            return -1
+        }
+        sector_index += 1
+    }
+
+    if (new_size != old_size or relocated) {
+        table_sector: int = 1 + g_fs_found_slot / 8
+        ata_read_sector(table_sector, g_fs_table_buf)
+        if (g_ata_status == 0) {
+            g_fs_io_error = true
+            if (reserved_count > 0) {
+                fs_bitmap_change_range(reserved_start, reserved_count, false)
+            }
+            return -1
+        }
+        entry: int = g_fs_table_buf + (g_fs_found_slot % 8) * 64
+        __poke(entry + 32, target_start)
+        __poke(entry + 36, new_size)
+        __poke(entry + 44, required)
+        ata_write_sector(table_sector, g_fs_table_buf)
+        if (g_ata_status == 0) {
+            g_fs_io_error = true
+            if (reserved_count > 0) {
+                fs_bitmap_change_range(reserved_start, reserved_count, false)
+            }
+            return -1
+        }
+        if (relocated) {
+            fs_bitmap_change_range(old_start, old_alloc, false)
+        }
+        g_fs_found_start_sector = target_start
+        g_fs_found_size = new_size
+        g_fs_found_alloc_sectors = required
+        g_fs_next_data_sector = target_start + required
+        if (g_fs_next_data_sector >= g_fs_bitmap_start) {
+            g_fs_next_data_sector = FS_DATA_START
+        }
+    }
+    return count
+}
+
 func fs_entry_is_below_directory(entry_addr: int, directory: int) -> bool {
     name_len: int = 0
     while (name_len < 32 and __peekb(entry_addr + name_len) != 0) {
