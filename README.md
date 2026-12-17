@@ -164,14 +164,13 @@ their own. `make programs/hello_c.xf` links the objects into a program image
 and packages it as `.xf`. The startup code runs init functions, calls C's
 `main`, runs fini functions, and passes `main`'s return value to the shell.
 
-The starter C library provides `memcpy`, `memmove`, `memset`, `memcmp`,
-`strlen`, `strcmp`, `strcpy`, `strncpy`, `malloc`, `calloc`, `free`, `getchar`,
-`putchar`, `puts`, `printf`, and `merlin_write`. `getchar` reads buffered
-keyboard lines; `printf` supports `%s`, `%c`, `%d`, `%u`, `%x`, and `%%`. It is
-still a small freestanding subset, without file streams, `scanf`, or floating
-point formatting. To run the sample, shut QEMU down, run `make install-hello-c`,
-boot again, then enter `./hello_c.xf`. Use `retcode` to display its return
-status.
+The C runtime provides memory and string routines, allocation, keyboard and
+console I/O, `FILE` streams, formatted input/output, and the Merlin SDK. The
+formatted input family now includes `scanf`, `fscanf`, `sscanf` and their
+`va_list` variants. Floating-point input is supported; floating-point output
+formatting is still unavailable. To run the C sample, shut QEMU down, run
+`make install-hello-c`, boot again, then enter `./hello_c.xf`. Use `retcode` to
+display its return status.
 
 `programs/merlin.h` is the public C SDK. The framebuffer functions
 `merlin_gui_get_info`, `merlin_gui_fill_rect`, `merlin_gui_draw_line`,
@@ -323,9 +322,26 @@ the Merlin-specific declarations in `programs/merlin.h`. `programs/stdio.h`,
 `programs/stdlib.h`, `programs/string.h`, `programs/ctype.h`, and
 `programs/errno.h` provide familiar headers. The additions include `FILE`
 streams for regular MerlinFS files and console streams, formatted output
-(`snprintf`, `fprintf` and their `va_list` forms), file read/write/seek,
-character classification, string search/tokenization, numeric conversions,
+(`snprintf`, `fprintf` and their `va_list` forms), formatted input (`scanf`,
+`fscanf`, `sscanf` and their `va_list` forms), file read/write/seek, character
+classification, string search/tokenization, numeric conversions,
 sorting/searching, random numbers, and the existing heap routines.
+
+The scanner supports assignment suppression and field widths; integer bases,
+signs and the `hh`, `h`, `l`, `ll`, `j`, `z`, and `t` length modifiers; decimal
+and hexadecimal floating input; byte strings, characters, scansets and `%n`;
+and the standard whitespace, literal-match, and assignment-count behavior.
+Wide-character scans accept the current byte stream as individual code points;
+Merlin does not yet provide locale-dependent multibyte conversion.
+
+```c
+char name[32];
+int age;
+
+if (scanf("%31s %d", name, &age) == 2) {
+    printf("Hello %s, age %d\n", name, age);
+}
+```
 
 Streams are unbuffered; `setvbuf` accepts `_IONBF` and reports unsupported
 buffering modes. File paths follow MerlinFS limits (31 bytes), and each file

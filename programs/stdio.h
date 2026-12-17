@@ -21,13 +21,19 @@ extern FILE *stderr;
 
 int printf(const char *format, ...);
 int vprintf(const char *format, va_list args);
+int scanf(const char *format, ...);
+int vscanf(const char *format, va_list args);
 int fprintf(FILE *stream, const char *format, ...);
 int vfprintf(FILE *stream, const char *format, va_list args);
+int fscanf(FILE *stream, const char *format, ...);
+int vfscanf(FILE *stream, const char *format, va_list args);
 int sprintf(char *destination, const char *format, ...);
 int snprintf(char *destination, size_t capacity, const char *format, ...);
 int vsprintf(char *destination, const char *format, va_list args);
 int vsnprintf(char *destination, size_t capacity, const char *format,
     va_list args);
+int sscanf(const char *input, const char *format, ...);
+int vsscanf(const char *input, const char *format, va_list args);
 int puts(const char *text);
 int putchar(int ch);
 int getchar(void);

@@ -10,6 +10,7 @@
 #define MERLIN_FILE_STDIN 8u
 #define MERLIN_FILE_STDOUT 16u
 #define MERLIN_FILE_STDERR 32u
+#define MERLIN_FILE_PUSHBACK_MAX 8u
 
 struct MerlinFILE {
     int descriptor;
@@ -17,11 +18,13 @@ struct MerlinFILE {
     int error;
     int eof;
     int pushed_character;
+    unsigned char pushback[MERLIN_FILE_PUSHBACK_MAX];
+    unsigned int pushback_count;
 };
 
-static FILE merlin_stdin_stream = { 0, MERLIN_FILE_READ | MERLIN_FILE_STDIN, 0, 0, -1 };
-static FILE merlin_stdout_stream = { 1, MERLIN_FILE_WRITE | MERLIN_FILE_STDOUT, 0, 0, -1 };
-static FILE merlin_stderr_stream = { 2, MERLIN_FILE_WRITE | MERLIN_FILE_STDERR, 0, 0, -1 };
+static FILE merlin_stdin_stream = { 0, MERLIN_FILE_READ | MERLIN_FILE_STDIN, 0, 0, -1, { 0 }, 0 };
+static FILE merlin_stdout_stream = { 1, MERLIN_FILE_WRITE | MERLIN_FILE_STDOUT, 0, 0, -1, { 0 }, 0 };
+static FILE merlin_stderr_stream = { 2, MERLIN_FILE_WRITE | MERLIN_FILE_STDERR, 0, 0, -1, { 0 }, 0 };
 
 FILE *stdin = &merlin_stdin_stream;
 FILE *stdout = &merlin_stdout_stream;
@@ -105,6 +108,7 @@ FILE *fopen(const char *path, const char *mode)
     stream->error = 0;
     stream->eof = 0;
     stream->pushed_character = -1;
+    stream->pushback_count = 0;
     return stream;
 }
 
@@ -126,6 +130,7 @@ FILE *freopen(const char *path, const char *mode, FILE *stream)
     stream->error = 0;
     stream->eof = 0;
     stream->pushed_character = -1;
+    stream->pushback_count = 0;
     fd = merlin_fd_open(path, open_flags);
     if (fd < 0) {
         errno = EIO;
@@ -167,6 +172,10 @@ static int merlin_stream_read(FILE *stream, unsigned char *byte)
         if (stream != 0) { stream->error = 1; }
         errno = EBADF;
         return EOF;
+    }
+    if (stream->pushback_count != 0) {
+        *byte = stream->pushback[--stream->pushback_count];
+        return 1;
     }
     if (stream->pushed_character >= 0) {
         *byte = (unsigned char)stream->pushed_character;
@@ -250,8 +259,11 @@ size_t fread(void *buffer, size_t size, size_t count, FILE *stream)
         unsigned int chunk = (unsigned int)(total - done);
         int result;
         if (chunk > 4096u) { chunk = 4096u; }
-        if ((stream->flags & MERLIN_FILE_STDIN) != 0 ||
-            stream->pushed_character >= 0) {
+        if (stream->pushback_count != 0 || stream->pushed_character >= 0) {
+            int byte_result = merlin_stream_read(stream, bytes + done);
+            if (byte_result <= 0) { break; }
+            done++;
+        } else if ((stream->flags & MERLIN_FILE_STDIN) != 0) {
             unsigned int i;
             for (i = 0; i < chunk; i++) {
                 int byte_result = merlin_stream_read(stream, bytes + done + i);
@@ -296,14 +308,24 @@ size_t fwrite(const void *buffer, size_t size, size_t count, FILE *stream)
 int fseek(FILE *stream, long offset, int origin)
 {
     int result;
+    long long actual_offset = (long long)offset;
     if (!merlin_stream_valid(stream) ||
         (stream->flags & MERLIN_FILE_OWNED) == 0 || origin < SEEK_SET ||
-        origin > SEEK_END || offset < -0x7ffffe00L || offset > 0x7ffffe00L) {
+        origin > SEEK_END) {
         if (stream != 0) { stream->error = 1; }
         errno = EINVAL;
         return -1;
     }
-    result = merlin_fd_seek(stream->descriptor, (int)offset, origin);
+    if (origin == SEEK_CUR) {
+        actual_offset -= (long long)stream->pushback_count +
+            (stream->pushed_character >= 0 ? 1ll : 0ll);
+    }
+    if (actual_offset < -0x7ffffe00ll || actual_offset > 0x7ffffe00ll) {
+        stream->error = 1;
+        errno = EINVAL;
+        return -1;
+    }
+    result = merlin_fd_seek(stream->descriptor, (int)actual_offset, origin);
     if (result < 0) {
         stream->error = 1;
         errno = ESPIPE;
@@ -311,6 +333,7 @@ int fseek(FILE *stream, long offset, int origin)
     }
     stream->eof = 0;
     stream->pushed_character = -1;
+    stream->pushback_count = 0;
     return 0;
 }
 
@@ -328,7 +351,8 @@ long ftell(FILE *stream)
         errno = ESPIPE;
         return -1L;
     }
-    return (long)result;
+    return (long)result - (long)stream->pushback_count -
+        (stream->pushed_character >= 0 ? 1L : 0L);
 }
 
 void rewind(FILE *stream)
@@ -402,10 +426,10 @@ int ungetc(int character, FILE *stream)
 {
     if (character == EOF || !merlin_stream_valid(stream) ||
         (stream->flags & MERLIN_FILE_READ) == 0 ||
-        stream->pushed_character >= 0) {
+        stream->pushback_count >= MERLIN_FILE_PUSHBACK_MAX) {
         return EOF;
     }
-    stream->pushed_character = (unsigned char)character;
+    stream->pushback[stream->pushback_count++] = (unsigned char)character;
     stream->eof = 0;
     return (unsigned char)character;
 }
