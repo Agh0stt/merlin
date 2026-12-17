@@ -316,14 +316,31 @@ opens the menu from the keyboard, with arrows and Enter for menu navigation;
 standard `ar` container format; `.lib` is linked into programs, while `.ar`
 can bundle object files without linking them.
 
-`programs/libc.dl` is a Merlin `MDL1` dynamic library that exports `printf`,
-`puts`, `putchar`, and common memory/string functions. `hello_auto.c` imports
-six of those functions and calls them through linker-filled slots. The kernel
-loads `libc.dl` and fills every function slot before the program starts. On a
-new disk, shut QEMU down and run `make install-libc install-hello-auto`. If
-those files are already installed, run `make replace-libc replace-hello-auto`
-to update just those two entries while keeping the MerlinFS format and other
-files intact. Boot again, run `./hello_auto.xf`, then `retcode`.
+The C runtime is being extended as an additive standard C subset alongside
+the Merlin-specific declarations in `programs/merlin.h`. `programs/stdio.h`,
+`programs/stdlib.h`, `programs/string.h`, `programs/ctype.h`, and
+`programs/errno.h` provide familiar headers. The additions include `FILE`
+streams for regular MerlinFS files and console streams, formatted output
+(`snprintf`, `fprintf` and their `va_list` forms), file read/write/seek,
+character classification, string search/tokenization, numeric conversions,
+sorting/searching, random numbers, and the existing heap routines.
+
+Streams are unbuffered; `setvbuf` accepts `_IONBF` and reports unsupported
+buffering modes. File paths follow MerlinFS limits (31 bytes), and each file
+operation is split into the kernel's 4096-byte I/O requests. Floating-point
+format specifiers in the new formatter return `-1` with `errno` set to
+`ENOSYS`. This is a practical C library subset, not a claim of complete ISO C
+conformance.
+
+Both `programs/libmerlin.lib` and `programs/libc.dl` include these routines.
+The `.dl` exports let dynamically linked programs use the functions too;
+`errno` is exposed through `__errno_location()` so it works with Merlin's
+dynamic export format. `hello_auto.c` remains the small linker-resolved import
+example. On a new disk, shut QEMU down and run
+`make install-libc install-hello-auto`. If those files are already installed,
+run `make replace-libc replace-hello-auto` to update those entries while
+keeping the MerlinFS format and other files intact. Boot again, run
+`./hello_auto.xf`, then `retcode`.
 
 ### Falcon programs
 
@@ -480,10 +497,15 @@ programs/lodepng.c      Upstream LodePNG decoder source
 programs/LODEPNG-LICENSE.txt  LodePNG license
 programs/hello_dl.c     C program that loads a `.dl` module at runtime
 programs/hello_auto.c   C program with a linker-resolved `printf` import
+programs/cstd.c         Character, string, conversion, sorting, and format routines
+programs/stdio.c        Unbuffered console and MerlinFS `FILE` streams
 programs/hello_falcon.fl Falcon sample compiled into a MerlinOS `.xf`
 programs/merlin_std.fl  Falcon output helpers backed by `libc.dl`
 programs/stdio.h        Declarations for the dynamic stdio functions
 programs/string.h       Declarations for the dynamic memory/string functions
+programs/stdlib.h       Allocation, conversion, random, and search declarations
+programs/ctype.h        ASCII character classification declarations
+programs/errno.h        Merlin C runtime error values and accessor
 programs/import_stubs.s Link-time slots patched by the `.xf` loader
 programs/crt*.s         C startup and init/fini array support
 programs/libc.c         Freestanding memory, string, heap, and console routines

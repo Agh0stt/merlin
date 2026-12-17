@@ -1,4 +1,5 @@
 #include "merlin.h"
+#include "stdio.h"
 
 #define MERLIN_HEAP_BYTES 65536u
 #define MERLIN_LINE_CAP 128u
@@ -430,12 +431,33 @@ static int merlin_print_unsigned(unsigned int value, unsigned int base)
     return (int)written;
 }
 
+static int merlin_printf_needs_extended_format(const char *format)
+{
+    while (*format != '\0') {
+        if (*format++ != '%') { continue; }
+        if (*format == '\0') { return 0; }
+        if (*format != '%' && *format != 'c' && *format != 's' &&
+            *format != 'd' && *format != 'u' && *format != 'x') {
+            return 1;
+        }
+        format++;
+    }
+    return 0;
+}
+
 int printf(const char *format, ...)
 {
     __builtin_va_list args;
     unsigned int written = 0;
     if (format == 0) {
         return -1;
+    }
+    if (merlin_printf_needs_extended_format(format)) {
+        int formatted;
+        __builtin_va_start(args, format);
+        formatted = vprintf(format, args);
+        __builtin_va_end(args);
+        return formatted;
     }
     __builtin_va_start(args, format);
     while (*format != '\0') {
