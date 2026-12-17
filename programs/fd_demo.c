@@ -33,7 +33,7 @@ int main(void)
         return 4;
     }
     readback[result] = '\0';
-    printf("Read %d bytes: %s", result, readback);
+    printf("Read %d bytes: %s\n", result, readback);
     if (merlin_fd_stat(fd, &info) == 0) {
         printf("File size: %u bytes; current offset: %u\n",
             info.size_bytes, info.offset);

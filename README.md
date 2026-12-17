@@ -402,6 +402,7 @@ The shell and user programs invoke these 49 kernel calls through `int 0x80`:
 | 47 | `fd_write` | Write up to 4 KiB at the descriptor's current offset |
 | 48 | `fd_seek` | Move the descriptor offset relative to start/current/end |
 | 49 | `fd_stat` | Return file size, type, offset and open flags for a descriptor |
+| 50 | `fd_open_cstr` | Open using a validated NUL-terminated C path |
 
 The descriptor SDK is `merlin_fd_open/close/read/write/seek/stat` in
 `programs/merlin.h`; descriptors 3–18 are private to each process and are
@@ -410,7 +411,9 @@ buffers, unlike the older Falcon-array `fs_read`/`fs_write` interface. Each
 descriptor transfer is capped at 4 KiB. `programs/fd_demo.c` demonstrates
 create, write, seek, read, stat and close; `make all` builds it as
 `programs/fd_demo.xf`. Run `make install-fd-demo` to add it to the existing
-disk image without formatting the image.
+disk image without formatting the image. Syscall 44 retains the Falcon-array
+path ABI for older programs; the C SDK uses syscall 50 with an ordinary C
+string path.
 
 ## Persistent disk image
 

@@ -21,7 +21,9 @@ const SYSCALL_FD_APPEND: int = 16
 g_syscall_fd_table: int = 0
 
 func syscall_fd_user_range(ptr: int, len: int, write_access: bool) -> bool {
-    if (task_current_pd() <= 0 or ptr <= 0 or len < 0) { return false }
+    # User stack pointers are in 0x80000000..0xBFFFFFFF and appear negative
+    # as signed ints. Let VMM validate the address instead of rejecting them.
+    if (task_current_pd() <= 0 or ptr == 0 or len < 0) { return false }
     return vmm_user_range_valid(task_current_pd(), ptr, len, write_access)
 }
 
@@ -51,14 +53,9 @@ func syscall_fd_copy_to_user(user_dst: int, kernel_src: int, len: int) -> bool {
 
 func syscall_fd_copy_path(user_ptr: int, path_len: int) -> int {
     if (path_len < 1 or path_len > 31 or
-        not syscall_fd_user_range(user_ptr, 8 + path_len * 4, false)) {
-        return 0
-    }
+        not syscall_fd_user_range(user_ptr, 8 + path_len * 4, false)) { return 0 }
     raw: int = kmalloc(path_len + 1)
-    if (raw == 0) {
-        if (raw != 0) { kfree(raw) }
-        return 0
-    }
+    if (raw == 0) { return 0 }
     i: int = 0
     while (i < path_len) {
         c: int = __peek(user_ptr + 8 + i * 4)
@@ -68,6 +65,33 @@ func syscall_fd_copy_path(user_ptr: int, path_len: int) -> int {
         }
         __pokeb(raw + i, c)
         i += 1
+    }
+    __pokeb(raw + path_len, 0)
+    path: int = fs_resolve_path(raw)
+    kfree(raw)
+    return path
+}
+
+# The public C SDK passes a normal NUL-terminated C path. Keep the original
+# Falcon-array path copier for applications using the original syscall ABI.
+func syscall_fd_copy_c_path(user_ptr: int, path_len: int) -> int {
+    if (path_len < 1 or path_len > 31 or
+        not syscall_fd_user_range(user_ptr, path_len + 1, false)) { return 0 }
+    raw: int = kmalloc(path_len + 1)
+    if (raw == 0) { return 0 }
+    i: int = 0
+    while (i < path_len) {
+        c: int = __peekb(user_ptr + i)
+        if (c <= 0 or c > 127) {
+            kfree(raw)
+            return 0
+        }
+        __pokeb(raw + i, c)
+        i += 1
+    }
+    if (__peekb(user_ptr + path_len) != 0) {
+        kfree(raw)
+        return 0
     }
     __pokeb(raw + path_len, 0)
     path: int = fs_resolve_path(raw)
@@ -107,17 +131,31 @@ func syscall_fd_validate(fd: int, write_access: bool) -> int {
     return entry
 }
 
-func syscall_fd_open(path_ptr: int, path_len: int, flags: int) -> int {
+func syscall_fd_flags_valid(flags: int) -> bool {
     const ALLOWED_FLAGS: int = 31
-    if (not syscall_fd_ensure_init() or flags < 0 or
-        (flags & ALLOWED_FLAGS) != flags or (flags & 3) == 0 or
-        ((flags & SYSCALL_FD_TRUNC) != 0 and
-            (flags & SYSCALL_FD_WRITE) == 0) or
-        ((flags & SYSCALL_FD_APPEND) != 0 and
-            (flags & SYSCALL_FD_WRITE) == 0)) { return -1 }
-    path: int = syscall_fd_copy_path(path_ptr, path_len)
-    if (path == 0 or fs_string_equals(path, "/")) {
+    return flags >= 0 and (flags & ALLOWED_FLAGS) == flags and
+        (flags & 3) != 0 and
+        ((flags & SYSCALL_FD_TRUNC) == 0 or
+            (flags & SYSCALL_FD_WRITE) != 0) and
+        ((flags & SYSCALL_FD_APPEND) == 0 or
+            (flags & SYSCALL_FD_WRITE) != 0)
+}
+
+func syscall_fd_open_resolved(path: int, flags: int) -> int {
+    if (path == 0 or not syscall_fd_flags_valid(flags) or
+        not syscall_fd_ensure_init()) {
         if (path != 0) { kfree(path) }
+        return -1
+    }
+    if (fs_string_equals(path, "/")) {
+        kfree(path)
+        return -1
+    }
+    # fd_open can be the first filesystem operation performed by a process.
+    # Mount before fs_find so an existing file is not mistaken for a missing
+    # file just because the lazy filesystem mount has not happened yet.
+    if (not fs_ensure_mounted()) {
+        kfree(path)
         return -1
     }
     g_fs_io_error = false
@@ -171,6 +209,23 @@ func syscall_fd_open(path_ptr: int, path_len: int, flags: int) -> int {
     }
     kfree(path)
     return -1
+}
+
+# Syscall 44 keeps accepting the original Falcon array representation.
+func syscall_fd_open_falcon(path_ptr: int, path_len: int, flags: int) -> int {
+    if (not syscall_fd_flags_valid(flags) or not syscall_fd_ensure_init()) { return -1 }
+    path: int = syscall_fd_copy_path(path_ptr, path_len)
+    if (path == 0) { return -1 }
+    return syscall_fd_open_resolved(path, flags)
+}
+
+# New C-string entry point used by the SDK; this avoids forcing C callers to
+# construct Falcon's array header for ordinary file paths.
+func syscall_fd_open(path_ptr: int, path_len: int, flags: int) -> int {
+    if (not syscall_fd_flags_valid(flags) or not syscall_fd_ensure_init()) { return -1 }
+    path: int = syscall_fd_copy_c_path(path_ptr, path_len)
+    if (path == 0) { return -1 }
+    return syscall_fd_open_resolved(path, flags)
 }
 
 func syscall_fd_close(fd: int) -> int {

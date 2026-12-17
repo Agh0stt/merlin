@@ -837,30 +837,32 @@ func fs_find(name: int) -> bool {
                     g_fs_found_is_dir = true
                     return true
                 }
-            start_sector: int = __peek(entry_addr + 32)
-            size_bytes: int = __peek(entry_addr + 36)
-            if (size_bytes < 0 or size_bytes > 0x7FFFFE00 or start_sector < FS_DATA_START or start_sector >= g_fs_bitmap_start) {
-                g_fs_io_error = true
-                return false
-            }
-            sectors: int = (size_bytes + 511) / 512
-            if (sectors == 0) {
-                sectors = 1
-            }
-            alloc_sectors: int = __peek(entry_addr + 44)
-            if (alloc_sectors == 0) {
-                alloc_sectors = sectors   # compatibility with earlier MerlinFS v1 entries
-            }
-            if (alloc_sectors < sectors or alloc_sectors > g_fs_bitmap_start - start_sector) {
-                g_fs_io_error = true
-                return false
-            }
-            g_fs_found_start_sector = start_sector
-            g_fs_found_size = size_bytes
-            g_fs_found_alloc_sectors = alloc_sectors
-            g_fs_found_slot = slot
-            g_fs_found_is_dir = false
-            return true
+                if (entry_type == 0) {
+                    start_sector: int = __peek(entry_addr + 32)
+                    size_bytes: int = __peek(entry_addr + 36)
+                    if (size_bytes < 0 or size_bytes > 0x7FFFFE00 or start_sector < FS_DATA_START or start_sector >= g_fs_bitmap_start) {
+                        g_fs_io_error = true
+                        return false
+                    }
+                    sectors: int = (size_bytes + 511) / 512
+                    if (sectors == 0) {
+                        sectors = 1
+                    }
+                    alloc_sectors: int = __peek(entry_addr + 44)
+                    if (alloc_sectors == 0) {
+                        alloc_sectors = sectors   # compatibility with earlier MerlinFS v1 entries
+                    }
+                    if (alloc_sectors < sectors or alloc_sectors > g_fs_bitmap_start - start_sector) {
+                        g_fs_io_error = true
+                        return false
+                    }
+                    g_fs_found_start_sector = start_sector
+                    g_fs_found_size = size_bytes
+                    g_fs_found_alloc_sectors = alloc_sectors
+                    g_fs_found_slot = slot
+                    g_fs_found_is_dir = false
+                    return true
+                }
             }
         }
         slot += 1

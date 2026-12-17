@@ -1025,10 +1025,11 @@ static int merlin_pack_path(merlin_falcon_name *name, const char *path)
 
 int merlin_fd_open(const char *path, int flags)
 {
-    merlin_falcon_name name;
-    int length = merlin_pack_path(&name, path);
-    if (length < 0) { return -1; }
-    return merlin_syscall4(44, (int)&name, length, flags, 0);
+    unsigned int length;
+    if (path == 0) { return -1; }
+    length = strlen(path);
+    if (length == 0 || length > 31u) { return -1; }
+    return merlin_syscall4(50, (int)path, (int)length, flags, 0);
 }
 
 int merlin_fd_close(int fd)
