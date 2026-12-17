@@ -15,14 +15,19 @@ CFLAGS     = -m32 -march=i386 -ffreestanding -fno-pic -fno-pie -fno-stack-protec
 DISK_IMAGE ?= merlinos.img
 DISK_SECTORS ?= 131072
 
-.PHONY: all all-iso iso run run-direct run-headless smoke clean falconc disk resize-disk install-all-apps install-hello install-hello-c install-fd-demo install-hello-dl install-hello-auto replace-hello-auto install-hello-falcon replace-hello-falcon install-libhello install-libc replace-libc install-test-programs install-gui-demo install-desktop-apps install-system-apps install-appmanager install-wizard-demo programs/objects programs/libraries
+.PHONY: all all-iso build iso run run-direct run-headless smoke clean falconc disk resize-disk install-all-apps install-hello install-hello-c install-fd-demo install-hello-dl install-hello-auto replace-hello-auto install-hello-falcon replace-hello-falcon install-libhello install-libc replace-libc install-test-programs install-gui-demo install-desktop-apps install-system-apps install-appmanager install-wizard-demo programs/objects programs/libraries
 
 QEMU_NET = -netdev user,id=net0 -device rtl8139,netdev=net0
 
-all: kestrel.elf programs/hello.xf programs/hello_c.xf programs/fd_demo.xf programs/hello_dl.xf programs/hello_auto.xf programs/hello_falcon.xf programs/libhello.dl programs/libc.dl programs/spin.xf programs/counter.xf programs/nullderef.xf programs/badop.xf programs/stress.xf programs/execprobe.xf programs/gui_demo.xf programs/fileman.xf programs/notepad.xf programs/processes.xf programs/imageview.xf programs/calculator.xf programs/network.xf programs/sysinfo.xf programs/settings.xf programs/trash.xf programs/appmanager.xf programs/installer_demo.xins programs/libraries
+ALL_BUILD_TARGETS = kestrel.elf programs/hello.xf programs/hello_c.xf programs/fd_demo.xf programs/hello_dl.xf programs/hello_auto.xf programs/hello_falcon.xf programs/libhello.dl programs/libc.dl programs/spin.xf programs/counter.xf programs/nullderef.xf programs/badop.xf programs/stress.xf programs/execprobe.xf programs/gui_demo.xf programs/fileman.xf programs/notepad.xf programs/processes.xf programs/imageview.xf programs/calculator.xf programs/network.xf programs/sysinfo.xf programs/settings.xf programs/trash.xf programs/appmanager.xf programs/installer_demo.xins programs/libraries
 
-# One-shot full build: kernel, user programs and libraries, boot ISO, and image.
-all-iso: all iso install-all-apps
+build: $(ALL_BUILD_TARGETS)
+
+# One-shot command: rebuild outputs, refresh the boot ISO, and update the disk image.
+all: build iso install-all-apps
+
+# Keep the previous explicit target as an alias for the full build.
+all-iso: all
 
 falconc: $(FALCONC)
 
@@ -356,7 +361,7 @@ INSTALL_RUNTIME_LIBS = libc libhello
 INSTALL_LINK_SUPPORT = crt0.obj crtbegin.obj crtend.obj import_stubs.obj
 INSTALL_LINK_SCRIPTS = hello.ld dynhello.ld libc.ld
 
-install-all-apps: all
+install-all-apps: build
 	python3 tools/mfsformat.py --sectors "$(DISK_SECTORS)" "$(DISK_IMAGE)"
 	@set -eu; \
 	for app in $(INSTALL_XF); do \

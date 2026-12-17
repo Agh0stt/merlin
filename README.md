@@ -9,7 +9,8 @@ The kernel's boot banner identifies the current code as **Stage 8**.
 Run the full build from this directory on Linux or WSL:
 
 ```sh
-make all-iso      # build merlinos.iso and install all apps/libraries into merlinos.img
+make all          # build ISO and refresh apps/libraries in merlinos.img
+make all-iso      # compatibility alias for make all
 make run          # boot the ISO in QEMU using the SDL window
 make run-direct   # boot kestrel.elf directly with QEMU -kernel using SDL
 make run-headless # boot the ISO with serial output and no display
@@ -17,7 +18,7 @@ make smoke        # clean build, install tests on a disposable disk, run QEMU ch
 make clean        # remove generated build files
 ```
 
-`all-iso` builds the assembly objects, C and Falcon executables, static and
+`make all` builds the assembly objects, C and Falcon executables, static and
 dynamic libraries, desktop apps, kernel, and bootable ISO in one command. It
 also installs all `.xf` apps into `/bin`, runtime libraries and archives into
 `/lib`, and CRT objects/linker scripts into `/ld` on `merlinos.img`. A missing
@@ -26,7 +27,8 @@ replacing matching system files while preserving other files. An existing
 nonblank, unrecognized image is left untouched and causes the install step to
 stop. Shut down QEMU before running the command so it is not using the image.
 The image also receives the `.xins` installer demo and the reusable wizard
-library. Individual `install-*` targets remain available for selective updates.
+library. `make all-iso` remains an alias, and individual `install-*` targets
+remain available for selective updates.
 
 The Makefile builds `falcon/falconc` from `falcon/falconc.c` when needed.
 Required tools are GCC, GNU binutils with 32-bit x86 support (`as`, `ld`, and
