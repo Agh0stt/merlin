@@ -1367,6 +1367,65 @@ func syscall_network_ping(ip_ptr: int, ip_len: int, user_result: int) -> int {
     return result
 }
 
+func syscall_network_tcp_exchange(user_request: int) -> int {
+    const REQUEST_BYTES: int = 32
+    const MAX_HOST_BYTES: int = 253
+    const MAX_SEND_BYTES: int = 480
+    const MAX_RECEIVE_BYTES: int = 1048576
+    if (not syscall_user_range_valid(user_request, REQUEST_BYTES, false)) { return -1 }
+    request: int = kmalloc(REQUEST_BYTES)
+    if (request == 0) { return -1 }
+    if (not syscall_copy_from_user(request, user_request, REQUEST_BYTES)) {
+        kfree(request)
+        return -1
+    }
+    if (__peek(request) != REQUEST_BYTES) {
+        kfree(request)
+        return -1
+    }
+    host_ptr: int = __peek(request + 4)
+    host_length: int = __peek(request + 8)
+    port: int = __peek(request + 12)
+    send_ptr: int = __peek(request + 16)
+    send_length: int = __peek(request + 20)
+    receive_ptr: int = __peek(request + 24)
+    receive_capacity: int = __peek(request + 28)
+    if (host_length < 1 or host_length > MAX_HOST_BYTES or port < 1 or
+        port > 65535 or send_length < 1 or send_length > MAX_SEND_BYTES or
+        receive_capacity < 1 or receive_capacity > MAX_RECEIVE_BYTES or
+        not syscall_user_range_valid(host_ptr, host_length, false) or
+        not syscall_user_range_valid(send_ptr, send_length, false) or
+        not syscall_user_range_valid(receive_ptr, receive_capacity, true)) {
+        kfree(request)
+        return -1
+    }
+    host: int = kmalloc(host_length + 1)
+    send_data: int = kmalloc(send_length)
+    receive_data: int = kmalloc(receive_capacity)
+    if (host == 0 or send_data == 0 or receive_data == 0) {
+        if (host != 0) { kfree(host) }
+        if (send_data != 0) { kfree(send_data) }
+        if (receive_data != 0) { kfree(receive_data) }
+        kfree(request)
+        return -1
+    }
+    result: int = -1
+    if (syscall_copy_from_user(host, host_ptr, host_length) and
+        syscall_copy_from_user(send_data, send_ptr, send_length)) {
+        __pokeb(host + host_length, 0)
+        result = net_tcp_exchange(host, port, send_data, send_length,
+            receive_data, receive_capacity)
+        if (result > 0 and not syscall_copy_to_user(receive_ptr, receive_data, result)) {
+            result = -1
+        }
+    }
+    kfree(receive_data)
+    kfree(send_data)
+    kfree(host)
+    kfree(request)
+    return result
+}
+
 # GUI request layout is shared with programs/merlin.h. Copy the full record to
 # kernel memory first; text payloads are separately range-checked and copied.
 func syscall_gui_request(user_request: int) -> int {
@@ -1580,6 +1639,8 @@ func syscall_dispatch(num: int, arg1: int, arg2: int, arg3: int, arg4: int, fram
     const SYS_FD_STAT: int = 49
     # C SDK path-based open entry point; 44 remains compatible with Falcon arrays.
     const SYS_FD_OPEN_CSTR: int = 50
+    # C SDK TCP exchange entry point. Existing syscall numbers are unchanged.
+    const SYS_NET_TCP_EXCHANGE: int = 51
 
     if (num == SYS_EXIT) {
         task_exit_current(arg1 & 255)
@@ -1720,6 +1781,8 @@ func syscall_dispatch(num: int, arg1: int, arg2: int, arg3: int, arg4: int, fram
         if (net_dhcp()) { result = 1 }
     } elif (num == SYS_NET_PING) {
         result = syscall_network_ping(arg1, arg2, arg3)
+    } elif (num == SYS_NET_TCP_EXCHANGE) {
+        result = syscall_network_tcp_exchange(arg1)
     } elif (num == SYS_CLOCK_INFO) {
         result = syscall_clock_info(arg1)
     } elif (num == SYS_GUI) {

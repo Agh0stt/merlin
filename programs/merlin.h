@@ -380,10 +380,23 @@ int merlin_uptime_seconds(void);
 int merlin_network_info_get(merlin_network_info *info);
 int merlin_network_dhcp(void);
 int merlin_network_ping(const char *ipv4, merlin_ping_result *result);
+/* Perform one bounded TCP byte exchange. The host may be an IPv4 literal or
+   DNS name. The request is sent as one segment (at most 480 bytes); response
+   is copied into caller storage (at most 1 MiB). Returns received bytes. */
+int merlin_network_tcp_exchange(const char *host, unsigned int port,
+    const void *request, unsigned int request_length,
+    void *response, unsigned int response_capacity);
+/* HTTP/1.0 and HTTP/1.1 GET client for plain http:// URLs. Returns body bytes,
+   or a negative error; status_code receives the HTTP response status. */
+int merlin_http_get(const char *url, void *body, unsigned int body_capacity,
+    int *status_code);
 /* RTC time split into a day count and seconds within that day. */
 int merlin_clock_get(merlin_clock_time *time);
 /* Spawn returns the child's PID; optional argument becomes argv[1]. */
 int merlin_spawn(const char *program, const char *argument);
+/* Foreground/waitable process helpers. The child is not auto-reaped. */
+int merlin_spawn_waitable(const char *program, const char *argument);
+int merlin_waitpid(int pid, int *exit_status);
 /* Desktop settings are saved to persistent MerlinFS configuration. */
 int merlin_desktop_add_icon(const char *path);
 int merlin_desktop_set_wallpaper(const char *png_path);

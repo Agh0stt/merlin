@@ -45,6 +45,25 @@ g_net_ping_reply_bytes: int = 0
 g_net_ping_reply_ttl: int = 0
 g_net_ping_reply_ticks: int = 0
 g_net_ping_start_ticks: int = 0
+g_net_dns_query_id: int = 0
+g_net_dns_local_port: int = 0
+g_net_dns_reply_ip: int = 0
+g_net_dns_reply_ready: bool = false
+g_net_dns_query_active: bool = false
+g_net_tcp_active: bool = false
+g_net_tcp_state: int = 0
+g_net_tcp_remote_ip: int = 0
+g_net_tcp_remote_port: int = 0
+g_net_tcp_local_port: int = 0
+g_net_tcp_local_seq: int = 0
+g_net_tcp_remote_seq: int = 0
+g_net_tcp_rx_buffer: int = 0
+g_net_tcp_rx_capacity: int = 0
+g_net_tcp_rx_length: int = 0
+g_net_tcp_last_activity: int = 0
+g_net_tcp_overflow: bool = false
+g_net_tcp_request_acked: bool = false
+g_net_tcp_next_port: int = 49152
 
 func net_read_be16(ptr: int) -> int {
     return (__peekb(ptr) << 8) | __peekb(ptr + 1)
@@ -263,6 +282,154 @@ func net_handle_dhcp(payload: int, length: int) -> void {
     }
 }
 
+func net_tcp_checksum(source_ip: int, destination_ip: int, segment: int,
+    length: int) -> int {
+    sum: int = ((source_ip >> 16) & 0xFFFF) + (source_ip & 0xFFFF) +
+        ((destination_ip >> 16) & 0xFFFF) + (destination_ip & 0xFFFF) +
+        6 + length
+    i: int = 0
+    while (i + 1 < length) {
+        sum += (__peekb(segment + i) << 8) | __peekb(segment + i + 1)
+        i += 2
+    }
+    if (i < length) { sum += __peekb(segment + i) << 8 }
+    while (sum >> 16) { sum = (sum & 0xFFFF) + (sum >> 16) }
+    return (~sum) & 0xFFFF
+}
+
+func net_tcp_send(flags: int, data: int, data_length: int) -> bool {
+    if (not g_net_tcp_active or data_length < 0 or data_length > 480 or
+        (data_length > 0 and data == 0)) { return false }
+    tcp: int = g_net_proto
+    net_zero_bytes(tcp, 20 + data_length)
+    net_write_be16(tcp, g_net_tcp_local_port)
+    net_write_be16(tcp + 2, g_net_tcp_remote_port)
+    net_write_be32(tcp + 4, g_net_tcp_local_seq)
+    net_write_be32(tcp + 8, g_net_tcp_remote_seq)
+    __pokeb(tcp + 12, 0x50)
+    __pokeb(tcp + 13, flags)
+    net_write_be16(tcp + 14, 8192)
+    if (data_length > 0) { net_copy_bytes(tcp + 20, data, data_length) }
+    net_write_be16(tcp + 16, net_tcp_checksum(g_net_ip,
+        g_net_tcp_remote_ip, tcp, 20 + data_length))
+    return net_send_ipv4(g_net_arp_mac, g_net_tcp_remote_ip, 6, tcp,
+        20 + data_length, g_net_ip)
+}
+
+func net_handle_tcp(segment: int, length: int, source_ip: int,
+    destination_ip: int) -> void {
+    if (not g_net_tcp_active or length < 20 or
+        source_ip != g_net_tcp_remote_ip or destination_ip != g_net_ip) { return }
+    if (net_read_be16(segment) != g_net_tcp_remote_port or
+        net_read_be16(segment + 2) != g_net_tcp_local_port) { return }
+    header_length: int = ((__peekb(segment + 12) >> 4) & 15) * 4
+    if (header_length < 20 or header_length > length or
+        net_tcp_checksum(source_ip, destination_ip, segment, length) != 0) { return }
+    flags: int = __peekb(segment + 13)
+    sequence: int = net_read_be32(segment + 4)
+    acknowledgement: int = net_read_be32(segment + 8)
+    payload_length: int = length - header_length
+    if ((flags & 4) != 0) {
+        g_net_tcp_state = 4
+        return
+    }
+    if (g_net_tcp_state == 1) {
+        if ((flags & 18) == 18 and acknowledgement == g_net_tcp_local_seq) {
+            g_net_tcp_remote_seq = sequence + 1
+            g_net_tcp_state = 2
+            g_net_tcp_last_activity = interrupt_ticks()
+            net_tcp_send(16, 0, 0)
+        }
+        return
+    }
+    if (g_net_tcp_state != 2 and g_net_tcp_state != 3) { return }
+    if ((flags & 16) != 0 and acknowledgement == g_net_tcp_local_seq) {
+        g_net_tcp_request_acked = true
+    }
+    if (payload_length > 0) {
+        if (g_net_tcp_state != 2 or sequence != g_net_tcp_remote_seq) {
+            net_tcp_send(16, 0, 0)
+            return
+        }
+        if (g_net_tcp_rx_length > g_net_tcp_rx_capacity - payload_length) {
+            g_net_tcp_overflow = true
+            g_net_tcp_state = 4
+            return
+        }
+        net_copy_bytes(g_net_tcp_rx_buffer + g_net_tcp_rx_length,
+            segment + header_length, payload_length)
+        g_net_tcp_rx_length += payload_length
+        g_net_tcp_remote_seq += payload_length
+        g_net_tcp_last_activity = interrupt_ticks()
+    }
+    if ((flags & 1) != 0) {
+        if (sequence + payload_length == g_net_tcp_remote_seq) {
+            g_net_tcp_remote_seq += 1
+            g_net_tcp_state = 3
+            g_net_tcp_last_activity = interrupt_ticks()
+            net_tcp_send(16, 0, 0)
+            return
+        }
+    }
+    if (payload_length > 0) { net_tcp_send(16, 0, 0) }
+}
+
+func net_dns_skip_name(message: int, length: int, start: int) -> int {
+    pos: int = start
+    labels: int = 0
+    while (pos < length and labels < 128) {
+        label_length: int = __peekb(message + pos)
+        if (label_length == 0) { return pos + 1 }
+        if ((label_length & 0xC0) == 0xC0) {
+            if (pos + 1 >= length) { return -1 }
+            return pos + 2
+        }
+        if (label_length > 63 or pos + 1 + label_length > length) { return -1 }
+        pos += 1 + label_length
+        labels += 1
+    }
+    return -1
+}
+
+func net_handle_dns(message: int, length: int, source_ip: int) -> void {
+    if (not g_net_dns_query_active or g_net_dns_reply_ready or
+        source_ip != g_net_dns or length < 12 or
+        net_read_be16(message) != g_net_dns_query_id) { return }
+    flags: int = net_read_be16(message + 2)
+    if ((flags & 0x800F) != 0x8000) { return }
+    questions: int = net_read_be16(message + 4)
+    answers: int = net_read_be16(message + 6)
+    if (questions > 8 or answers > 64) { return }
+    pos: int = 12
+    q: int = 0
+    while (q < questions) {
+        pos = net_dns_skip_name(message, length, pos)
+        if (pos < 0 or pos + 4 > length) { return }
+        pos += 4
+        q += 1
+    }
+    answer: int = 0
+    while (answer < answers and pos < length) {
+        pos = net_dns_skip_name(message, length, pos)
+        if (pos < 0 or pos + 10 > length) { return }
+        record_type: int = net_read_be16(message + pos)
+        record_class: int = net_read_be16(message + pos + 2)
+        record_length: int = net_read_be16(message + pos + 8)
+        pos += 10
+        if (record_length > length - pos) { return }
+        if (record_type == 1 and record_class == 1 and record_length == 4) {
+            g_net_dns_reply_ip = net_read_be32(message + pos)
+            if (g_net_dns_reply_ip != 0 and g_net_dns_reply_ip != 0xFFFFFFFF) {
+                g_net_dns_reply_ready = true
+                g_net_dns_query_active = false
+                return
+            }
+        }
+        pos += record_length
+        answer += 1
+    }
+}
+
 func net_handle_ipv4(frame: int, frame_length: int) -> void {
     if (frame_length < 34) { return }
     ip: int = frame + 14
@@ -277,9 +444,15 @@ func net_handle_ipv4(frame: int, frame_length: int) -> void {
     if (protocol == 17 and total_length >= ihl + 8) {
         udp: int = ip + ihl
         udp_length: int = net_read_be16(udp + 4)
-        if (udp_length >= 8 and udp_length <= total_length - ihl and
-            net_read_be16(udp + 2) == 68) {
-            net_handle_dhcp(udp + 8, udp_length - 8)
+        if (udp_length >= 8 and udp_length <= total_length - ihl) {
+            destination_port: int = net_read_be16(udp + 2)
+            if (destination_port == 68) {
+                net_handle_dhcp(udp + 8, udp_length - 8)
+            } elif (destination_port == g_net_dns_local_port and
+                net_read_be16(udp) == 53 and destination_ip == g_net_ip and
+                g_net_dns_local_port != 0) {
+                net_handle_dns(udp + 8, udp_length - 8, source_ip)
+            }
         }
     } elif (protocol == 1 and total_length >= ihl + 8) {
         icmp: int = ip + ihl
@@ -299,6 +472,9 @@ func net_handle_ipv4(frame: int, frame_length: int) -> void {
             net_write_be16(icmp + 2, net_checksum(icmp, icmp_length))
             net_send_ipv4(frame + 6, source_ip, 1, icmp, icmp_length, g_net_ip)
         }
+    } elif (protocol == 6 and total_length >= ihl + 20 and
+        (net_read_be16(ip + 6) & 0x3FFF) == 0) {
+        net_handle_tcp(ip + ihl, total_length - ihl, source_ip, destination_ip)
     }
 }
 
@@ -544,6 +720,174 @@ func net_ping_text(text: int, result: int) -> int {
     return net_ping_ip(target_ip, result)
 }
 
+func net_next_hop(target_ip: int) -> int {
+    if ((target_ip & g_net_mask) == (g_net_ip & g_net_mask)) { return target_ip }
+    return g_net_gateway
+}
+
+func net_dns_lookup(host: int) -> int {
+    if (not g_net_ready or g_net_ip == 0 or g_net_dns == 0 or host == 0) { return 0 }
+    host_length: int = 0
+    while (host_length < 254 and __peekb(host + host_length) != 0) { host_length += 1 }
+    if (host_length < 1 or host_length > 253) { return 0 }
+    next_hop: int = net_next_hop(g_net_dns)
+    if (next_hop == 0 or not net_resolve_arp(next_hop)) { return 0 }
+
+    g_net_dns_query_id = (g_net_dns_query_id + 0x4D31) & 0xFFFF
+    if (g_net_dns_query_id == 0) { g_net_dns_query_id = 0x4D52 }
+    g_net_dns_local_port = 53000 + (g_net_dns_query_id & 0x07FF)
+    g_net_dns_reply_ip = 0
+    g_net_dns_reply_ready = false
+    g_net_dns_query_active = true
+    dns: int = g_net_proto + 8
+    net_zero_bytes(dns, 480)
+    net_write_be16(dns, g_net_dns_query_id)
+    net_write_be16(dns + 2, 0x0100)
+    net_write_be16(dns + 4, 1)
+    pos: int = 12
+    label_start: int = 0
+    i: int = 0
+    while (i <= host_length) {
+        c: int = 0
+        if (i < host_length) { c = __peekb(host + i) }
+        if (c == 46 or i == host_length) {
+            label_length: int = i - label_start
+            if (label_length < 1 or label_length > 63 or pos + label_length + 6 > 480) {
+                g_net_dns_query_active = false
+                return 0
+            }
+            __pokeb(dns + pos, label_length)
+            pos += 1
+            j: int = 0
+            while (j < label_length) {
+                ch: int = __peekb(host + label_start + j)
+                if (ch <= 32 or ch >= 127) {
+                    g_net_dns_query_active = false
+                    return 0
+                }
+                __pokeb(dns + pos, ch)
+                pos += 1
+                j += 1
+            }
+            label_start = i + 1
+        }
+        i += 1
+    }
+    __pokeb(dns + pos, 0)
+    pos += 1
+    net_write_be16(dns + pos, 1)
+    net_write_be16(dns + pos + 2, 1)
+    pos += 4
+
+    __sti()
+    attempt: int = 0
+    while (attempt < 3 and not g_net_dns_reply_ready) {
+        g_net_dns_query_active = true
+        if (not net_send_udp(g_net_arp_mac, g_net_dns, g_net_ip,
+            g_net_dns_local_port, 53, pos)) {
+            g_net_dns_query_active = false
+            return 0
+        }
+        start_ticks: int = interrupt_ticks()
+        while ((interrupt_ticks() - start_ticks) < 200 and
+            not g_net_dns_reply_ready) {
+            net_handle_frame()
+        }
+        attempt += 1
+    }
+    g_net_dns_query_active = false
+    if (g_net_dns_reply_ready) { return g_net_dns_reply_ip }
+    return 0
+}
+
+func net_tcp_exchange(host: int, port: int, request: int, request_length: int,
+    response: int, response_capacity: int) -> int {
+    if (not g_net_ready or g_net_ip == 0 or host == 0 or request == 0 or
+        response == 0 or port < 1 or port > 65535 or request_length < 1 or
+        request_length > 480 or response_capacity < 1 or
+        response_capacity > 1048576 or g_net_tcp_active) { return -1 }
+    remote_ip: int = net_parse_ipv4(host)
+    if (remote_ip == 0) { remote_ip = net_dns_lookup(host) }
+    if (remote_ip == 0) { return -2 }
+    next_hop: int = net_next_hop(remote_ip)
+    if (next_hop == 0 or not net_resolve_arp(next_hop)) { return -3 }
+
+    g_net_tcp_active = true
+    g_net_tcp_state = 1
+    g_net_tcp_remote_ip = remote_ip
+    g_net_tcp_remote_port = port
+    g_net_tcp_next_port = 49152 + ((g_net_tcp_next_port - 49152 + 1) & 0x3FFF)
+    g_net_tcp_local_port = g_net_tcp_next_port
+    g_net_tcp_local_seq = interrupt_ticks() ^ g_net_ip ^ remote_ip ^ g_net_tcp_local_port
+    g_net_tcp_remote_seq = 0
+    g_net_tcp_rx_buffer = response
+    g_net_tcp_rx_capacity = response_capacity
+    g_net_tcp_rx_length = 0
+    g_net_tcp_overflow = false
+    g_net_tcp_request_acked = false
+    g_net_tcp_last_activity = interrupt_ticks()
+    __sti()
+
+    initial_seq: int = g_net_tcp_local_seq
+    attempt: int = 0
+    while (attempt < 3 and g_net_tcp_state == 1) {
+        g_net_tcp_local_seq = initial_seq
+        if (not net_tcp_send(2, 0, 0)) {
+            g_net_tcp_active = false
+            return -4
+        }
+        g_net_tcp_local_seq = initial_seq + 1
+        start_ticks: int = interrupt_ticks()
+        while ((interrupt_ticks() - start_ticks) < 100 and g_net_tcp_state == 1) {
+            net_handle_frame()
+        }
+        attempt += 1
+    }
+    if (g_net_tcp_state != 2) {
+        g_net_tcp_active = false
+        return -4
+    }
+
+    request_seq: int = g_net_tcp_local_seq
+    if (not net_tcp_send(24, request, request_length)) {
+        g_net_tcp_active = false
+        return -4
+    }
+    g_net_tcp_local_seq += request_length
+    g_net_tcp_last_activity = interrupt_ticks()
+    request_retries: int = 0
+    request_retry_tick: int = interrupt_ticks()
+    start_ticks: int = interrupt_ticks()
+    while (g_net_tcp_state == 2 and not g_net_tcp_overflow and
+        (interrupt_ticks() - start_ticks) < 1500) {
+        net_handle_frame()
+        now: int = interrupt_ticks()
+        if (not g_net_tcp_request_acked and request_retries < 3 and
+            (now - request_retry_tick) >= 100) {
+            next_seq: int = g_net_tcp_local_seq
+            g_net_tcp_local_seq = request_seq
+            net_tcp_send(24, request, request_length)
+            g_net_tcp_local_seq = next_seq
+            request_retry_tick = now
+            request_retries += 1
+        }
+        if (g_net_tcp_rx_length > 0 and (now - g_net_tcp_last_activity) >= 300) { break }
+    }
+    received: int = g_net_tcp_rx_length
+    if (g_net_tcp_state == 2) {
+        net_tcp_send(17, 0, 0)
+        g_net_tcp_local_seq += 1
+    }
+    overflowed: bool = g_net_tcp_overflow
+    g_net_tcp_active = false
+    g_net_tcp_state = 0
+    g_net_tcp_rx_buffer = 0
+    g_net_tcp_rx_capacity = 0
+    if (overflowed) { return -5 }
+    if (received == 0) { return -4 }
+    return received
+}
+
 func net_copy_info(values: int) -> bool {
     if (values == 0) { return false }
     __poke(values, 0)
@@ -585,6 +929,25 @@ func net_init() -> bool {
     g_net_ping_reply_ttl = 0
     g_net_ping_reply_ticks = 0
     g_net_ping_start_ticks = 0
+    g_net_dns_query_id = 0x4D52
+    g_net_dns_local_port = 0
+    g_net_dns_reply_ip = 0
+    g_net_dns_reply_ready = false
+    g_net_dns_query_active = false
+    g_net_tcp_active = false
+    g_net_tcp_state = 0
+    g_net_tcp_remote_ip = 0
+    g_net_tcp_remote_port = 0
+    g_net_tcp_local_port = 0
+    g_net_tcp_local_seq = 0
+    g_net_tcp_remote_seq = 0
+    g_net_tcp_rx_buffer = 0
+    g_net_tcp_rx_capacity = 0
+    g_net_tcp_rx_length = 0
+    g_net_tcp_last_activity = 0
+    g_net_tcp_overflow = false
+    g_net_tcp_request_acked = false
+    g_net_tcp_next_port = 49151
     device: int = pci_find_device(0x10EC, 0x8139)
     if (device < 0) { return false }
     bus: int = device / 256

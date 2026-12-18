@@ -1243,6 +1243,39 @@ int merlin_network_ping(const char *ipv4, merlin_ping_result *result)
     return merlin_syscall4(40, (int)&text, (int)length, (int)result, 0);
 }
 
+int merlin_network_tcp_exchange(const char *host, unsigned int port,
+    const void *request, unsigned int request_length,
+    void *response, unsigned int response_capacity)
+{
+    struct merlin_tcp_request {
+        unsigned int struct_size;
+        const char *host;
+        unsigned int host_length;
+        unsigned int port;
+        const void *send_data;
+        unsigned int send_length;
+        void *receive_data;
+        unsigned int receive_capacity;
+    } call;
+    unsigned int host_length;
+    if (host == 0 || request == 0 || response == 0 || port == 0 ||
+        port > 65535u || request_length == 0 || request_length > 480u ||
+        response_capacity == 0 || response_capacity > 1048576u) {
+        return -1;
+    }
+    host_length = strlen(host);
+    if (host_length == 0 || host_length > 253u) { return -1; }
+    call.struct_size = sizeof(call);
+    call.host = host;
+    call.host_length = host_length;
+    call.port = port;
+    call.send_data = request;
+    call.send_length = request_length;
+    call.receive_data = response;
+    call.receive_capacity = response_capacity;
+    return merlin_syscall4(51, (int)&call, 0, 0, 0);
+}
+
 int merlin_clock_get(merlin_clock_time *time)
 {
     if (time == 0) { return -1; }
@@ -1287,6 +1320,54 @@ int merlin_spawn(const char *program, const char *argument)
         argv.cells[words++] = 0;
     }
     return merlin_syscall4(26, (int)&argv, (int)words, argc, 2);
+}
+
+int merlin_spawn_waitable(const char *program, const char *argument)
+{
+    struct merlin_argv_cells {
+        unsigned int length;
+        unsigned int type;
+        int cells[512];
+    } argv;
+    unsigned int words = 0;
+    unsigned int i;
+    unsigned int program_length;
+    unsigned int argument_length = 0;
+    int argc = 1;
+    if (program == 0) { return -1; }
+    program_length = strlen(program);
+    if (program_length == 0 || program_length > 120u) { return -1; }
+    if (argument != 0 && argument[0] != '\0') {
+        argument_length = strlen(argument);
+        if (argument_length > 120u) { return -1; }
+        argc = 2;
+    }
+    if (program_length + argument_length + (unsigned int)argc > 512u) {
+        return -1;
+    }
+    argv.length = program_length + argument_length + (unsigned int)argc;
+    argv.type = 0;
+    for (i = 0; i < program_length; i++) {
+        argv.cells[words++] = (unsigned char)program[i];
+    }
+    argv.cells[words++] = 0;
+    if (argc == 2) {
+        for (i = 0; i < argument_length; i++) {
+            argv.cells[words++] = (unsigned char)argument[i];
+        }
+        argv.cells[words++] = 0;
+    }
+    return merlin_syscall4(26, (int)&argv, (int)words, argc, 1);
+}
+
+int merlin_waitpid(int pid, int *exit_status)
+{
+    int status = 0;
+    int result;
+    if (pid <= 0) { return -1; }
+    result = merlin_syscall4(27, pid, (int)&status, 0, 0);
+    if (result > 0 && exit_status != 0) { *exit_status = status; }
+    return result;
 }
 
 int merlin_gui_draw_pixels(int x, int y, int width, int height,
