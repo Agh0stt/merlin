@@ -16,6 +16,8 @@
 #define XML_LIMIT (1024u * 1024u)
 #define MAX_WIDGETS 128
 #define MAX_CONTROLS 32
+#define MAX_FUNCTIONS 32
+#define MAX_ACTIONS 128
 #define MAX_ATTRS 16
 #define NAME_CAP 96
 #define VALUE_CAP 4096
@@ -30,11 +32,28 @@ typedef enum WidgetKind {
 typedef struct Widget {
     WidgetKind kind;
     char id[ID_CAP];
+    char onclick[ID_CAP];
     char text[VALUE_CAP];
     int x, y, width, height, max;
     unsigned int color;
     int control_index;
 } Widget;
+
+typedef enum ActionKind { ACTION_CALL, ACTION_SET_TEXT } ActionKind;
+
+typedef struct Action {
+    ActionKind kind;
+    char name[ID_CAP];
+    char target_id[ID_CAP];
+    char text[TEXT_CAP];
+    int reference_index;
+} Action;
+
+typedef struct XmlFunction {
+    char name[ID_CAP];
+    int action_start;
+    int action_count;
+} XmlFunction;
 
 typedef struct Layout {
     char title[VALUE_CAP];
@@ -42,6 +61,9 @@ typedef struct Layout {
     unsigned int bg;
     Widget widgets[MAX_WIDGETS];
     int count, controls;
+    XmlFunction functions[MAX_FUNCTIONS];
+    Action actions[MAX_ACTIONS];
+    int function_count, action_count;
 } Layout;
 
 typedef struct Parser {
@@ -398,12 +420,12 @@ static int add_widget(Parser *p, Layout *layout, WidgetKind kind,
 {
     static const char *const rect_attrs[] = { "x", "y", "width", "height", "color" };
     static const char *const label_attrs[] = { "id", "x", "y", "color", "text" };
-    static const char *const button_attrs[] = { "id", "x", "y", "width", "height", "text" };
+    static const char *const button_attrs[] = { "id", "x", "y", "width", "height", "text", "onclick" };
     static const char *const field_attrs[] = { "id", "x", "y", "width", "height", "text", "max" };
     static const char *const list_attrs[] = { "id", "x", "y", "width", "height" };
     static const char *const combo_attrs[] = { "id", "x", "y", "width" };
     const char *const *allowed = NULL; size_t allowed_count = 0;
-    const char *id = NULL, *text = NULL;
+    const char *id = NULL, *text = NULL, *onclick = NULL;
     Widget *w;
     if (layout->count >= MAX_WIDGETS) { fail(p, "layout exceeds %d nodes", MAX_WIDGETS); return 0; }
     switch (kind) {
@@ -423,6 +445,20 @@ static int add_widget(Parser *p, Layout *layout, WidgetKind kind,
         if (strlen(id) >= sizeof(w->id)) { fail(p, "id '%s' is too long", id); return 0; }
         if (layout_has_id(layout, id)) { fail(p, "duplicate widget id '%s'", id); return 0; }
         strcpy(w->id, id);
+    }
+    if (kind == W_BUTTON) {
+        onclick = attribute(tag, "onclick");
+        if (onclick != NULL) {
+            if (!c_identifier(onclick)) {
+                fail(p, "Button '%s' onclick must name a non-keyword function", w->id);
+                return 0;
+            }
+            if (strlen(onclick) >= sizeof(w->onclick)) {
+                fail(p, "Button '%s' onclick function name is too long", w->id);
+                return 0;
+            }
+            strcpy(w->onclick, onclick);
+        }
     }
     if (kind == W_RECT || kind == W_BUTTON || kind == W_TEXT_FIELD ||
         kind == W_LIST_BOX || kind == W_COMBO_BOX) {
@@ -465,6 +501,249 @@ static int add_widget(Parser *p, Layout *layout, WidgetKind kind,
         w->control_index = layout->controls++;
     }
     layout->count++;
+    return 1;
+}
+
+static int find_widget_index(const Layout *layout, const char *id)
+{
+    int i;
+    for (i = 0; i < layout->count; i++) {
+        if (!strcmp(layout->widgets[i].id, id)) { return i; }
+    }
+    return -1;
+}
+
+static int find_function_index(const Layout *layout, const char *name)
+{
+    int i;
+    for (i = 0; i < layout->function_count; i++) {
+        if (!strcmp(layout->functions[i].name, name)) { return i; }
+    }
+    return -1;
+}
+
+static int consume_empty_body(Parser *p, const char *element)
+{
+    for (;;) {
+        skip_misc(p);
+        if (p->error[0]) { return 0; }
+        if (at_end(p)) { fail(p, "missing </%s>", element); return 0; }
+        if (starts_with(p, "</")) {
+            char close_name[NAME_CAP];
+            take(p); take(p);
+            if (!read_name(p, close_name, sizeof(close_name))) { return 0; }
+            skip_space(p);
+            if (take(p) != '>') { fail(p, "expected '>' after closing tag"); return 0; }
+            if (strcmp(close_name, element)) {
+                fail(p, "expected </%s>, found </%s>", element, close_name);
+                return 0;
+            }
+            return 1;
+        }
+        if (!xml_space(peek(p))) {
+            fail(p, "<%s> must be empty", element);
+            return 0;
+        }
+        take(p);
+    }
+}
+
+static int append_action(Parser *p, Layout *layout, XmlFunction *function,
+    const Action *action)
+{
+    if (layout->action_count >= MAX_ACTIONS) {
+        fail(p, "layout exceeds %d XML actions", MAX_ACTIONS);
+        return 0;
+    }
+    layout->actions[layout->action_count++] = *action;
+    function->action_count++;
+    return 1;
+}
+
+static int parse_call(Parser *p, Layout *layout, XmlFunction *function,
+    const Tag *tag)
+{
+    static const char *const allowed[] = { "func-name" };
+    const char *name;
+    Action action;
+    if (!attr_allowed(p, tag, allowed, sizeof(allowed) / sizeof(allowed[0]))) { return 0; }
+    name = required_attr(p, tag, "func-name");
+    if (name == NULL) { return 0; }
+    if (!c_identifier(name)) {
+        fail(p, "<call> func-name must be a non-keyword function name");
+        return 0;
+    }
+    if (strlen(name) >= sizeof(action.name)) {
+        fail(p, "<call> function name is too long");
+        return 0;
+    }
+    if (!tag->self_closing && !consume_empty_body(p, "call")) { return 0; }
+    memset(&action, 0, sizeof(action));
+    action.kind = ACTION_CALL;
+    strcpy(action.name, name);
+    action.reference_index = -1;
+    return append_action(p, layout, function, &action);
+}
+
+static int parse_set_text(Parser *p, Layout *layout, XmlFunction *function,
+    const Tag *tag)
+{
+    static const char *const allowed[] = { "id", "value" };
+    const char *id, *value;
+    Action action;
+    if (!tag->self_closing) { fail(p, "<set-text> must be self-closing"); return 0; }
+    if (!attr_allowed(p, tag, allowed, sizeof(allowed) / sizeof(allowed[0]))) { return 0; }
+    id = required_attr(p, tag, "id");
+    value = required_attr(p, tag, "value");
+    if (id == NULL || value == NULL) { return 0; }
+    if (!c_identifier(id) || strlen(id) >= sizeof(action.target_id)) {
+        fail(p, "<set-text> id must be a short, non-keyword widget identifier");
+        return 0;
+    }
+    if (strlen(value) >= sizeof(action.text)) {
+        fail(p, "<set-text> value exceeds %u bytes", (unsigned int)sizeof(action.text) - 1);
+        return 0;
+    }
+    memset(&action, 0, sizeof(action));
+    action.kind = ACTION_SET_TEXT;
+    strcpy(action.target_id, id);
+    strcpy(action.text, value);
+    action.reference_index = -1;
+    return append_action(p, layout, function, &action);
+}
+
+static int parse_function(Parser *p, Layout *layout, const Tag *tag)
+{
+    static const char *const allowed[] = { "func-name", "parameters" };
+    const char *name, *parameters;
+    XmlFunction *function;
+    if (tag->self_closing) { fail(p, "<function> needs a closing tag"); return 0; }
+    if (!attr_allowed(p, tag, allowed, sizeof(allowed) / sizeof(allowed[0]))) { return 0; }
+    name = required_attr(p, tag, "func-name");
+    parameters = required_attr(p, tag, "parameters");
+    if (name == NULL || parameters == NULL) { return 0; }
+    if (!c_identifier(name)) {
+        fail(p, "function func-name must be a non-keyword C identifier");
+        return 0;
+    }
+    if (strlen(name) >= sizeof(layout->functions[0].name)) {
+        fail(p, "function name is too long");
+        return 0;
+    }
+    if (parameters[0] != '\0') {
+        fail(p, "XML action functions currently take no parameters; use parameters=\"\"");
+        return 0;
+    }
+    if (find_function_index(layout, name) >= 0) {
+        fail(p, "duplicate function '%s'", name);
+        return 0;
+    }
+    if (layout->function_count >= MAX_FUNCTIONS) {
+        fail(p, "layout exceeds %d XML functions", MAX_FUNCTIONS);
+        return 0;
+    }
+    function = &layout->functions[layout->function_count++];
+    memset(function, 0, sizeof(*function));
+    strcpy(function->name, name);
+    function->action_start = layout->action_count;
+    for (;;) {
+        Tag child;
+        skip_misc(p);
+        if (p->error[0]) { return 0; }
+        if (at_end(p)) { fail(p, "missing </function>"); return 0; }
+        if (starts_with(p, "</")) {
+            char close_name[NAME_CAP];
+            take(p); take(p);
+            if (!read_name(p, close_name, sizeof(close_name))) { return 0; }
+            skip_space(p);
+            if (take(p) != '>') { fail(p, "expected '>' after closing tag"); return 0; }
+            if (strcmp(close_name, "function")) {
+                fail(p, "expected </function>, found </%s>", close_name);
+                return 0;
+            }
+            return 1;
+        }
+        if (peek(p) != '<') {
+            if (!xml_space(peek(p))) { fail(p, "function bodies contain XML actions, not text"); return 0; }
+            take(p);
+            continue;
+        }
+        if (!parse_tag(p, &child)) { return 0; }
+        if (!strcmp(child.name, "call")) {
+            if (!parse_call(p, layout, function, &child)) { return 0; }
+        } else if (!strcmp(child.name, "set-text")) {
+            if (!parse_set_text(p, layout, function, &child)) { return 0; }
+        } else {
+            fail(p, "unsupported XML action <%s>", child.name);
+            return 0;
+        }
+    }
+}
+
+static int validate_function_calls(Parser *p, const Layout *layout, int index,
+    unsigned char state[MAX_FUNCTIONS])
+{
+    const XmlFunction *function = &layout->functions[index];
+    int i;
+    if (state[index] == 2) { return 1; }
+    if (state[index] == 1) {
+        fail(p, "XML action function calls must not form a recursion cycle");
+        return 0;
+    }
+    state[index] = 1;
+    for (i = 0; i < function->action_count; i++) {
+        const Action *action = &layout->actions[function->action_start + i];
+        if (action->kind == ACTION_CALL &&
+            !validate_function_calls(p, layout, action->reference_index, state)) {
+            return 0;
+        }
+    }
+    state[index] = 2;
+    return 1;
+}
+
+static int validate_actions(Parser *p, Layout *layout)
+{
+    int i; unsigned char state[MAX_FUNCTIONS] = { 0 };
+    for (i = 0; i < layout->count; i++) {
+        Widget *widget = &layout->widgets[i];
+        if (widget->onclick[0] && find_function_index(layout, widget->onclick) < 0) {
+            fail(p, "Button '%s' onclick references unknown function '%s'",
+                widget->id, widget->onclick);
+            return 0;
+        }
+    }
+    for (i = 0; i < layout->action_count; i++) {
+        Action *action = &layout->actions[i];
+        if (action->kind == ACTION_CALL) {
+            action->reference_index = find_function_index(layout, action->name);
+            if (action->reference_index < 0) {
+                fail(p, "<call> references unknown function '%s'", action->name);
+                return 0;
+            }
+        } else {
+            Widget *widget;
+            action->reference_index = find_widget_index(layout, action->target_id);
+            if (action->reference_index < 0) {
+                fail(p, "<set-text> references unknown widget '%s'", action->target_id);
+                return 0;
+            }
+            widget = &layout->widgets[action->reference_index];
+            if (widget->kind != W_LABEL && widget->kind != W_BUTTON &&
+                widget->kind != W_TEXT_FIELD) {
+                fail(p, "<set-text> target '%s' is not a text-capable widget", action->target_id);
+                return 0;
+            }
+            if (strlen(action->text) >= TEXT_CAP ||
+                (widget->kind == W_TEXT_FIELD && strlen(action->text) >= (size_t)widget->max)) {
+                fail(p, "<set-text> value is too long for widget '%s'", action->target_id);
+                return 0;
+            }
+        }
+    }
+    for (i = 0; i < layout->function_count; i++) {
+        if (!validate_function_calls(p, layout, i, state)) { return 0; }
+    }
     return 1;
 }
 
@@ -511,6 +790,10 @@ static int parse_layout(Parser *p, Layout *layout)
             take(p); continue;
         }
         if (!parse_tag(p, &tag)) { return 0; }
+        if (!strcmp(tag.name, "function")) {
+            if (!parse_function(p, layout, &tag)) { return 0; }
+            continue;
+        }
         if (!tag.self_closing) { fail(p, "widget <%s> must be self-closing", tag.name); return 0; }
         if (!strcmp(tag.name, "Rect")) { if (!add_widget(p, layout, W_RECT, &tag)) return 0; }
         else if (!strcmp(tag.name, "Label")) { if (!add_widget(p, layout, W_LABEL, &tag)) return 0; }
@@ -525,7 +808,7 @@ static int parse_layout(Parser *p, Layout *layout)
     skip_misc(p);
     if (p->error[0]) { return 0; }
     if (!at_end(p)) { fail(p, "content after </Window>"); return 0; }
-    return 1;
+    return validate_actions(p, layout);
 }
 
 static void c_string(FILE *out, const char *s)
@@ -691,8 +974,14 @@ static void emit_source_preamble(FILE *out, const Layout *layout,
         fprintf(out, "static %sUI %s_ui_state;\n\n", prefix, prefix);
     } else if (mode == MODE_DIRECT) {
         fprintf(out, "static %sUI %s_ui_state;\n\n", prefix, prefix);
+    } else {
+        fprintf(out, "static %sUI *%s_xml_action_ui;\n\n", prefix, prefix);
     }
-    (void)i;
+    for (i = 0; i < layout->function_count; i++) {
+        fprintf(out, "static void %s_xml_action_%s(void);\n", prefix,
+            layout->functions[i].name);
+    }
+    if (layout->function_count != 0) { fputc('\n', out); }
 }
 
 static void emit_init(FILE *out, const Layout *layout, const char *prefix)
@@ -723,7 +1012,8 @@ static void emit_init(FILE *out, const Layout *layout, const char *prefix)
     fprintf(out, "    %s_ui_destroy_internal(ui);\n    return -1;\n}\n\n", prefix);
 }
 
-static void emit_draw(FILE *out, const Layout *layout, const char *prefix)
+static void emit_draw(FILE *out, const Layout *layout, const char *prefix,
+    enum OutputMode mode)
 {
     int i; int has_controls = 0;
     fprintf(out, "static int %s_ui_draw_internal(%sUI *ui)\n{\n    if (ui == 0 || !ui->initialized) return -1;\n", prefix, prefix);
@@ -741,10 +1031,17 @@ static void emit_draw(FILE *out, const Layout *layout, const char *prefix)
     else fputs("    return merlin_gui_present();\n", out);
     fputs("}\n\n", out);
     fprintf(out, "static int %s_ui_event_internal(%sUI *ui, const merlin_window_event *event)\n{\n    int activated = -1;\n    int action;\n    if (ui == 0 || !ui->initialized || event == 0) return -1;\n    action = UIHandleEvent(ui->context, event, &activated);\n", prefix, prefix);
+    if (mode == MODE_SPLIT) { fprintf(out, "    %s_xml_action_ui = ui;\n", prefix); }
     fputs("    if (action == MERLIN_UI_EVENT_ACTIVATED) {\n", out);
     for (i = 0; i < layout->count; i++) {
         const Widget *w = &layout->widgets[i];
-        if (is_control(w)) fprintf(out, "        if (activated == %d) on_%s_click();\n", w->control_index, w->id);
+        if (w->kind == W_BUTTON && w->onclick[0]) {
+            fprintf(out, "        if (activated == %d) %s_xml_action_%s();\n",
+                w->control_index, prefix, w->onclick);
+        } else if (is_control(w)) {
+            fprintf(out, "        if (activated == %d) on_%s_click();\n",
+                w->control_index, w->id);
+        }
     }
     fputs("    } else if (action == MERLIN_UI_EVENT_CHANGED) {\n", out);
     for (i = 0; i < layout->count; i++) {
@@ -752,6 +1049,34 @@ static void emit_draw(FILE *out, const Layout *layout, const char *prefix)
         if (is_control(w)) fprintf(out, "        if (UIGetFocus(ui->context) == %d) on_%s_change();\n", w->control_index, w->id);
     }
     fputs("    }\n    return action;\n}\n\n", out);
+}
+
+static void emit_xml_actions(FILE *out, const Layout *layout,
+    const char *prefix, enum OutputMode mode)
+{
+    int i, j;
+    for (i = 0; i < layout->function_count; i++) {
+        const XmlFunction *function = &layout->functions[i];
+        fprintf(out, "static void %s_xml_action_%s(void)\n{\n", prefix,
+            function->name);
+        for (j = 0; j < function->action_count; j++) {
+            const Action *action = &layout->actions[function->action_start + j];
+            if (action->kind == ACTION_CALL) {
+                fprintf(out, "    %s_xml_action_%s();\n", prefix,
+                    layout->functions[action->reference_index].name);
+            } else if (mode == MODE_SPLIT) {
+                fprintf(out, "    if (%s_xml_action_ui != 0) (void)%s_ui_set_%s(%s_xml_action_ui, ",
+                    prefix, prefix, action->target_id, prefix);
+                c_string(out, action->text);
+                fputs(");\n", out);
+            } else {
+                fprintf(out, "    (void)%s_ui_set_%s(", prefix, action->target_id);
+                c_string(out, action->text);
+                fputs(");\n", out);
+            }
+        }
+        fputs("}\n\n", out);
+    }
 }
 
 static void emit_destroy(FILE *out, const Layout *layout, const char *prefix)
@@ -833,16 +1158,18 @@ static void emit_common(FILE *out, const Layout *layout, const char *prefix,
 {
     emit_source_preamble(out, layout, prefix, header_name, mode);
     emit_init(out, layout, prefix);
-    emit_draw(out, layout, prefix);
+    emit_draw(out, layout, prefix, mode);
     emit_destroy(out, layout, prefix);
     if (mode == MODE_SPLIT) {
         emit_public_widget_functions(out, layout, prefix, mode);
+        emit_xml_actions(out, layout, prefix, mode);
         fprintf(out, "int %s_ui_init(%sUI *ui) { return %s_ui_init_internal(ui); }\n", prefix, prefix, prefix);
         fprintf(out, "int %s_ui_draw(%sUI *ui) { return %s_ui_draw_internal(ui); }\n", prefix, prefix, prefix);
-        fprintf(out, "int %s_ui_handle_event(%sUI *ui, const merlin_window_event *event) { return %s_ui_event_internal(ui, event); }\n", prefix, prefix, prefix);
-        fprintf(out, "void %s_ui_destroy(%sUI *ui) { %s_ui_destroy_internal(ui); }\n", prefix, prefix, prefix);
+        fprintf(out, "int %s_ui_handle_event(%sUI *ui, const merlin_window_event *event) { %s_xml_action_ui = ui; return %s_ui_event_internal(ui, event); }\n", prefix, prefix, prefix, prefix);
+        fprintf(out, "void %s_ui_destroy(%sUI *ui) { if (%s_xml_action_ui == ui) %s_xml_action_ui = 0; %s_ui_destroy_internal(ui); }\n", prefix, prefix, prefix, prefix, prefix);
     } else if (mode == MODE_FULL) {
         emit_public_widget_functions_full(out, layout, prefix);
+        emit_xml_actions(out, layout, prefix, mode);
         fprintf(out, "int %s_ui_run(void)\n{\n    merlin_window_event event;\n    int result;\n", prefix);
         fputs("    if (merlin_window_open(", out); c_string(out, layout->title);
         fprintf(out, ", %d, %d) < 0) return 1;\n", layout->width, layout->height);
@@ -857,6 +1184,7 @@ static void emit_common(FILE *out, const Layout *layout, const char *prefix,
         fprintf(out, "        if (%s_ui_draw_internal(&%s_ui_state) < 0) { %s_ui_destroy_internal(&%s_ui_state); merlin_window_close(); return 1; }\n    }\n}\n", prefix, prefix, prefix, prefix);
     } else {
         emit_public_widget_functions_full(out, layout, prefix);
+        emit_xml_actions(out, layout, prefix, mode);
         fprintf(out, "int build_ui(void) { return %s_ui_init_internal(&%s_ui_state); }\n", prefix, prefix);
         fputs("static int run_generated_ui(void)\n{\n    merlin_window_event event;\n    int result;\n", out);
         fputs("    if (merlin_window_open(", out); c_string(out, layout->title);

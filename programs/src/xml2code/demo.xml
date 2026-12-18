@@ -5,6 +5,13 @@
   <Label id="status" x="24" y="76" color="0x303030" text="Generated at build time; no XML parser at runtime." />
   <TextField id="name" x="24" y="116" width="240" height="30" text="Merlin" max="64" />
   <Button id="hello" x="280" y="116" width="150" height="34" text="Say hello" />
+  <Button id="xml_action" x="446" y="116" width="150" height="34" text="XML action" onclick="greet" />
   <ListBox id="items" x="24" y="174" width="250" height="174" />
   <ComboBox id="theme" x="310" y="174" width="200" />
+  <function func-name="greet" parameters="">
+    <call func-name="show_greeting"></call>
+  </function>
+  <function func-name="show_greeting" parameters="">
+    <set-text id="status" value="Hello from an XML action!" />
+  </function>
 </Window>

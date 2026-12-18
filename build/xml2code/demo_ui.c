@@ -9,6 +9,8 @@ typedef struct demoUI {
     MerlinTextField *textfield_name;
     NewButton button_hello;
     char text_hello[1024];
+    NewButton button_xml_action;
+    char text_xml_action[1024];
     MerlinListBox *listbox_items;
     MerlinComboBox *combobox_theme;
 } demoUI;
@@ -17,6 +19,8 @@ __attribute__((weak)) void on_name_click(void) { }
 __attribute__((weak)) void on_name_change(void) { }
 __attribute__((weak)) void on_hello_click(void) { }
 __attribute__((weak)) void on_hello_change(void) { }
+__attribute__((weak)) void on_xml_action_click(void) { }
+__attribute__((weak)) void on_xml_action_change(void) { }
 __attribute__((weak)) void on_items_click(void) { }
 __attribute__((weak)) void on_items_change(void) { }
 __attribute__((weak)) void on_theme_click(void) { }
@@ -39,6 +43,9 @@ static void demo_ui_destroy_internal(demoUI *ui);
 
 static demoUI demo_ui_state;
 
+static void demo_xml_action_greet(void);
+static void demo_xml_action_show_greeting(void);
+
 static int demo_ui_init_internal(demoUI *ui)
 {
     if (ui == 0) return -1;
@@ -51,6 +58,8 @@ static int demo_ui_init_internal(demoUI *ui)
     if (ui->textfield_name == 0 || UIAddTextField(ui->context, ui->textfield_name) < 0) goto fail;
     if (demo_ui_copy_text(ui->text_hello, sizeof(ui->text_hello), "Say hello") < 0) goto fail;
     if (merlin_gui_button_init(&ui->button_hello, 280, 116, 150, 34, ui->text_hello, 0) < 0 || UIAddButton(ui->context, &ui->button_hello) < 0) goto fail;
+    if (demo_ui_copy_text(ui->text_xml_action, sizeof(ui->text_xml_action), "XML action") < 0) goto fail;
+    if (merlin_gui_button_init(&ui->button_xml_action, 446, 116, 150, 34, ui->text_xml_action, 0) < 0 || UIAddButton(ui->context, &ui->button_xml_action) < 0) goto fail;
     ui->listbox_items = NewListBox(24, 174, 250, 174);
     if (ui->listbox_items == 0 || UIAddListBox(ui->context, ui->listbox_items) < 0) goto fail;
     ui->combobox_theme = NewComboBox(310, 174, 200);
@@ -81,13 +90,15 @@ static int demo_ui_event_internal(demoUI *ui, const merlin_window_event *event)
     if (action == MERLIN_UI_EVENT_ACTIVATED) {
         if (activated == 0) on_name_click();
         if (activated == 1) on_hello_click();
-        if (activated == 2) on_items_click();
-        if (activated == 3) on_theme_click();
+        if (activated == 2) demo_xml_action_greet();
+        if (activated == 3) on_items_click();
+        if (activated == 4) on_theme_click();
     } else if (action == MERLIN_UI_EVENT_CHANGED) {
         if (UIGetFocus(ui->context) == 0) on_name_change();
         if (UIGetFocus(ui->context) == 1) on_hello_change();
-        if (UIGetFocus(ui->context) == 2) on_items_change();
-        if (UIGetFocus(ui->context) == 3) on_theme_change();
+        if (UIGetFocus(ui->context) == 2) on_xml_action_change();
+        if (UIGetFocus(ui->context) == 3) on_items_change();
+        if (UIGetFocus(ui->context) == 4) on_theme_change();
     }
     return action;
 }
@@ -140,6 +151,15 @@ int demo_ui_set_hello(const char *text)
     return demo_ui_draw_internal(ui);
 }
 
+int demo_ui_set_xml_action(const char *text)
+{
+    demoUI *ui = &demo_ui_state;
+    if (!ui->initialized || text == 0) return -1;
+    if (demo_ui_copy_text(ui->text_xml_action, sizeof(ui->text_xml_action), text) < 0) return -1;
+    ui->button_xml_action.label = ui->text_xml_action;
+    return demo_ui_draw_internal(ui);
+}
+
 int demo_ui_add_items(const char *label, int value)
 {
     int result;
@@ -170,6 +190,16 @@ int demo_ui_select_theme(int index)
     if (!demo_ui_state.initialized) return -1;
     if (ComboBoxSetSelected(demo_ui_state.combobox_theme, index) < 0) return -1;
     return demo_ui_draw_internal(&demo_ui_state);
+}
+
+static void demo_xml_action_greet(void)
+{
+    demo_xml_action_show_greeting();
+}
+
+static void demo_xml_action_show_greeting(void)
+{
+    (void)demo_ui_set_status("Hello from an XML action!");
 }
 
 int demo_ui_run(void)

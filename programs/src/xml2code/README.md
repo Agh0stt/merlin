@@ -49,3 +49,29 @@ combo boxes start empty; generated `add_*` functions populate them.
 Callbacks are weak no-op defaults. Interactive IDs receive `on_ID_click()`
 and `on_ID_change()` hooks. Generated setters support labels, buttons, and
 text fields; list/combo bindings expose `add_*` and `select_*` functions.
+
+## XML actions
+
+Buttons may use `onclick` to connect a click directly to a named XML function.
+Functions currently take no arguments; keep the required `parameters` value
+empty. Function bodies contain XML actions instead of embedded C:
+
+```xml
+<Button id="hello" x="20" y="20" width="140" height="32"
+        text="Say hello" onclick="greet" />
+
+<function func-name="greet" parameters="">
+  <call func-name="show_greeting"></call>
+</function>
+
+<function func-name="show_greeting" parameters="">
+  <set-text id="status" value="Hello from XML actions!" />
+</function>
+```
+
+`<call>` invokes another declared function and accepts either an empty paired
+tag or a self-closing tag. `<set-text>` updates a `Label`, `Button`, or
+`TextField` by its widget ID. The generator checks function names, missing
+references, target types, value limits, and recursive call cycles. A button
+without `onclick` keeps using its weak `on_ID_click()` callback, so existing
+apps keep their behavior.
