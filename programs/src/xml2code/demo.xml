@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Window title="XML2Code Demo" width="640" height="420" bg="0xF2F4F8">
+  <Rect x="0" y="0" width="640" height="52" color="0x26344A" />
+  <Label id="heading" x="22" y="16" color="0xFFFFFF" text="Merlin XML UI" />
+  <Label id="status" x="24" y="76" color="0x303030" text="Generated at build time; no XML parser at runtime." />
+  <TextField id="name" x="24" y="116" width="240" height="30" text="Merlin" max="64" />
+  <Button id="hello" x="280" y="116" width="150" height="34" text="Say hello" />
+  <ListBox id="items" x="24" y="174" width="250" height="174" />
+  <ComboBox id="theme" x="310" y="174" width="200" />
+</Window>

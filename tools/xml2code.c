@@ -1,0 +1,1014 @@
+/*
+ * xml2code: ahead-of-time Merlin UI generator.
+ *
+ * This intentionally implements the small XML layout vocabulary documented
+ * here instead of linking a general XML parser. All XML is validated at
+ * generation time; the resulting application only calls Merlin's C SDK.
+ */
+#include <ctype.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define XML_LIMIT (1024u * 1024u)
+#define MAX_WIDGETS 128
+#define MAX_CONTROLS 32
+#define MAX_ATTRS 16
+#define NAME_CAP 96
+#define VALUE_CAP 4096
+#define ID_CAP 64
+#define TEXT_CAP 1024
+#define PATH_CAP 4096
+
+typedef enum WidgetKind {
+    W_RECT, W_LABEL, W_BUTTON, W_TEXT_FIELD, W_LIST_BOX, W_COMBO_BOX
+} WidgetKind;
+
+typedef struct Widget {
+    WidgetKind kind;
+    char id[ID_CAP];
+    char text[VALUE_CAP];
+    int x, y, width, height, max;
+    unsigned int color;
+    int control_index;
+} Widget;
+
+typedef struct Layout {
+    char title[VALUE_CAP];
+    int width, height;
+    unsigned int bg;
+    Widget widgets[MAX_WIDGETS];
+    int count, controls;
+} Layout;
+
+typedef struct Parser {
+    const char *data;
+    size_t length, pos;
+    unsigned int line, column;
+    char error[512];
+} Parser;
+
+typedef struct Attribute {
+    char name[NAME_CAP];
+    char value[VALUE_CAP];
+} Attribute;
+
+typedef struct Tag {
+    char name[NAME_CAP];
+    Attribute attrs[MAX_ATTRS];
+    int attr_count;
+    int self_closing;
+} Tag;
+
+enum OutputMode { MODE_FULL, MODE_SPLIT, MODE_DIRECT };
+
+static int at_end(const Parser *p) { return p->pos >= p->length; }
+static int peek(const Parser *p) { return at_end(p) ? 0 : (unsigned char)p->data[p->pos]; }
+
+static int take(Parser *p)
+{
+    int c = peek(p);
+    if (c != 0) {
+        p->pos++;
+        if (c == '\n') { p->line++; p->column = 1; }
+        else { p->column++; }
+    }
+    return c;
+}
+
+static void fail(Parser *p, const char *format, ...)
+{
+    va_list ap;
+    char detail[384];
+    if (p->error[0] != '\0') { return; }
+    va_start(ap, format);
+    vsnprintf(detail, sizeof(detail), format, ap);
+    va_end(ap);
+    snprintf(p->error, sizeof(p->error), "line %u, column %u: %s",
+        p->line, p->column, detail);
+}
+
+static int xml_space(int c)
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static void skip_space(Parser *p)
+{
+    while (xml_space(peek(p))) { take(p); }
+}
+
+static int starts_with(const Parser *p, const char *text)
+{
+    size_t n = strlen(text);
+    return p->pos + n <= p->length && memcmp(p->data + p->pos, text, n) == 0;
+}
+
+static int ends_with_xml(const char *path)
+{
+    size_t n = strlen(path);
+    return n >= 4 && path[n - 4] == '.' &&
+        tolower((unsigned char)path[n - 3]) == 'x' &&
+        tolower((unsigned char)path[n - 2]) == 'm' &&
+        tolower((unsigned char)path[n - 1]) == 'l';
+}
+
+static int skip_until(Parser *p, const char *end)
+{
+    size_t n = strlen(end);
+    while (p->pos + n <= p->length) {
+        if (starts_with(p, end)) {
+            while (n-- != 0) { take(p); }
+            return 1;
+        }
+        take(p);
+    }
+    return 0;
+}
+
+static void skip_misc(Parser *p)
+{
+    for (;;) {
+        skip_space(p);
+        if (starts_with(p, "<!--")) {
+            take(p); take(p); take(p); take(p);
+            if (!skip_until(p, "-->")) { fail(p, "unterminated XML comment"); }
+        } else if (starts_with(p, "<?")) {
+            take(p); take(p);
+            if (!skip_until(p, "?>")) { fail(p, "unterminated processing instruction"); }
+        } else if (starts_with(p, "<!")) {
+            fail(p, "DOCTYPE and declarations are not supported");
+            return;
+        } else {
+            return;
+        }
+        if (p->error[0]) { return; }
+    }
+}
+
+static int name_start(int c)
+{
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
+}
+
+static int name_char(int c)
+{
+    return name_start(c) || (c >= '0' && c <= '9') || c == '-' || c == '.';
+}
+
+static int read_name(Parser *p, char *out, size_t capacity)
+{
+    size_t n = 0;
+    if (!name_start(peek(p))) { fail(p, "expected an XML name"); return 0; }
+    while (name_char(peek(p))) {
+        int c = take(p);
+        if (n + 1 >= capacity) { fail(p, "XML name is too long"); return 0; }
+        out[n++] = (char)c;
+    }
+    out[n] = '\0';
+    return 1;
+}
+
+static int append_utf8(Parser *p, char *out, size_t capacity, size_t *length,
+    unsigned long value)
+{
+    unsigned char bytes[4];
+    size_t n;
+    if (value == 0 || value > 0x10fffful ||
+        (value >= 0xd800ul && value <= 0xdffful) ||
+        (value < 0x20ul && value != 9ul && value != 10ul && value != 13ul)) {
+        fail(p, "invalid XML character reference");
+        return 0;
+    }
+    if (value < 0x80ul) { bytes[0] = (unsigned char)value; n = 1; }
+    else if (value < 0x800ul) {
+        bytes[0] = (unsigned char)(0xc0u | (value >> 6));
+        bytes[1] = (unsigned char)(0x80u | (value & 0x3fu)); n = 2;
+    } else if (value < 0x10000ul) {
+        bytes[0] = (unsigned char)(0xe0u | (value >> 12));
+        bytes[1] = (unsigned char)(0x80u | ((value >> 6) & 0x3fu));
+        bytes[2] = (unsigned char)(0x80u | (value & 0x3fu)); n = 3;
+    } else {
+        bytes[0] = (unsigned char)(0xf0u | (value >> 18));
+        bytes[1] = (unsigned char)(0x80u | ((value >> 12) & 0x3fu));
+        bytes[2] = (unsigned char)(0x80u | ((value >> 6) & 0x3fu));
+        bytes[3] = (unsigned char)(0x80u | (value & 0x3fu)); n = 4;
+    }
+    if (*length + n >= capacity) { fail(p, "decoded attribute value is too long"); return 0; }
+    memcpy(out + *length, bytes, n);
+    *length += n;
+    out[*length] = '\0';
+    return 1;
+}
+
+static int read_attribute_value(Parser *p, char *out, size_t capacity)
+{
+    int quote = peek(p);
+    size_t n = 0;
+    if (quote != '\'' && quote != '"') { fail(p, "attribute value must be quoted"); return 0; }
+    take(p);
+    while (!at_end(p) && peek(p) != quote) {
+        int c = take(p);
+        if (c == '<') { fail(p, "'<' must be escaped in an attribute value"); return 0; }
+        if (c == '&') {
+            char entity[16]; size_t en = 0; unsigned long number = 0; int base = 10;
+            while (!at_end(p) && peek(p) != ';' && en + 1 < sizeof(entity)) {
+                entity[en++] = (char)take(p);
+            }
+            entity[en] = '\0';
+            if (peek(p) != ';') { fail(p, "unterminated or oversized entity reference"); return 0; }
+            take(p);
+            if (!strcmp(entity, "amp")) c = '&';
+            else if (!strcmp(entity, "lt")) c = '<';
+            else if (!strcmp(entity, "gt")) c = '>';
+            else if (!strcmp(entity, "quot")) c = '"';
+            else if (!strcmp(entity, "apos")) c = '\'';
+            else if (entity[0] == '#') {
+                size_t i = 1;
+                if (entity[i] == 'x' || entity[i] == 'X') { base = 16; i++; }
+                if (entity[i] == '\0') { fail(p, "empty character reference"); return 0; }
+                for (; entity[i]; i++) {
+                    int d = isdigit((unsigned char)entity[i]) ? entity[i] - '0' :
+                        (tolower((unsigned char)entity[i]) >= 'a' &&
+                         tolower((unsigned char)entity[i]) <= 'f' ?
+                         tolower((unsigned char)entity[i]) - 'a' + 10 : -1);
+                    if (d < 0 || d >= base || number > (0x10fffful - (unsigned long)d) / (unsigned long)base) {
+                        fail(p, "invalid character reference"); return 0;
+                    }
+                    number = number * (unsigned long)base + (unsigned long)d;
+                }
+                if (!append_utf8(p, out, capacity, &n, number)) { return 0; }
+                continue;
+            } else { fail(p, "unknown XML entity '&%s;'", entity); return 0; }
+        }
+        if ((unsigned char)c < 0x20 && c != '\t' && c != '\r' && c != '\n') {
+            fail(p, "invalid control character in XML attribute"); return 0;
+        }
+        if (n + 1 >= capacity) { fail(p, "attribute value is too long"); return 0; }
+        out[n++] = (char)c;
+        out[n] = '\0';
+    }
+    if (peek(p) != quote) { fail(p, "unterminated attribute value"); return 0; }
+    take(p);
+    return 1;
+}
+
+static int parse_tag(Parser *p, Tag *tag)
+{
+    memset(tag, 0, sizeof(*tag));
+    if (take(p) != '<') { fail(p, "expected '<'"); return 0; }
+    if (!read_name(p, tag->name, sizeof(tag->name))) { return 0; }
+    for (;;) {
+        Attribute *a;
+        int separated = 0;
+        while (xml_space(peek(p))) { take(p); separated = 1; }
+        if (peek(p) == '>') { take(p); return 1; }
+        if (peek(p) == '/' && p->pos + 1 < p->length && p->data[p->pos + 1] == '>') {
+            take(p); take(p); tag->self_closing = 1; return 1;
+        }
+        if (!separated) { fail(p, "expected whitespace before an attribute"); return 0; }
+        if (tag->attr_count >= MAX_ATTRS) { fail(p, "too many attributes on <%s>", tag->name); return 0; }
+        a = &tag->attrs[tag->attr_count];
+        if (!read_name(p, a->name, sizeof(a->name))) { return 0; }
+        {
+            int i;
+            for (i = 0; i < tag->attr_count; i++) {
+                if (!strcmp(tag->attrs[i].name, a->name)) {
+                    fail(p, "duplicate attribute '%s'", a->name); return 0;
+                }
+            }
+        }
+        skip_space(p);
+        if (take(p) != '=') { fail(p, "expected '=' after attribute '%s'", a->name); return 0; }
+        skip_space(p);
+        if (!read_attribute_value(p, a->value, sizeof(a->value))) { return 0; }
+        tag->attr_count++;
+    }
+}
+
+static const char *attribute(const Tag *tag, const char *name)
+{
+    int i;
+    for (i = 0; i < tag->attr_count; i++) {
+        if (!strcmp(tag->attrs[i].name, name)) { return tag->attrs[i].value; }
+    }
+    return NULL;
+}
+
+static int attr_allowed(Parser *p, const Tag *tag, const char *const *allowed,
+    size_t count)
+{
+    int i; size_t j;
+    for (i = 0; i < tag->attr_count; i++) {
+        for (j = 0; j < count; j++) {
+            if (!strcmp(tag->attrs[i].name, allowed[j])) { break; }
+        }
+        if (j == count) { fail(p, "unknown attribute '%s' on <%s>", tag->attrs[i].name, tag->name); return 0; }
+    }
+    return 1;
+}
+
+static const char *required_attr(Parser *p, const Tag *tag, const char *name)
+{
+    const char *value = attribute(tag, name);
+    if (value == NULL) { fail(p, "<%s> requires attribute '%s'", tag->name, name); }
+    return value;
+}
+
+static int parse_integer(Parser *p, const Tag *tag, const char *name,
+    int fallback, int required, int min, int max, int *out)
+{
+    const char *s = attribute(tag, name); char *end; long value;
+    if (s == NULL) {
+        if (required) { fail(p, "<%s> requires attribute '%s'", tag->name, name); return 0; }
+        *out = fallback; return 1;
+    }
+    if (*s == '\0') { fail(p, "attribute '%s' cannot be empty", name); return 0; }
+    errno = 0; value = strtol(s, &end, 10);
+    if (errno == ERANGE || end == s || *end != '\0' || value < min || value > max) {
+        fail(p, "attribute '%s' must be an integer in %d..%d", name, min, max); return 0;
+    }
+    *out = (int)value; return 1;
+}
+
+static int parse_color(Parser *p, const Tag *tag, const char *name,
+    int required, unsigned int fallback, unsigned int *out)
+{
+    const char *s = attribute(tag, name); size_t i; unsigned long value = 0;
+    if (s == NULL) {
+        if (required) { fail(p, "<%s> requires attribute '%s'", tag->name, name); return 0; }
+        *out = fallback; return 1;
+    }
+    if (s[0] != '0' || (s[1] != 'x' && s[1] != 'X') || strlen(s) != 8) {
+        fail(p, "attribute '%s' must be a 0xRRGGBB color", name); return 0;
+    }
+    for (i = 2; s[i]; i++) {
+        int d = isdigit((unsigned char)s[i]) ? s[i] - '0' :
+            (tolower((unsigned char)s[i]) >= 'a' && tolower((unsigned char)s[i]) <= 'f' ?
+             tolower((unsigned char)s[i]) - 'a' + 10 : -1);
+        if (d < 0) { fail(p, "attribute '%s' must contain hexadecimal digits", name); return 0; }
+        value = (value << 4) | (unsigned long)d;
+    }
+    *out = (unsigned int)value; return 1;
+}
+
+static int c_identifier(const char *s)
+{
+    static const char *const keywords[] = {
+        "auto", "break", "case", "char", "const", "continue", "default",
+        "do", "double", "else", "enum", "extern", "float", "for", "goto",
+        "if", "inline", "int", "long", "register", "restrict", "return",
+        "short", "signed", "sizeof", "static", "struct", "switch", "typedef",
+        "union", "unsigned", "void", "volatile", "while", "_Alignas",
+        "_Alignof", "_Atomic", "_Bool", "_Complex", "_Generic", "_Imaginary",
+        "_Noreturn", "_Static_assert", "_Thread_local"
+    };
+    size_t i; size_t n;
+    if (!name_start((unsigned char)s[0]) || s[0] == '_') { return 0; }
+    for (i = 1; s[i]; i++) {
+        if (!((unsigned char)s[i] >= 'A' && (unsigned char)s[i] <= 'Z') &&
+            !((unsigned char)s[i] >= 'a' && (unsigned char)s[i] <= 'z') &&
+            !((unsigned char)s[i] >= '0' && (unsigned char)s[i] <= '9') && s[i] != '_') { return 0; }
+    }
+    n = sizeof(keywords) / sizeof(keywords[0]);
+    for (i = 0; i < n; i++) { if (!strcmp(s, keywords[i])) { return 0; } }
+    return 1;
+}
+
+static int text_is_single_line(const char *s)
+{
+    while (*s) { if (*s == '\n' || *s == '\r') { return 0; } s++; }
+    return 1;
+}
+
+static int layout_has_id(const Layout *layout, const char *id)
+{
+    int i;
+    for (i = 0; i < layout->count; i++) {
+        if (layout->widgets[i].id[0] && !strcmp(layout->widgets[i].id, id)) { return 1; }
+    }
+    return 0;
+}
+
+static int add_widget(Parser *p, Layout *layout, WidgetKind kind,
+    const Tag *tag)
+{
+    static const char *const rect_attrs[] = { "x", "y", "width", "height", "color" };
+    static const char *const label_attrs[] = { "id", "x", "y", "color", "text" };
+    static const char *const button_attrs[] = { "id", "x", "y", "width", "height", "text" };
+    static const char *const field_attrs[] = { "id", "x", "y", "width", "height", "text", "max" };
+    static const char *const list_attrs[] = { "id", "x", "y", "width", "height" };
+    static const char *const combo_attrs[] = { "id", "x", "y", "width" };
+    const char *const *allowed = NULL; size_t allowed_count = 0;
+    const char *id = NULL, *text = NULL;
+    Widget *w;
+    if (layout->count >= MAX_WIDGETS) { fail(p, "layout exceeds %d nodes", MAX_WIDGETS); return 0; }
+    switch (kind) {
+    case W_RECT: allowed = rect_attrs; allowed_count = sizeof(rect_attrs)/sizeof(rect_attrs[0]); break;
+    case W_LABEL: allowed = label_attrs; allowed_count = sizeof(label_attrs)/sizeof(label_attrs[0]); break;
+    case W_BUTTON: allowed = button_attrs; allowed_count = sizeof(button_attrs)/sizeof(button_attrs[0]); break;
+    case W_TEXT_FIELD: allowed = field_attrs; allowed_count = sizeof(field_attrs)/sizeof(field_attrs[0]); break;
+    case W_LIST_BOX: allowed = list_attrs; allowed_count = sizeof(list_attrs)/sizeof(list_attrs[0]); break;
+    case W_COMBO_BOX: allowed = combo_attrs; allowed_count = sizeof(combo_attrs)/sizeof(combo_attrs[0]); break;
+    }
+    if (!attr_allowed(p, tag, allowed, allowed_count)) { return 0; }
+    w = &layout->widgets[layout->count]; memset(w, 0, sizeof(*w)); w->kind = kind;
+    if (kind != W_RECT) {
+        id = required_attr(p, tag, "id");
+        if (id == NULL) { return 0; }
+        if (!c_identifier(id)) { fail(p, "id '%s' must be a non-keyword C identifier not starting with underscore", id); return 0; }
+        if (strlen(id) >= sizeof(w->id)) { fail(p, "id '%s' is too long", id); return 0; }
+        if (layout_has_id(layout, id)) { fail(p, "duplicate widget id '%s'", id); return 0; }
+        strcpy(w->id, id);
+    }
+    if (kind == W_RECT || kind == W_BUTTON || kind == W_TEXT_FIELD ||
+        kind == W_LIST_BOX || kind == W_COMBO_BOX) {
+        if (!parse_integer(p, tag, "width", 0, 1, 1, 1024, &w->width)) { return 0; }
+    }
+    if (kind == W_RECT || kind == W_BUTTON || kind == W_TEXT_FIELD || kind == W_LIST_BOX) {
+        if (!parse_integer(p, tag, "height", 0, 1, 1, 768, &w->height)) { return 0; }
+    }
+    if (!parse_integer(p, tag, "x", 0, 1, 0, 1024, &w->x) ||
+        !parse_integer(p, tag, "y", 0, 1, 0, 768, &w->y)) { return 0; }
+    if (kind == W_COMBO_BOX) { w->height = 24; }
+    if (kind == W_RECT || kind == W_LABEL) {
+        if (!parse_color(p, tag, "color", 1, 0, &w->color)) { return 0; }
+    }
+    if (kind == W_LABEL || kind == W_BUTTON || kind == W_TEXT_FIELD) {
+        text = attribute(tag, "text");
+        if (kind != W_TEXT_FIELD && text == NULL) { fail(p, "<%s> requires attribute 'text'", tag->name); return 0; }
+        if (text == NULL) { text = ""; }
+        if (strlen(text) >= sizeof(w->text)) { fail(p, "text on widget '%s' is too long", w->id); return 0; }
+        if (kind == W_TEXT_FIELD && !text_is_single_line(text)) { fail(p, "TextField '%s' text must be single-line", w->id); return 0; }
+        strcpy(w->text, text);
+    }
+    if (kind == W_TEXT_FIELD) {
+        if (!parse_integer(p, tag, "max", 80, 0, 2, 1024, &w->max)) { return 0; }
+        if (strlen(w->text) >= (size_t)w->max) { fail(p, "TextField '%s' text does not fit max", w->id); return 0; }
+        if (w->width < 24 || w->height < 20) { fail(p, "TextField '%s' must be at least 24x20", w->id); return 0; }
+    }
+    if (kind == W_LIST_BOX && (w->width < 24 || w->height < 24)) {
+        fail(p, "ListBox '%s' must be at least 24x24", w->id); return 0;
+    }
+    if (kind == W_COMBO_BOX && w->width < 40) { fail(p, "ComboBox '%s' must be at least 40 pixels wide", w->id); return 0; }
+    if (kind == W_BUTTON && (w->width < 8 || w->height < 8)) { fail(p, "Button '%s' must be at least 8x8", w->id); return 0; }
+    if (w->x > layout->width || w->y > layout->height ||
+        ((kind == W_RECT || kind == W_BUTTON || kind == W_TEXT_FIELD || kind == W_LIST_BOX || kind == W_COMBO_BOX) &&
+         (w->width > layout->width - w->x || w->height > layout->height - w->y))) {
+        fail(p, "widget '%s' lies outside the Window bounds", kind == W_RECT ? "Rect" : w->id); return 0;
+    }
+    if (kind == W_BUTTON || kind == W_TEXT_FIELD || kind == W_LIST_BOX || kind == W_COMBO_BOX) {
+        if (layout->controls >= MAX_CONTROLS) { fail(p, "layout exceeds Merlin's %d-control limit", MAX_CONTROLS); return 0; }
+        w->control_index = layout->controls++;
+    }
+    layout->count++;
+    return 1;
+}
+
+static int parse_layout(Parser *p, Layout *layout)
+{
+    Tag tag; const char *const window_attrs[] = { "title", "width", "height", "bg" };
+    const char *title; int closed = 0;
+    memset(layout, 0, sizeof(*layout)); layout->bg = 0xc0c0c0u;
+    if (p->length >= 3 && (unsigned char)p->data[0] == 0xef &&
+        (unsigned char)p->data[1] == 0xbb && (unsigned char)p->data[2] == 0xbf) { p->pos = 3; p->column = 4; }
+    skip_misc(p);
+    if (p->error[0]) { return 0; }
+    if (peek(p) != '<' || (p->pos + 1 < p->length && p->data[p->pos + 1] == '/')) {
+        fail(p, "document must have one <Window> root element"); return 0;
+    }
+    if (!parse_tag(p, &tag)) { return 0; }
+    if (strcmp(tag.name, "Window")) { fail(p, "root element must be <Window>"); return 0; }
+    if (tag.self_closing) { fail(p, "<Window> must contain a layout"); return 0; }
+    if (!attr_allowed(p, &tag, window_attrs, sizeof(window_attrs)/sizeof(window_attrs[0]))) { return 0; }
+    title = required_attr(p, &tag, "title");
+    if (title == NULL || strlen(title) == 0 || strlen(title) > 31 || !text_is_single_line(title)) {
+        if (!p->error[0]) { fail(p, "Window title must contain 1..31 single-line bytes (Merlin SDK limit)"); }
+        return 0;
+    }
+    strcpy(layout->title, title);
+    if (!parse_integer(p, &tag, "width", 0, 1, 64, 1024, &layout->width) ||
+        !parse_integer(p, &tag, "height", 0, 1, 48, 768, &layout->height) ||
+        !parse_color(p, &tag, "bg", 0, 0xc0c0c0u, &layout->bg)) { return 0; }
+    while (!at_end(p) && !p->error[0]) {
+        skip_misc(p);
+        if (p->error[0]) { return 0; }
+        if (starts_with(p, "</")) {
+            take(p); take(p);
+            { char close_name[NAME_CAP];
+              if (!read_name(p, close_name, sizeof(close_name))) { return 0; }
+              skip_space(p);
+              if (take(p) != '>') { fail(p, "expected '>' after closing tag"); return 0; }
+              if (strcmp(close_name, "Window")) { fail(p, "unexpected closing tag </%s>", close_name); return 0; }
+            }
+            closed = 1; break;
+        }
+        if (peek(p) != '<') {
+            if (!xml_space(peek(p))) { fail(p, "text content is not allowed; put text in an attribute"); return 0; }
+            take(p); continue;
+        }
+        if (!parse_tag(p, &tag)) { return 0; }
+        if (!tag.self_closing) { fail(p, "widget <%s> must be self-closing", tag.name); return 0; }
+        if (!strcmp(tag.name, "Rect")) { if (!add_widget(p, layout, W_RECT, &tag)) return 0; }
+        else if (!strcmp(tag.name, "Label")) { if (!add_widget(p, layout, W_LABEL, &tag)) return 0; }
+        else if (!strcmp(tag.name, "Button")) { if (!add_widget(p, layout, W_BUTTON, &tag)) return 0; }
+        else if (!strcmp(tag.name, "TextField")) { if (!add_widget(p, layout, W_TEXT_FIELD, &tag)) return 0; }
+        else if (!strcmp(tag.name, "ListBox")) { if (!add_widget(p, layout, W_LIST_BOX, &tag)) return 0; }
+        else if (!strcmp(tag.name, "ComboBox")) { if (!add_widget(p, layout, W_COMBO_BOX, &tag)) return 0; }
+        else { fail(p, "unsupported element <%s>", tag.name); return 0; }
+    }
+    if (!closed && !p->error[0]) { fail(p, "missing </Window>"); }
+    if (p->error[0]) { return 0; }
+    skip_misc(p);
+    if (p->error[0]) { return 0; }
+    if (!at_end(p)) { fail(p, "content after </Window>"); return 0; }
+    return 1;
+}
+
+static void c_string(FILE *out, const char *s)
+{
+    const unsigned char *p = (const unsigned char *)s;
+    fputc('"', out);
+    while (*p) {
+        unsigned char c = *p++;
+        if (c == '"') fputs("\\\"", out);
+        else if (c == '\\') fputs("\\\\", out);
+        else if (c == '\n') fputs("\\n", out);
+        else if (c == '\r') fputs("\\r", out);
+        else if (c == '\t') fputs("\\t", out);
+        else if (c < 0x20 || c == 0x7f) fprintf(out, "\\%03o", (unsigned int)c);
+        else fputc(c, out);
+    }
+    fputc('"', out);
+}
+
+static void upper_identifier(char *dest, size_t capacity, const char *src)
+{
+    size_t i = 0;
+    while (src[i] && i + 1 < capacity) {
+        unsigned char c = (unsigned char)src[i];
+        dest[i] = (char)(isalnum(c) || c == '_' ? toupper(c) : '_'); i++;
+    }
+    dest[i] = '\0';
+}
+
+static const char *base_name(const char *path)
+{
+    const char *a = strrchr(path, '/');
+    const char *b = strrchr(path, '\\');
+    if (b != NULL && (a == NULL || b > a)) { a = b; }
+    return a ? a + 1 : path;
+}
+
+static int make_prefix(const char *stem, char *out, size_t cap)
+{
+    const char *base = base_name(stem);
+    size_t i, n = strlen(base), prefix = 0;
+    if (n == 0) { base = "generated"; n = strlen(base); }
+    if (cap == 0) { return 0; }
+    if (isdigit((unsigned char)base[0]) || base[0] == '_') { prefix = 2; }
+    if (n + prefix >= cap) { return 0; }
+    if (prefix != 0) { out[0] = 'u'; out[1] = '_'; }
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)base[i];
+        out[prefix + i] = (char)(((c >= 'A' && c <= 'Z') ||
+            (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') ? c : '_');
+    }
+    out[prefix + n] = '\0';
+    return 1;
+}
+
+static int is_text_or_button(const Widget *w)
+{
+    return w->kind == W_LABEL || w->kind == W_BUTTON;
+}
+
+static int is_control(const Widget *w)
+{
+    return w->kind == W_BUTTON || w->kind == W_TEXT_FIELD ||
+        w->kind == W_LIST_BOX || w->kind == W_COMBO_BOX;
+}
+
+static void emit_struct(FILE *out, const Layout *layout, const char *prefix)
+{
+    int i;
+    fprintf(out, "typedef struct %sUI {\n    MerlinUIContext *context;\n    int initialized;\n", prefix);
+    for (i = 0; i < layout->count; i++) {
+        const Widget *w = &layout->widgets[i];
+        if (w->kind == W_BUTTON) fprintf(out, "    NewButton button_%s;\n    char text_%s[%d];\n", w->id, w->id, TEXT_CAP);
+        else if (w->kind == W_LABEL) fprintf(out, "    char text_%s[%d];\n", w->id, TEXT_CAP);
+        else if (w->kind == W_TEXT_FIELD) fprintf(out, "    MerlinTextField *textfield_%s;\n", w->id);
+        else if (w->kind == W_LIST_BOX) fprintf(out, "    MerlinListBox *listbox_%s;\n", w->id);
+        else if (w->kind == W_COMBO_BOX) fprintf(out, "    MerlinComboBox *combobox_%s;\n", w->id);
+    }
+    fprintf(out, "} %sUI;\n\n", prefix);
+}
+
+static void emit_callback_decls(FILE *out, const Layout *layout)
+{
+    int i;
+    for (i = 0; i < layout->count; i++) {
+        const Widget *w = &layout->widgets[i];
+        if (is_control(w)) {
+            fprintf(out, "void on_%s_click(void);\n", w->id);
+            fprintf(out, "void on_%s_change(void);\n", w->id);
+        }
+    }
+}
+
+static void emit_header(FILE *out, const Layout *layout, const char *prefix,
+    const char *guard, enum OutputMode mode)
+{
+    int i;
+    fprintf(out, "/* Generated by xml2code. Edit the XML, not this file. */\n#ifndef %s\n#define %s\n\n#include \"merlin.h\"\n\n", guard, guard);
+    if (mode == MODE_SPLIT) {
+        emit_struct(out, layout, prefix);
+        fprintf(out, "int %s_ui_init(%sUI *ui);\n", prefix, prefix);
+        fprintf(out, "int %s_ui_draw(%sUI *ui);\n", prefix, prefix);
+        fprintf(out, "int %s_ui_handle_event(%sUI *ui, const merlin_window_event *event);\n", prefix, prefix);
+        fprintf(out, "void %s_ui_destroy(%sUI *ui);\n", prefix, prefix);
+        for (i = 0; i < layout->count; i++) {
+            const Widget *w = &layout->widgets[i];
+            if (is_text_or_button(w) || w->kind == W_TEXT_FIELD)
+                fprintf(out, "int %s_ui_set_%s(%sUI *ui, const char *text);\n", prefix, w->id, prefix);
+            if (w->kind == W_TEXT_FIELD)
+                fprintf(out, "const char *%s_ui_get_%s(const %sUI *ui);\n", prefix, w->id, prefix);
+            if (w->kind == W_LIST_BOX || w->kind == W_COMBO_BOX) {
+                fprintf(out, "int %s_ui_add_%s(%sUI *ui, const char *label, int value);\n", prefix, w->id, prefix);
+                fprintf(out, "int %s_ui_select_%s(%sUI *ui, int index);\n", prefix, w->id, prefix);
+            }
+        }
+        emit_callback_decls(out, layout);
+    } else {
+        fprintf(out, "int %s_ui_run(void);\n", prefix);
+        for (i = 0; i < layout->count; i++) {
+            const Widget *w = &layout->widgets[i];
+            if (is_text_or_button(w) || w->kind == W_TEXT_FIELD)
+                fprintf(out, "int %s_ui_set_%s(const char *text);\n", prefix, w->id);
+            if (w->kind == W_TEXT_FIELD)
+                fprintf(out, "const char *%s_ui_get_%s(void);\n", prefix, w->id);
+            if (w->kind == W_LIST_BOX || w->kind == W_COMBO_BOX) {
+                fprintf(out, "int %s_ui_add_%s(const char *label, int value);\n", prefix, w->id);
+                fprintf(out, "int %s_ui_select_%s(int index);\n", prefix, w->id);
+            }
+        }
+        emit_callback_decls(out, layout);
+    }
+    fputs("\n#endif\n", out);
+}
+
+static void emit_weak_callbacks(FILE *out, const Layout *layout)
+{
+    int i;
+    for (i = 0; i < layout->count; i++) {
+        const Widget *w = &layout->widgets[i];
+        if (is_control(w)) {
+            fprintf(out, "__attribute__((weak)) void on_%s_click(void) { }\n", w->id);
+            fprintf(out, "__attribute__((weak)) void on_%s_change(void) { }\n", w->id);
+        }
+    }
+    fputc('\n', out);
+}
+
+static void emit_source_preamble(FILE *out, const Layout *layout,
+    const char *prefix, const char *header_name, enum OutputMode mode)
+{
+    int i;
+    if (mode != MODE_DIRECT) fprintf(out, "/* Generated by xml2code from the layout; no runtime XML parsing. */\n#include \"%s\"\n\n", header_name);
+    else fputs("/* Generated by xml2code from the layout; no runtime XML parsing. */\n#include \"merlin.h\"\n\n", out);
+    if (mode != MODE_SPLIT) emit_struct(out, layout, prefix);
+    emit_weak_callbacks(out, layout);
+    fprintf(out, "static int %s_ui_copy_text(char *dst, unsigned int capacity, const char *src)\n{\n", prefix);
+    fputs("    unsigned int n;\n    if (dst == 0 || src == 0 || capacity == 0) return -1;\n    n = strlen(src);\n    if (n >= capacity) return -1;\n    memcpy(dst, src, n + 1);\n    return 0;\n}\n\n", out);
+    fprintf(out, "static int %s_ui_init_internal(%sUI *ui);\n", prefix, prefix);
+    fprintf(out, "static int %s_ui_draw_internal(%sUI *ui);\n", prefix, prefix);
+    fprintf(out, "static int %s_ui_event_internal(%sUI *ui, const merlin_window_event *event);\n", prefix, prefix);
+    fprintf(out, "static void %s_ui_destroy_internal(%sUI *ui);\n\n", prefix, prefix);
+    if (mode == MODE_FULL) {
+        fprintf(out, "static %sUI %s_ui_state;\n\n", prefix, prefix);
+    } else if (mode == MODE_DIRECT) {
+        fprintf(out, "static %sUI %s_ui_state;\n\n", prefix, prefix);
+    }
+    (void)i;
+}
+
+static void emit_init(FILE *out, const Layout *layout, const char *prefix)
+{
+    int i;
+    fprintf(out, "static int %s_ui_init_internal(%sUI *ui)\n{\n    if (ui == 0) return -1;\n    memset(ui, 0, sizeof(*ui));\n    ui->context = NewUIContext();\n    if (ui->context == 0) return -1;\n", prefix, prefix);
+    for (i = 0; i < layout->count; i++) {
+        const Widget *w = &layout->widgets[i];
+        if (w->kind == W_LABEL || w->kind == W_BUTTON) {
+            fprintf(out, "    if (%s_ui_copy_text(ui->text_%s, sizeof(ui->text_%s), ", prefix, w->id, w->id);
+            c_string(out, w->text); fputs(") < 0) goto fail;\n", out);
+        }
+        if (w->kind == W_BUTTON) {
+            fprintf(out, "    if (merlin_gui_button_init(&ui->button_%s, %d, %d, %d, %d, ui->text_%s, 0) < 0 || UIAddButton(ui->context, &ui->button_%s) < 0) goto fail;\n",
+                w->id, w->x, w->y, w->width, w->height, w->id, w->id);
+        } else if (w->kind == W_TEXT_FIELD) {
+            fprintf(out, "    ui->textfield_%s = NewTextField(%d, %d, %d, %d, ", w->id, w->x, w->y, w->width, w->height);
+            c_string(out, w->text); fprintf(out, ", %d);\n    if (ui->textfield_%s == 0 || UIAddTextField(ui->context, ui->textfield_%s) < 0) goto fail;\n", w->max, w->id, w->id);
+        } else if (w->kind == W_LIST_BOX) {
+            fprintf(out, "    ui->listbox_%s = NewListBox(%d, %d, %d, %d);\n    if (ui->listbox_%s == 0 || UIAddListBox(ui->context, ui->listbox_%s) < 0) goto fail;\n",
+                w->id, w->x, w->y, w->width, w->height, w->id, w->id);
+        } else if (w->kind == W_COMBO_BOX) {
+            fprintf(out, "    ui->combobox_%s = NewComboBox(%d, %d, %d);\n    if (ui->combobox_%s == 0 || UIAddComboBox(ui->context, ui->combobox_%s) < 0) goto fail;\n",
+                w->id, w->x, w->y, w->width, w->id, w->id);
+        }
+    }
+    fputs("    ui->initialized = 1;\n    return 0;\nfail:\n", out);
+    fprintf(out, "    %s_ui_destroy_internal(ui);\n    return -1;\n}\n\n", prefix);
+}
+
+static void emit_draw(FILE *out, const Layout *layout, const char *prefix)
+{
+    int i; int has_controls = 0;
+    fprintf(out, "static int %s_ui_draw_internal(%sUI *ui)\n{\n    if (ui == 0 || !ui->initialized) return -1;\n", prefix, prefix);
+    fprintf(out, "    if (merlin_gui_fill_rect(0, 0, %d, %d, 0x%06Xu) < 0) return -1;\n",
+        layout->width, layout->height, layout->bg);
+    for (i = 0; i < layout->count; i++) {
+        const Widget *w = &layout->widgets[i];
+        if (w->kind == W_RECT)
+            fprintf(out, "    if (merlin_gui_fill_rect(%d, %d, %d, %d, 0x%06Xu) < 0) return -1;\n", w->x, w->y, w->width, w->height, w->color);
+        else if (w->kind == W_LABEL)
+            fprintf(out, "    if (merlin_gui_draw_text(%d, %d, 0x%06Xu, ui->text_%s) < 0) return -1;\n", w->x, w->y, w->color, w->id);
+        if (is_control(w)) { has_controls = 1; }
+    }
+    if (has_controls) fputs("    return UIDraw(ui->context);\n", out);
+    else fputs("    return merlin_gui_present();\n", out);
+    fputs("}\n\n", out);
+    fprintf(out, "static int %s_ui_event_internal(%sUI *ui, const merlin_window_event *event)\n{\n    int activated = -1;\n    int action;\n    if (ui == 0 || !ui->initialized || event == 0) return -1;\n    action = UIHandleEvent(ui->context, event, &activated);\n", prefix, prefix);
+    fputs("    if (action == MERLIN_UI_EVENT_ACTIVATED) {\n", out);
+    for (i = 0; i < layout->count; i++) {
+        const Widget *w = &layout->widgets[i];
+        if (is_control(w)) fprintf(out, "        if (activated == %d) on_%s_click();\n", w->control_index, w->id);
+    }
+    fputs("    } else if (action == MERLIN_UI_EVENT_CHANGED) {\n", out);
+    for (i = 0; i < layout->count; i++) {
+        const Widget *w = &layout->widgets[i];
+        if (is_control(w)) fprintf(out, "        if (UIGetFocus(ui->context) == %d) on_%s_change();\n", w->control_index, w->id);
+    }
+    fputs("    }\n    return action;\n}\n\n", out);
+}
+
+static void emit_destroy(FILE *out, const Layout *layout, const char *prefix)
+{
+    int i;
+    fprintf(out, "static void %s_ui_destroy_internal(%sUI *ui)\n{\n    if (ui == 0) return;\n", prefix, prefix);
+    for (i = 0; i < layout->count; i++) {
+        const Widget *w = &layout->widgets[i];
+        if (w->kind == W_TEXT_FIELD) fprintf(out, "    TextFieldDestroy(ui->textfield_%s);\n", w->id);
+        else if (w->kind == W_LIST_BOX) fprintf(out, "    ListBoxDestroy(ui->listbox_%s);\n", w->id);
+        else if (w->kind == W_COMBO_BOX) fprintf(out, "    ComboBoxDestroy(ui->combobox_%s);\n", w->id);
+    }
+    fputs("    UIDestroy(ui->context);\n    memset(ui, 0, sizeof(*ui));\n}\n\n", out);
+}
+
+static void emit_public_widget_functions(FILE *out, const Layout *layout,
+    const char *prefix, enum OutputMode mode)
+{
+    int i; int split = mode == MODE_SPLIT;
+    for (i = 0; i < layout->count; i++) {
+        const Widget *w = &layout->widgets[i];
+        if (is_text_or_button(w)) {
+            fprintf(out, "int %s_ui_set_%s(%s%sUI *ui, const char *text)\n{\n    if (ui == 0 || !ui->initialized || text == 0) return -1;\n", prefix, w->id, split ? "" : "", split ? prefix : "");
+            if (!split) { /* no-op: the conditional signature below is emitted separately */ }
+            fprintf(out, "    if (%s_ui_copy_text(ui->text_%s, sizeof(ui->text_%s), text) < 0) return -1;\n", prefix, w->id, w->id);
+            if (w->kind == W_BUTTON) fprintf(out, "    ui->button_%s.label = ui->text_%s;\n", w->id, w->id);
+            fputs("    return 0;\n}\n\n", out);
+        } else if (w->kind == W_TEXT_FIELD) {
+            fprintf(out, "int %s_ui_set_%s(%s%sUI *ui, const char *text)\n{\n    if (ui == 0 || !ui->initialized) return -1;\n    return TextFieldSetValue(ui->textfield_%s, text);\n}\n\n",
+                prefix, w->id, split ? "" : "", split ? prefix : "", w->id);
+            fprintf(out, "const char *%s_ui_get_%s(const %s%sUI *ui)\n{\n    return ui == 0 || !ui->initialized ? 0 : TextFieldGetValue(ui->textfield_%s);\n}\n\n",
+                prefix, w->id, split ? "" : "", split ? prefix : "", w->id);
+        } else if (w->kind == W_LIST_BOX) {
+            fprintf(out, "int %s_ui_add_%s(%s%sUI *ui, const char *label, int value)\n{\n    return ui == 0 || !ui->initialized ? -1 : ListBoxAddItem(ui->listbox_%s, label, value);\n}\n\n",
+                prefix, w->id, split ? "" : "", split ? prefix : "", w->id);
+            fprintf(out, "int %s_ui_select_%s(%s%sUI *ui, int index)\n{\n    return ui == 0 || !ui->initialized ? -1 : ListBoxSetSelected(ui->listbox_%s, index);\n}\n\n",
+                prefix, w->id, split ? "" : "", split ? prefix : "", w->id);
+        } else if (w->kind == W_COMBO_BOX) {
+            fprintf(out, "int %s_ui_add_%s(%s%sUI *ui, const char *label, int value)\n{\n    return ui == 0 || !ui->initialized ? -1 : ComboBoxAddItem(ui->combobox_%s, label, value);\n}\n\n",
+                prefix, w->id, split ? "" : "", split ? prefix : "", w->id);
+            fprintf(out, "int %s_ui_select_%s(%s%sUI *ui, int index)\n{\n    return ui == 0 || !ui->initialized ? -1 : ComboBoxSetSelected(ui->combobox_%s, index);\n}\n\n",
+                prefix, w->id, split ? "" : "", split ? prefix : "", w->id);
+        }
+    }
+}
+
+static void emit_public_widget_functions_full(FILE *out, const Layout *layout,
+    const char *prefix)
+{
+    int i;
+    for (i = 0; i < layout->count; i++) {
+        const Widget *w = &layout->widgets[i];
+        if (is_text_or_button(w)) {
+            fprintf(out, "int %s_ui_set_%s(const char *text)\n{\n    %sUI *ui = &%s_ui_state;\n    if (!ui->initialized || text == 0) return -1;\n", prefix, w->id, prefix, prefix);
+            fprintf(out, "    if (%s_ui_copy_text(ui->text_%s, sizeof(ui->text_%s), text) < 0) return -1;\n", prefix, w->id, w->id);
+            if (w->kind == W_BUTTON) fprintf(out, "    ui->button_%s.label = ui->text_%s;\n", w->id, w->id);
+            fputs("    return " , out); fprintf(out, "%s_ui_draw_internal(ui);\n}\n\n", prefix);
+        } else if (w->kind == W_TEXT_FIELD) {
+            fprintf(out, "int %s_ui_set_%s(const char *text)\n{\n    %sUI *ui = &%s_ui_state;\n    if (!ui->initialized) return -1;\n    if (TextFieldSetValue(ui->textfield_%s, text) < 0) return -1;\n    return %s_ui_draw_internal(ui);\n}\n\n",
+                prefix, w->id, prefix, prefix, w->id, prefix);
+            fprintf(out, "const char *%s_ui_get_%s(void)\n{\n    return %s_ui_state.initialized ? TextFieldGetValue(%s_ui_state.textfield_%s) : 0;\n}\n\n",
+                prefix, w->id, prefix, prefix, w->id);
+        } else if (w->kind == W_LIST_BOX) {
+            fprintf(out, "int %s_ui_add_%s(const char *label, int value)\n{\n    int result;\n    if (!%s_ui_state.initialized) return -1;\n    result = ListBoxAddItem(%s_ui_state.listbox_%s, label, value);\n    if (result >= 0) %s_ui_draw_internal(&%s_ui_state);\n    return result;\n}\n\n",
+                prefix, w->id, prefix, prefix, w->id, prefix, prefix);
+            fprintf(out, "int %s_ui_select_%s(int index)\n{\n    if (!%s_ui_state.initialized) return -1;\n    if (ListBoxSetSelected(%s_ui_state.listbox_%s, index) < 0) return -1;\n    return %s_ui_draw_internal(&%s_ui_state);\n}\n\n",
+                prefix, w->id, prefix, prefix, w->id, prefix, prefix);
+        } else if (w->kind == W_COMBO_BOX) {
+            fprintf(out, "int %s_ui_add_%s(const char *label, int value)\n{\n    int result;\n    if (!%s_ui_state.initialized) return -1;\n    result = ComboBoxAddItem(%s_ui_state.combobox_%s, label, value);\n    if (result >= 0) %s_ui_draw_internal(&%s_ui_state);\n    return result;\n}\n\n",
+                prefix, w->id, prefix, prefix, w->id, prefix, prefix);
+            fprintf(out, "int %s_ui_select_%s(int index)\n{\n    if (!%s_ui_state.initialized) return -1;\n    if (ComboBoxSetSelected(%s_ui_state.combobox_%s, index) < 0) return -1;\n    return %s_ui_draw_internal(&%s_ui_state);\n}\n\n",
+                prefix, w->id, prefix, prefix, w->id, prefix, prefix);
+        }
+    }
+}
+
+static void emit_common(FILE *out, const Layout *layout, const char *prefix,
+    const char *header_name, enum OutputMode mode)
+{
+    emit_source_preamble(out, layout, prefix, header_name, mode);
+    emit_init(out, layout, prefix);
+    emit_draw(out, layout, prefix);
+    emit_destroy(out, layout, prefix);
+    if (mode == MODE_SPLIT) {
+        emit_public_widget_functions(out, layout, prefix, mode);
+        fprintf(out, "int %s_ui_init(%sUI *ui) { return %s_ui_init_internal(ui); }\n", prefix, prefix, prefix);
+        fprintf(out, "int %s_ui_draw(%sUI *ui) { return %s_ui_draw_internal(ui); }\n", prefix, prefix, prefix);
+        fprintf(out, "int %s_ui_handle_event(%sUI *ui, const merlin_window_event *event) { return %s_ui_event_internal(ui, event); }\n", prefix, prefix, prefix);
+        fprintf(out, "void %s_ui_destroy(%sUI *ui) { %s_ui_destroy_internal(ui); }\n", prefix, prefix, prefix);
+    } else if (mode == MODE_FULL) {
+        emit_public_widget_functions_full(out, layout, prefix);
+        fprintf(out, "int %s_ui_run(void)\n{\n    merlin_window_event event;\n    int result;\n", prefix);
+        fputs("    if (merlin_window_open(", out); c_string(out, layout->title);
+        fprintf(out, ", %d, %d) < 0) return 1;\n", layout->width, layout->height);
+        fprintf(out, "    if (%s_ui_init_internal(&%s_ui_state) < 0) { merlin_window_close(); return 1; }\n", prefix, prefix);
+        fprintf(out, "    if (%s_ui_draw_internal(&%s_ui_state) < 0) { %s_ui_destroy_internal(&%s_ui_state); merlin_window_close(); return 1; }\n", prefix, prefix, prefix, prefix);
+        fputs("    for (;;) {\n        result = merlin_window_wait_event(&event);\n        if (result < 0) { ", out);
+        fprintf(out, "%s_ui_destroy_internal(&%s_ui_state); merlin_window_close(); return 1; }\n", prefix, prefix);
+        fputs("        if (event.type == MERLIN_EVENT_KEY_DOWN &&\n            (event.key == 27 || event.key == 'q' || event.key == 'Q')) {\n", out);
+        fprintf(out, "            %s_ui_destroy_internal(&%s_ui_state);\n", prefix, prefix);
+        fputs("            merlin_window_close();\n            return 0;\n        }\n", out);
+        fprintf(out, "        if (%s_ui_event_internal(&%s_ui_state, &event) < 0) { %s_ui_destroy_internal(&%s_ui_state); merlin_window_close(); return 1; }\n", prefix, prefix, prefix, prefix);
+        fprintf(out, "        if (%s_ui_draw_internal(&%s_ui_state) < 0) { %s_ui_destroy_internal(&%s_ui_state); merlin_window_close(); return 1; }\n    }\n}\n", prefix, prefix, prefix, prefix);
+    } else {
+        emit_public_widget_functions_full(out, layout, prefix);
+        fprintf(out, "int build_ui(void) { return %s_ui_init_internal(&%s_ui_state); }\n", prefix, prefix);
+        fputs("static int run_generated_ui(void)\n{\n    merlin_window_event event;\n    int result;\n", out);
+        fputs("    if (merlin_window_open(", out); c_string(out, layout->title);
+        fprintf(out, ", %d, %d) < 0) return 1;\n", layout->width, layout->height);
+        fputs("    if (build_ui() < 0) { merlin_window_close(); return 1; }\n", out);
+        fprintf(out, "    if (%s_ui_draw_internal(&%s_ui_state) < 0) { %s_ui_destroy_internal(&%s_ui_state); merlin_window_close(); return 1; }\n", prefix, prefix, prefix, prefix);
+        fputs("    for (;;) {\n        result = merlin_window_wait_event(&event);\n", out);
+        fprintf(out, "        if (result < 0) { %s_ui_destroy_internal(&%s_ui_state); merlin_window_close(); return 1; }\n", prefix, prefix);
+        fprintf(out, "        if (event.type == MERLIN_EVENT_KEY_DOWN &&\n            (event.key == 27 || event.key == 'q' || event.key == 'Q')) {\n            %s_ui_destroy_internal(&%s_ui_state);\n            merlin_window_close();\n            return 0;\n        }\n", prefix, prefix);
+        fprintf(out, "        if (%s_ui_event_internal(&%s_ui_state, &event) < 0) { %s_ui_destroy_internal(&%s_ui_state); merlin_window_close(); return 1; }\n", prefix, prefix, prefix, prefix);
+        fprintf(out, "        if (%s_ui_draw_internal(&%s_ui_state) < 0) { %s_ui_destroy_internal(&%s_ui_state); merlin_window_close(); return 1; }\n    }\n}\n\n", prefix, prefix, prefix, prefix);
+        fputs("int main(void) { return run_generated_ui(); }\n", out);
+    }
+}
+
+static int write_one(const char *path, int header, const Layout *layout,
+    const char *prefix, const char *guard, const char *header_name,
+    enum OutputMode mode)
+{
+    char tmp[PATH_CAP + 16]; FILE *f; int ok;
+    if (snprintf(tmp, sizeof(tmp), "%s.tmp", path) >= (int)sizeof(tmp)) {
+        fprintf(stderr, "xml2code: output path is too long\n"); return 0;
+    }
+    f = fopen(tmp, "wb");
+    if (!f) { fprintf(stderr, "xml2code: cannot create '%s': %s\n", tmp, strerror(errno)); return 0; }
+    if (header) emit_header(f, layout, prefix, guard, mode);
+    else emit_common(f, layout, prefix, header_name, mode);
+    {
+        int had_error = ferror(f);
+        int close_error = fclose(f);
+        ok = !had_error && close_error == 0;
+    }
+    if (!ok) { fprintf(stderr, "xml2code: failed writing '%s'\n", tmp); remove(tmp); return 0; }
+    if (rename(tmp, path) != 0) {
+        fprintf(stderr, "xml2code: cannot install '%s': %s\n", path, strerror(errno)); remove(tmp); return 0;
+    }
+    return 1;
+}
+
+static int load_file(const char *path, char **data, size_t *length)
+{
+    FILE *f = fopen(path, "rb"); long size; char *buffer;
+    if (!f) { fprintf(stderr, "xml2code: cannot open '%s': %s\n", path, strerror(errno)); return 0; }
+    if (fseek(f, 0, SEEK_END) != 0 || (size = ftell(f)) < 0 || (unsigned long)size > XML_LIMIT || fseek(f, 0, SEEK_SET) != 0) {
+        fprintf(stderr, "xml2code: input must be a readable file no larger than %u bytes\n", XML_LIMIT); fclose(f); return 0;
+    }
+    buffer = (char *)malloc((size_t)size + 1);
+    if (!buffer) { fprintf(stderr, "xml2code: out of memory\n"); fclose(f); return 0; }
+    if (fread(buffer, 1, (size_t)size, f) != (size_t)size) {
+        fprintf(stderr, "xml2code: failed reading '%s'\n", path); free(buffer); fclose(f); return 0;
+    }
+    if (fclose(f) != 0) { fprintf(stderr, "xml2code: failed closing '%s'\n", path); free(buffer); return 0; }
+    if (memchr(buffer, '\0', (size_t)size) != NULL) { fprintf(stderr, "xml2code: input contains a NUL byte\n"); free(buffer); return 0; }
+    buffer[size] = '\0'; *data = buffer; *length = (size_t)size; return 1;
+}
+
+static int make_path(char *out, size_t cap, const char *stem, const char *suffix)
+{
+    int n = snprintf(out, cap, "%s%s", stem, suffix);
+    return n >= 0 && (size_t)n < cap;
+}
+
+static void usage(FILE *f)
+{
+    fputs("xml2code - Merlin ahead-of-time UI generator\n"
+          "Usage: xml2code [MODE] <input.xml> [-o <prefix-or-output.c>]\n\n"
+          "Modes:\n"
+          "  (default)          Generate <prefix>_ui.h and <prefix>_ui.c;\n"
+          "                     generated code owns the window and event loop.\n"
+          "  -use-direct-gen    Generate widget bindings only; app owns main/window loop.\n"
+          "  -gen-direct        Generate one standalone C file with build_ui() and main().\n\n"
+          "-o is an output stem; an optional trailing .c is stripped. Paired modes\n"
+          "write <stem>_ui.h/.c; -gen-direct writes <stem>.c. Without -o, the\n"
+          "input path without .xml is the stem.\n", f);
+}
+
+static int parse_cli(int argc, char **argv, enum OutputMode *mode,
+    const char **input, const char **outarg)
+{
+    int i; *mode = MODE_FULL; *input = NULL; *outarg = NULL;
+    for (i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { usage(stdout); return 2; }
+        else if (!strcmp(argv[i], "-use-direct-gen")) {
+            if (*mode != MODE_FULL) { fprintf(stderr, "xml2code: select only one generation mode\n"); return 0; }
+            *mode = MODE_SPLIT;
+        } else if (!strcmp(argv[i], "-gen-direct")) {
+            if (*mode != MODE_FULL) { fprintf(stderr, "xml2code: select only one generation mode\n"); return 0; }
+            *mode = MODE_DIRECT;
+        } else if (!strcmp(argv[i], "-o")) {
+            if (*outarg != NULL || i + 1 >= argc) { fprintf(stderr, "xml2code: -o requires one output stem\n"); return 0; }
+            *outarg = argv[++i];
+        } else if (argv[i][0] == '-') {
+            fprintf(stderr, "xml2code: unknown option '%s'\n", argv[i]); return 0;
+        } else if (*input == NULL) { *input = argv[i]; }
+        else { fprintf(stderr, "xml2code: only one input XML file is supported\n"); return 0; }
+    }
+    if (*input == NULL) { usage(stderr); return 0; }
+    return 1;
+}
+
+int main(int argc, char **argv)
+{
+    enum OutputMode mode; const char *input, *outarg; char *xml = NULL;
+    size_t length; Parser parser; Layout layout; char stem[PATH_CAP], prefix[ID_CAP];
+    char prefix_upper[ID_CAP + 8], guard[ID_CAP + 16];
+    char source_path[PATH_CAP], header_path[PATH_CAP], header_name[PATH_CAP];
+    size_t stem_len; int cli;
+    cli = parse_cli(argc, argv, &mode, &input, &outarg);
+    if (cli == 2) { return 0; }
+    if (cli == 0) { return 2; }
+    if (!load_file(input, &xml, &length)) { return 1; }
+    memset(&parser, 0, sizeof(parser)); parser.data = xml; parser.length = length; parser.line = 1; parser.column = 1;
+    if (!parse_layout(&parser, &layout)) {
+        fprintf(stderr, "xml2code: %s\n", parser.error[0] ? parser.error : "invalid XML layout");
+        free(xml); return 1;
+    }
+    if (outarg != NULL) {
+        if (strlen(outarg) >= sizeof(stem)) { fprintf(stderr, "xml2code: output stem is too long\n"); free(xml); return 2; }
+        strcpy(stem, outarg);
+    } else {
+        if (strlen(input) >= sizeof(stem)) { fprintf(stderr, "xml2code: input path is too long\n"); free(xml); return 2; }
+        strcpy(stem, input);
+        stem_len = strlen(stem);
+        if (ends_with_xml(stem)) { stem[strlen(stem) - 4] = '\0'; }
+    }
+    stem_len = strlen(stem);
+    if (stem_len >= 2 && stem[stem_len - 2] == '.' &&
+        tolower((unsigned char)stem[stem_len - 1]) == 'c') { stem[stem_len - 2] = '\0'; }
+    if (!make_prefix(stem, prefix, sizeof(prefix))) {
+        fprintf(stderr, "xml2code: output basename is too long to form C identifiers\n");
+        free(xml); return 2;
+    }
+    upper_identifier(prefix_upper, sizeof(prefix_upper), prefix);
+    if (snprintf(guard, sizeof(guard), "XML2CODE_%s_UI_H", prefix_upper) >= (int)sizeof(guard)) {
+        fprintf(stderr, "xml2code: generated include guard too long\n"); free(xml); return 2;
+    }
+    if (mode == MODE_DIRECT) {
+        if (!make_path(source_path, sizeof(source_path), stem, ".c")) { fprintf(stderr, "xml2code: output path is too long\n"); free(xml); return 2; }
+        if (!write_one(source_path, 0, &layout, prefix, guard, "", mode)) { free(xml); return 1; }
+        printf("Generated %s\n", source_path);
+    } else {
+        if (!make_path(source_path, sizeof(source_path), stem, "_ui.c") ||
+            !make_path(header_path, sizeof(header_path), stem, "_ui.h")) {
+            fprintf(stderr, "xml2code: output path is too long\n"); free(xml); return 2;
+        }
+        strcpy(header_name, base_name(header_path));
+        if (!write_one(header_path, 1, &layout, prefix, guard, header_name, mode) ||
+            !write_one(source_path, 0, &layout, prefix, guard, header_name, mode)) {
+            free(xml); return 1;
+        }
+        printf("Generated %s and %s\n", header_path, source_path);
+    }
+    free(xml);
+    return 0;
+}

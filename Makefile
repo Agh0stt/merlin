@@ -21,6 +21,8 @@ DISK_SECTORS ?= 131072
 QEMU_NET = -netdev user,id=net0 -device rtl8139,netdev=net0
 
 ALL_BUILD_TARGETS = kestrel.elf programs/hello.xf programs/hello_c.xf programs/ecc.xf programs/ecc_gui.xf programs/fd_demo.xf programs/hello_dl.xf programs/hello_auto.xf programs/hello_falcon.xf programs/libhello.dl programs/libc.dl programs/spin.xf programs/counter.xf programs/nullderef.xf programs/badop.xf programs/stress.xf programs/execprobe.xf programs/gui_demo.xf programs/fileman.xf programs/notepad.xf programs/processes.xf programs/imageview.xf programs/calculator.xf programs/network.xf programs/sysinfo.xf programs/settings.xf programs/trash.xf programs/appmanager.xf programs/installer_demo.xins programs/libraries
+ALL_BUILD_TARGETS += tools/xml2code
+ALL_BUILD_TARGETS += programs/xml2code_demo.xf
 
 build: $(ALL_BUILD_TARGETS)
 
@@ -29,6 +31,30 @@ all: build iso install-all-apps
 
 # Keep the previous explicit target as an alias for the full build.
 all-iso: all
+
+.PHONY: xml2code
+xml2code: tools/xml2code
+
+tools/xml2code: tools/xml2code.c
+	$(HOSTCC) -std=c99 -O2 -Wall -Wextra -Wpedantic -o $@ $<
+
+.PHONY: install-xml2code-demo
+install-xml2code-demo: programs/xml2code_demo.xf
+	python3 tools/mfsput.py --replace --name /bin/xml2code_demo.xf "$(DISK_IMAGE)" programs/xml2code_demo.xf
+
+programs/xml2code_demo_ui.obj: tools/xml2code programs/src/xml2code/demo.xml programs/merlin.h
+	mkdir -p build/xml2code
+	./tools/xml2code programs/src/xml2code/demo.xml -o build/xml2code/demo
+	$(CC) $(CFLAGS) -Iprograms -Ibuild/xml2code -c build/xml2code/demo_ui.c -o $@
+
+programs/xml2code_demo_app.obj: programs/src/xml2code/default_app.c programs/xml2code_demo_ui.obj programs/merlin.h
+	$(CC) $(CFLAGS) -Iprograms -Ibuild/xml2code -c programs/src/xml2code/default_app.c -o $@
+
+programs/xml2code_demo.elf: programs/crt0.obj programs/crtbegin.obj programs/xml2code_demo_app.obj programs/xml2code_demo_ui.obj programs/libmerlin.lib programs/crtend.obj programs/hello.ld
+	$(LD) -T programs/hello.ld programs/crt0.obj programs/crtbegin.obj programs/xml2code_demo_app.obj programs/xml2code_demo_ui.obj programs/libmerlin.lib programs/crtend.obj -o $@
+
+programs/xml2code_demo.xf: programs/xml2code_demo.elf tools/mkxf.py
+	python3 tools/mkxf.py programs/xml2code_demo.elf programs/xml2code_demo.xf
 
 falconc: $(FALCONC)
 
@@ -383,6 +409,7 @@ install-test-programs: programs/hello.xf programs/hello_dl.xf programs/test-prog
 	python3 tools/mfsput.py --replace --name /lib/libhello.dl "$(DISK_IMAGE)" programs/libhello.dl
 
 INSTALL_XF = hello hello_c ecc ecc_gui fd_demo hello_dl hello_auto hello_falcon spin counter nullderef badop stress execprobe gui_demo fileman notepad processes imageview calculator network sysinfo settings trash appmanager
+INSTALL_XF += xml2code_demo
 INSTALL_XINS = installer_demo
 INSTALL_RUNTIME_LIBS = libc libhello
 INSTALL_LINK_SUPPORT = crt0.obj crtbegin.obj crtend.obj import_stubs.obj
