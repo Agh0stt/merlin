@@ -1,6 +1,7 @@
 # xml2code examples
 
-`demo.xml` demonstrates all supported layout elements. The generator emits
+`demo.xml` demonstrates all supported layout elements. Layout input files may
+use `.xml`, `.mxml`, or `.mxui` (case-insensitive); the generator emits
 ordinary C source using the Merlin SDK from `programs/merlin.h`; XML is read
 only by the host-side generator.
 
@@ -37,7 +38,7 @@ an event loop, and `main()`:
 
 `-o` is a filename stem in every mode; a trailing `.c` is optional. Paired
 modes append `_ui.h` and `_ui.c`; single-file mode appends `.c`. Without `-o`,
-the input path without its `.xml` extension is the stem.
+the input path without its `.xml`, `.mxml`, or `.mxui` extension is the stem.
 
 The generator validates XML structure, attributes, C-safe unique widget IDs,
 colors, integer ranges, layout bounds, text-field limits, and the Merlin SDK's

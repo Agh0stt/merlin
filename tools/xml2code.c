@@ -133,13 +133,24 @@ static int starts_with(const Parser *p, const char *text)
     return p->pos + n <= p->length && memcmp(p->data + p->pos, text, n) == 0;
 }
 
-static int ends_with_xml(const char *path)
+static size_t layout_extension_length(const char *path)
 {
     size_t n = strlen(path);
-    return n >= 4 && path[n - 4] == '.' &&
+    if (n >= 5 && path[n - 5] == '.' &&
+        tolower((unsigned char)path[n - 4]) == 'm' &&
         tolower((unsigned char)path[n - 3]) == 'x' &&
         tolower((unsigned char)path[n - 2]) == 'm' &&
-        tolower((unsigned char)path[n - 1]) == 'l';
+        tolower((unsigned char)path[n - 1]) == 'l') { return 5; }
+    if (n >= 5 && path[n - 5] == '.' &&
+        tolower((unsigned char)path[n - 4]) == 'm' &&
+        tolower((unsigned char)path[n - 3]) == 'x' &&
+        tolower((unsigned char)path[n - 2]) == 'u' &&
+        tolower((unsigned char)path[n - 1]) == 'i') { return 5; }
+    if (n >= 4 && path[n - 4] == '.' &&
+        tolower((unsigned char)path[n - 3]) == 'x' &&
+        tolower((unsigned char)path[n - 2]) == 'm' &&
+        tolower((unsigned char)path[n - 1]) == 'l') { return 4; }
+    return 0;
 }
 
 static int skip_until(Parser *p, const char *end)
@@ -1361,7 +1372,7 @@ static int make_path(char *out, size_t cap, const char *stem, const char *suffix
 static void usage(FILE *f)
 {
     fputs("xml2code - Merlin ahead-of-time UI generator\n"
-          "Usage: xml2code [MODE] <input.xml> [-o <prefix-or-output.c>]\n\n"
+          "Usage: xml2code [MODE] <input.xml|input.mxml|input.mxui> [-o <prefix-or-output.c>]\n\n"
           "Modes:\n"
           "  (default)          Generate <prefix>_ui.h and <prefix>_ui.c;\n"
           "                     generated code owns the window and event loop.\n"
@@ -1369,7 +1380,7 @@ static void usage(FILE *f)
           "  -gen-direct        Generate one standalone C file with build_ui() and main().\n\n"
           "-o is an output stem; an optional trailing .c is stripped. Paired modes\n"
           "write <stem>_ui.h/.c; -gen-direct writes <stem>.c. Without -o, the\n"
-          "input path without .xml is the stem.\n", f);
+          "input path without its .xml, .mxml, or .mxui extension is the stem.\n", f);
 }
 
 static int parse_cli(int argc, char **argv, enum OutputMode *mode,
@@ -1402,10 +1413,15 @@ int main(int argc, char **argv)
     size_t length; Parser parser; Layout layout; char stem[PATH_CAP], prefix[ID_CAP];
     char prefix_upper[ID_CAP + 8], guard[ID_CAP + 16];
     char source_path[PATH_CAP], header_path[PATH_CAP], header_name[PATH_CAP];
-    size_t stem_len; int cli;
+    size_t stem_len, input_extension_length; int cli;
     cli = parse_cli(argc, argv, &mode, &input, &outarg);
     if (cli == 2) { return 0; }
     if (cli == 0) { return 2; }
+    input_extension_length = layout_extension_length(input);
+    if (input_extension_length == 0) {
+        fprintf(stderr, "xml2code: input extension must be .xml, .mxml, or .mxui\n");
+        return 2;
+    }
     if (!load_file(input, &xml, &length)) { return 1; }
     memset(&parser, 0, sizeof(parser)); parser.data = xml; parser.length = length; parser.line = 1; parser.column = 1;
     if (!parse_layout(&parser, &layout)) {
@@ -1419,7 +1435,7 @@ int main(int argc, char **argv)
         if (strlen(input) >= sizeof(stem)) { fprintf(stderr, "xml2code: input path is too long\n"); free(xml); return 2; }
         strcpy(stem, input);
         stem_len = strlen(stem);
-        if (ends_with_xml(stem)) { stem[strlen(stem) - 4] = '\0'; }
+        stem[stem_len - input_extension_length] = '\0';
     }
     stem_len = strlen(stem);
     if (stem_len >= 2 && stem[stem_len - 2] == '.' &&
