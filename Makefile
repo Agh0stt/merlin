@@ -10,6 +10,7 @@ FALCONC    = falcon/falconc
 AS         = as --32
 LD         = ld -m elf_i386
 CC         = gcc
+HOSTCC     ?= gcc
 AR         = ar
 CFLAGS     = -m32 -march=i386 -ffreestanding -fno-pic -fno-pie -fno-stack-protector -fno-builtin -fno-asynchronous-unwind-tables -fno-unwind-tables -mpreferred-stack-boundary=2 -mincoming-stack-boundary=2 -O0 -Wall -Wextra
 DISK_IMAGE ?= merlinos.img
@@ -19,7 +20,7 @@ DISK_SECTORS ?= 131072
 
 QEMU_NET = -netdev user,id=net0 -device rtl8139,netdev=net0
 
-ALL_BUILD_TARGETS = kestrel.elf programs/hello.xf programs/hello_c.xf programs/fd_demo.xf programs/hello_dl.xf programs/hello_auto.xf programs/hello_falcon.xf programs/libhello.dl programs/libc.dl programs/spin.xf programs/counter.xf programs/nullderef.xf programs/badop.xf programs/stress.xf programs/execprobe.xf programs/gui_demo.xf programs/fileman.xf programs/notepad.xf programs/processes.xf programs/imageview.xf programs/calculator.xf programs/network.xf programs/sysinfo.xf programs/settings.xf programs/trash.xf programs/appmanager.xf programs/installer_demo.xins programs/libraries
+ALL_BUILD_TARGETS = kestrel.elf programs/hello.xf programs/hello_c.xf programs/ecc.xf programs/ecc_gui.xf programs/fd_demo.xf programs/hello_dl.xf programs/hello_auto.xf programs/hello_falcon.xf programs/libhello.dl programs/libc.dl programs/spin.xf programs/counter.xf programs/nullderef.xf programs/badop.xf programs/stress.xf programs/execprobe.xf programs/gui_demo.xf programs/fileman.xf programs/notepad.xf programs/processes.xf programs/imageview.xf programs/calculator.xf programs/network.xf programs/sysinfo.xf programs/settings.xf programs/trash.xf programs/appmanager.xf programs/installer_demo.xins programs/libraries
 
 build: $(ALL_BUILD_TARGETS)
 
@@ -72,6 +73,23 @@ programs/crtbegin.obj: programs/crtbegin.s
 
 programs/crtend.obj: programs/crtend.s
 	$(AS) programs/crtend.s -o programs/crtend.obj
+
+# ECC is compiled as a native Merlin application and packages generated
+# Merlin-targeted C source directly into .xf executables.
+ECC_CFLAGS = $(CFLAGS) -Os -ffunction-sections -fdata-sections
+
+programs/ecc_main.obj: programs/src/ecc/ecc.c programs/src/ecc/xfpack.h programs/stdio.h programs/stdlib.h programs/string.h
+	$(CC) $(ECC_CFLAGS) -Iprograms -Iprograms/src/ecc -c programs/src/ecc/ecc.c -o programs/ecc_main.obj
+
+programs/ecc_xfpack.obj: programs/src/ecc/xfpack.c programs/src/ecc/xfpack.h programs/stdio.h programs/stdlib.h programs/string.h programs/ctype.h
+	$(CC) $(ECC_CFLAGS) -Iprograms -Iprograms/src/ecc -c programs/src/ecc/xfpack.c -o programs/ecc_xfpack.obj
+
+# Build a host-side ECC driver so make all can use ECC to compile its GUI demo.
+programs/ecc-host: programs/src/ecc/ecc.c programs/src/ecc/xfpack.c programs/src/ecc/xfpack.h
+	$(HOSTCC) -std=c99 -O2 -Wall -Wextra -Iprograms/src/ecc programs/src/ecc/ecc.c programs/src/ecc/xfpack.c -o programs/ecc-host
+
+programs/ecc_gui.xf: programs/ecc-host programs/src/ecc/gui.c
+	./programs/ecc-host -target merlin-i386 -o programs/ecc_gui.xf programs/src/ecc/gui.c
 
 programs/hello_c.obj: programs/hello.c programs/merlin.h
 	$(CC) $(CFLAGS) -Iprograms -c programs/hello.c -o programs/hello_c.obj
@@ -172,7 +190,7 @@ programs/import_stubs.obj: programs/import_stubs.s
 programs/dynhello.obj: programs/dynhello.c programs/merlin.h
 	$(CC) $(CFLAGS) -Iprograms -c programs/dynhello.c -o programs/dynhello.obj
 
-programs/objects: programs/crt0.obj programs/crtbegin.obj programs/crtend.obj programs/hello_c.obj programs/fd_demo.obj programs/gui_demo.obj programs/appmanager.obj programs/wizard.obj programs/installer_demo.obj programs/fileman.obj programs/notepad.obj programs/processes.obj programs/imageview.obj programs/calculator.obj programs/network.obj programs/sysinfo.obj programs/settings.obj programs/trash.obj programs/trash_api.obj programs/lodepng.obj programs/hello_dl.obj programs/hello_auto.obj programs/import_stubs.obj programs/libc.obj programs/cstd.obj programs/stdio.obj programs/scanf.obj programs/dialogs.obj programs/controls.obj programs/dynhello.obj programs/spin.obj programs/counter.obj programs/nullderef.obj programs/badop.obj programs/stress.obj programs/execprobe.obj
+programs/objects: programs/crt0.obj programs/crtbegin.obj programs/crtend.obj programs/hello_c.obj programs/ecc_main.obj programs/ecc_xfpack.obj programs/fd_demo.obj programs/gui_demo.obj programs/appmanager.obj programs/wizard.obj programs/installer_demo.obj programs/fileman.obj programs/notepad.obj programs/processes.obj programs/imageview.obj programs/calculator.obj programs/network.obj programs/sysinfo.obj programs/settings.obj programs/trash.obj programs/trash_api.obj programs/lodepng.obj programs/hello_dl.obj programs/hello_auto.obj programs/import_stubs.obj programs/libc.obj programs/cstd.obj programs/stdio.obj programs/scanf.obj programs/dialogs.obj programs/controls.obj programs/dynhello.obj programs/spin.obj programs/counter.obj programs/nullderef.obj programs/badop.obj programs/stress.obj programs/execprobe.obj
 
 programs/fileman.elf: programs/crt0.obj programs/crtbegin.obj programs/fileman.obj programs/trash_api.obj programs/libmerlin.lib programs/crtend.obj programs/hello.ld
 	$(LD) -T programs/hello.ld programs/crt0.obj programs/crtbegin.obj programs/fileman.obj programs/trash_api.obj programs/libmerlin.lib programs/crtend.obj -o programs/fileman.elf
@@ -246,7 +264,7 @@ programs/installer_demo.xins: programs/installer_demo.elf tools/mkxf.py
 programs/libmerlin.lib: programs/libc.obj programs/cstd.obj programs/stdio.obj programs/scanf.obj programs/dialogs.obj programs/controls.obj
 	$(AR) rcs programs/libmerlin.lib programs/libc.obj programs/cstd.obj programs/stdio.obj programs/scanf.obj programs/dialogs.obj programs/controls.obj
 
-programs/runtime.ar: programs/crt0.obj programs/crtbegin.obj programs/crtend.obj programs/hello_c.obj programs/fd_demo.obj programs/gui_demo.obj programs/appmanager.obj programs/wizard.obj programs/installer_demo.obj programs/fileman.obj programs/notepad.obj programs/processes.obj programs/imageview.obj programs/calculator.obj programs/network.obj programs/sysinfo.obj programs/settings.obj programs/trash.obj programs/trash_api.obj programs/lodepng.obj programs/hello_dl.obj programs/hello_auto.obj programs/import_stubs.obj programs/libc.obj programs/cstd.obj programs/stdio.obj programs/scanf.obj programs/dialogs.obj programs/controls.obj programs/dynhello.obj programs/spin.obj programs/counter.obj programs/nullderef.obj programs/badop.obj programs/stress.obj programs/execprobe.obj
+programs/runtime.ar: programs/crt0.obj programs/crtbegin.obj programs/crtend.obj programs/hello_c.obj programs/ecc_main.obj programs/ecc_xfpack.obj programs/fd_demo.obj programs/gui_demo.obj programs/appmanager.obj programs/wizard.obj programs/installer_demo.obj programs/fileman.obj programs/notepad.obj programs/processes.obj programs/imageview.obj programs/calculator.obj programs/network.obj programs/sysinfo.obj programs/settings.obj programs/trash.obj programs/trash_api.obj programs/lodepng.obj programs/hello_dl.obj programs/hello_auto.obj programs/import_stubs.obj programs/libc.obj programs/cstd.obj programs/stdio.obj programs/scanf.obj programs/dialogs.obj programs/controls.obj programs/dynhello.obj programs/spin.obj programs/counter.obj programs/nullderef.obj programs/badop.obj programs/stress.obj programs/execprobe.obj
 	$(AR) rcs programs/runtime.ar $^
 
 programs/libraries: programs/libmerlin.lib programs/runtime.ar programs/wizard.lib
@@ -256,6 +274,12 @@ programs/hello_c.elf: programs/crt0.obj programs/crtbegin.obj programs/hello_c.o
 
 programs/hello_c.xf: programs/hello_c.elf tools/mkxf.py
 	python3 tools/mkxf.py programs/hello_c.elf programs/hello_c.xf
+
+programs/ecc.elf: programs/crt0.obj programs/crtbegin.obj programs/ecc_main.obj programs/ecc_xfpack.obj programs/libmerlin.lib programs/crtend.obj programs/hello.ld
+	$(LD) --gc-sections -T programs/hello.ld programs/crt0.obj programs/crtbegin.obj programs/ecc_main.obj programs/ecc_xfpack.obj programs/libmerlin.lib programs/crtend.obj -o programs/ecc.elf
+
+programs/ecc.xf: programs/ecc.elf tools/mkxf.py
+	python3 tools/mkxf.py programs/ecc.elf programs/ecc.xf
 
 programs/fd_demo.elf: programs/crt0.obj programs/crtbegin.obj programs/fd_demo.obj programs/libmerlin.lib programs/crtend.obj programs/hello.ld
 	$(LD) -T programs/hello.ld programs/crt0.obj programs/crtbegin.obj programs/fd_demo.obj programs/libmerlin.lib programs/crtend.obj -o programs/fd_demo.elf
@@ -358,7 +382,7 @@ install-test-programs: programs/hello.xf programs/hello_dl.xf programs/test-prog
 	python3 tools/mfsput.py --replace --name /lib/libc.dl "$(DISK_IMAGE)" programs/libc.dl
 	python3 tools/mfsput.py --replace --name /lib/libhello.dl "$(DISK_IMAGE)" programs/libhello.dl
 
-INSTALL_XF = hello hello_c fd_demo hello_dl hello_auto hello_falcon spin counter nullderef badop stress execprobe gui_demo fileman notepad processes imageview calculator network sysinfo settings trash appmanager
+INSTALL_XF = hello hello_c ecc ecc_gui fd_demo hello_dl hello_auto hello_falcon spin counter nullderef badop stress execprobe gui_demo fileman notepad processes imageview calculator network sysinfo settings trash appmanager
 INSTALL_XINS = installer_demo
 INSTALL_RUNTIME_LIBS = libc libhello
 INSTALL_LINK_SUPPORT = crt0.obj crtbegin.obj crtend.obj import_stubs.obj
@@ -379,6 +403,8 @@ install-all-apps: build
 	python3 tools/mfsput.py --replace --name /lib/libmerlin.lib "$(DISK_IMAGE)" programs/libmerlin.lib; \
 	python3 tools/mfsput.py --replace --name /lib/wizard.lib "$(DISK_IMAGE)" programs/wizard.lib; \
 	python3 tools/mfsput.py --replace --name /lib/runtime.ar "$(DISK_IMAGE)" programs/runtime.ar; \
+	python3 tools/mfsput.py --replace --name /home/hello.c "$(DISK_IMAGE)" programs/src/ecc/hello.c; \
+	python3 tools/mfsput.py --replace --name /home/ecc_gui.c "$(DISK_IMAGE)" programs/src/ecc/gui.c; \
 	for support in $(INSTALL_LINK_SUPPORT); do \
 		python3 tools/mfsput.py --replace --name "/ld/$$support" "$(DISK_IMAGE)" "programs/$$support"; \
 	done; \
@@ -564,6 +590,6 @@ smoke:
 	bash tools/smoke.sh
 
 clean:
-	rm -f boot/*.o kernel/*.o kernel/kernel.s user/*.o user/shell.s user/shell.elf user/shell.bin programs/*.o programs/*.obj programs/*.ar programs/*.lib programs/hello.elf programs/hello.xf programs/hello_c.elf programs/hello_c.xf programs/gui_demo.elf programs/gui_demo.xf programs/fileman.elf programs/fileman.xf programs/notepad.elf programs/notepad.xf programs/processes.elf programs/processes.xf programs/imageview.elf programs/imageview.xf programs/calculator.elf programs/calculator.xf programs/network.elf programs/network.xf programs/sysinfo.elf programs/sysinfo.xf programs/settings.elf programs/settings.xf programs/trash.elf programs/trash.xf programs/lodepng.obj programs/hello_dl.elf programs/hello_dl.xf programs/hello_auto.elf programs/hello_auto.xf programs/hello_falcon.s programs/hello_falcon.elf programs/hello_falcon.xf programs/libhello.elf programs/libhello.dl programs/libc.elf programs/libc.dl programs/spin.elf programs/spin.xf programs/counter.elf programs/counter.xf programs/nullderef.elf programs/nullderef.xf programs/badop.elf programs/badop.xf programs/stress.elf programs/stress.xf programs/execprobe.elf programs/execprobe.xf kestrel.elf merlinos.iso
+	rm -f boot/*.o kernel/*.o kernel/kernel.s user/*.o user/shell.s user/shell.elf user/shell.bin programs/*.o programs/*.obj programs/*.ar programs/*.lib programs/ecc-host programs/hello.elf programs/hello.xf programs/hello_c.elf programs/hello_c.xf programs/ecc.elf programs/ecc.xf programs/ecc_gui.xf programs/gui_demo.elf programs/gui_demo.xf programs/fileman.elf programs/fileman.xf programs/notepad.elf programs/notepad.xf programs/processes.elf programs/processes.xf programs/imageview.elf programs/imageview.xf programs/calculator.elf programs/calculator.xf programs/network.elf programs/network.xf programs/sysinfo.elf programs/sysinfo.xf programs/settings.elf programs/settings.xf programs/trash.elf programs/trash.xf programs/lodepng.obj programs/hello_dl.elf programs/hello_dl.xf programs/hello_auto.elf programs/hello_auto.xf programs/hello_falcon.s programs/hello_falcon.elf programs/hello_falcon.xf programs/libhello.elf programs/libhello.dl programs/libc.elf programs/libc.dl programs/spin.elf programs/spin.xf programs/counter.elf programs/counter.xf programs/nullderef.elf programs/nullderef.xf programs/badop.elf programs/badop.xf programs/stress.elf programs/stress.xf programs/execprobe.elf programs/execprobe.xf kestrel.elf merlinos.iso
 	rm -f programs/appmanager.elf programs/appmanager.xf programs/installer_demo.elf programs/installer_demo.xins
 	rm -rf iso

@@ -27,8 +27,15 @@ replacing matching system files while preserving other files. An existing
 nonblank, unrecognized image is left untouched and causes the install step to
 stop. Shut down QEMU before running the command so it is not using the image.
 The image also receives the `.xins` installer demo and the reusable wizard
-library. `make all-iso` remains an alias, and individual `install-*` targets
-remain available for selective updates.
+library. `make all` builds ECC from `programs/src/ecc/` and installs its
+executable as `/bin/ecc.xf`, with `/home/hello.c` as a starter source file.
+Run `ecc -target merlin-i386 -o /home/hello.xf /home/hello.c` in Merlin to
+compile that sample into a runnable Merlin executable. It also builds
+`programs/src/ecc/gui.c` with ECC itself and installs the GUI demo as
+`/bin/ecc_gui.xf`, with an editable copy at `/home/ecc_gui.c`. Run
+`ecc -target merlin-i386 -o /home/ecc_gui.xf /home/ecc_gui.c` to compile the
+GUI demo again inside Merlin. `make all-iso` remains an alias, and individual
+`install-*` targets remain available for selective updates.
 
 The Makefile builds `falcon/falconc` from `falcon/falconc.c` when needed.
 Required tools are GCC, GNU binutils with 32-bit x86 support (`as`, `ld`, and

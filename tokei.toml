@@ -1,0 +1,5 @@
+[languages.Falcon]
+extensions = ["fl"]
+line_comments = ["//"]
+multi_line_comments = [["/*", "*/"]]
+quotes = [["\"", "\""], ["'", "'"]]
