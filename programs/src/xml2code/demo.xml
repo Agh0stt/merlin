@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<Window title="XML2Code Demo" width="640" height="420" bg="0xF2F4F8">
+<Window title="XML2Code Demo" width="640" height="420" bg="0xF2F4F8" onload="init">
   <Rect x="0" y="0" width="640" height="52" color="0x26344A" />
   <Label id="heading" x="22" y="16" color="0xFFFFFF" text="Merlin XML UI" />
   <Label id="status" x="24" y="76" color="0x303030" text="Generated at build time; no XML parser at runtime." />
@@ -13,5 +13,14 @@
   </function>
   <function func-name="show_greeting" parameters="">
     <set-text id="status" value="Hello from an XML action!" />
+  </function>
+  <function func-name="init" parameters="">
+    <add-item id="items" text="Merlin native" value="1" />
+    <add-item id="items" text="XML generated" value="2" />
+    <add-item id="items" text="Ready to use" value="3" />
+    <add-item id="theme" text="Classic" value="0" />
+    <add-item id="theme" text="Sunset" value="1" />
+    <add-item id="theme" text="Teal" value="2" />
+    <select-item id="theme" index="1" />
   </function>
 </Window>

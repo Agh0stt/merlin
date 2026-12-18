@@ -71,7 +71,30 @@ empty. Function bodies contain XML actions instead of embedded C:
 
 `<call>` invokes another declared function and accepts either an empty paired
 tag or a self-closing tag. `<set-text>` updates a `Label`, `Button`, or
-`TextField` by its widget ID. The generator checks function names, missing
-references, target types, value limits, and recursive call cycles. A button
-without `onclick` keeps using its weak `on_ID_click()` callback, so existing
-apps keep their behavior.
+`TextField` by its widget ID. `<add-item>` appends a labeled item and integer
+value to a `ListBox` or `ComboBox`; `<select-item>` selects an item by its
+zero-based index. The optional `Window onload="function_name"` hook runs after
+all widgets are initialized and before the first draw, so it can populate
+controls before the user sees them:
+
+```xml
+<Window title="Picker" width="360" height="240" onload="init">
+  <ListBox id="items" x="12" y="12" width="180" height="120" />
+  <ComboBox id="theme" x="204" y="12" width="140" />
+  <function func-name="init" parameters="">
+    <add-item id="items" text="First" value="10" />
+    <add-item id="items" text="Second" value="20" />
+    <add-item id="theme" text="Classic" value="0" />
+    <add-item id="theme" text="Sunset" value="1" />
+    <select-item id="theme" index="1" />
+  </function>
+</Window>
+```
+
+The generator checks function names, missing references, target widget types,
+SDK item-label length, integer ranges, selection index bounds, and recursive
+call cycles. The Merlin SDK enforces the per-control 64-item limit. A startup
+action failure aborts UI initialization; a failed action during an event makes
+the generated runner close with an error (split-mode callers receive the
+error from `*_ui_handle_event`). A button without `onclick` keeps using its
+weak `on_ID_click()` callback, so existing apps keep their behavior.

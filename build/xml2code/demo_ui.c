@@ -4,6 +4,7 @@
 typedef struct demoUI {
     MerlinUIContext *context;
     int initialized;
+    int defer_draw;
     char text_heading[1024];
     char text_status[1024];
     MerlinTextField *textfield_name;
@@ -43,8 +44,9 @@ static void demo_ui_destroy_internal(demoUI *ui);
 
 static demoUI demo_ui_state;
 
-static void demo_xml_action_greet(void);
-static void demo_xml_action_show_greeting(void);
+static int demo_xml_action_greet(void);
+static int demo_xml_action_show_greeting(void);
+static int demo_xml_action_init(void);
 
 static int demo_ui_init_internal(demoUI *ui)
 {
@@ -65,6 +67,9 @@ static int demo_ui_init_internal(demoUI *ui)
     ui->combobox_theme = NewComboBox(310, 174, 200);
     if (ui->combobox_theme == 0 || UIAddComboBox(ui->context, ui->combobox_theme) < 0) goto fail;
     ui->initialized = 1;
+    ui->defer_draw = 1;
+    if (demo_xml_action_init() < 0) goto fail;
+    ui->defer_draw = 0;
     return 0;
 fail:
     demo_ui_destroy_internal(ui);
@@ -90,7 +95,7 @@ static int demo_ui_event_internal(demoUI *ui, const merlin_window_event *event)
     if (action == MERLIN_UI_EVENT_ACTIVATED) {
         if (activated == 0) on_name_click();
         if (activated == 1) on_hello_click();
-        if (activated == 2) demo_xml_action_greet();
+        if (activated == 2 && demo_xml_action_greet() < 0) return -1;
         if (activated == 3) on_items_click();
         if (activated == 4) on_theme_click();
     } else if (action == MERLIN_UI_EVENT_CHANGED) {
@@ -118,7 +123,7 @@ int demo_ui_set_heading(const char *text)
     demoUI *ui = &demo_ui_state;
     if (!ui->initialized || text == 0) return -1;
     if (demo_ui_copy_text(ui->text_heading, sizeof(ui->text_heading), text) < 0) return -1;
-    return demo_ui_draw_internal(ui);
+    return ui->defer_draw ? 0 : demo_ui_draw_internal(ui);
 }
 
 int demo_ui_set_status(const char *text)
@@ -126,7 +131,7 @@ int demo_ui_set_status(const char *text)
     demoUI *ui = &demo_ui_state;
     if (!ui->initialized || text == 0) return -1;
     if (demo_ui_copy_text(ui->text_status, sizeof(ui->text_status), text) < 0) return -1;
-    return demo_ui_draw_internal(ui);
+    return ui->defer_draw ? 0 : demo_ui_draw_internal(ui);
 }
 
 int demo_ui_set_name(const char *text)
@@ -134,7 +139,7 @@ int demo_ui_set_name(const char *text)
     demoUI *ui = &demo_ui_state;
     if (!ui->initialized) return -1;
     if (TextFieldSetValue(ui->textfield_name, text) < 0) return -1;
-    return demo_ui_draw_internal(ui);
+    return ui->defer_draw ? 0 : demo_ui_draw_internal(ui);
 }
 
 const char *demo_ui_get_name(void)
@@ -148,7 +153,7 @@ int demo_ui_set_hello(const char *text)
     if (!ui->initialized || text == 0) return -1;
     if (demo_ui_copy_text(ui->text_hello, sizeof(ui->text_hello), text) < 0) return -1;
     ui->button_hello.label = ui->text_hello;
-    return demo_ui_draw_internal(ui);
+    return ui->defer_draw ? 0 : demo_ui_draw_internal(ui);
 }
 
 int demo_ui_set_xml_action(const char *text)
@@ -157,7 +162,7 @@ int demo_ui_set_xml_action(const char *text)
     if (!ui->initialized || text == 0) return -1;
     if (demo_ui_copy_text(ui->text_xml_action, sizeof(ui->text_xml_action), text) < 0) return -1;
     ui->button_xml_action.label = ui->text_xml_action;
-    return demo_ui_draw_internal(ui);
+    return ui->defer_draw ? 0 : demo_ui_draw_internal(ui);
 }
 
 int demo_ui_add_items(const char *label, int value)
@@ -165,7 +170,7 @@ int demo_ui_add_items(const char *label, int value)
     int result;
     if (!demo_ui_state.initialized) return -1;
     result = ListBoxAddItem(demo_ui_state.listbox_items, label, value);
-    if (result >= 0) demo_ui_draw_internal(&demo_ui_state);
+    if (result >= 0 && !demo_ui_state.defer_draw) (void)demo_ui_draw_internal(&demo_ui_state);
     return result;
 }
 
@@ -173,7 +178,7 @@ int demo_ui_select_items(int index)
 {
     if (!demo_ui_state.initialized) return -1;
     if (ListBoxSetSelected(demo_ui_state.listbox_items, index) < 0) return -1;
-    return demo_ui_draw_internal(&demo_ui_state);
+    return demo_ui_state.defer_draw ? 0 : demo_ui_draw_internal(&demo_ui_state);
 }
 
 int demo_ui_add_theme(const char *label, int value)
@@ -181,7 +186,7 @@ int demo_ui_add_theme(const char *label, int value)
     int result;
     if (!demo_ui_state.initialized) return -1;
     result = ComboBoxAddItem(demo_ui_state.combobox_theme, label, value);
-    if (result >= 0) demo_ui_draw_internal(&demo_ui_state);
+    if (result >= 0 && !demo_ui_state.defer_draw) (void)demo_ui_draw_internal(&demo_ui_state);
     return result;
 }
 
@@ -189,17 +194,31 @@ int demo_ui_select_theme(int index)
 {
     if (!demo_ui_state.initialized) return -1;
     if (ComboBoxSetSelected(demo_ui_state.combobox_theme, index) < 0) return -1;
-    return demo_ui_draw_internal(&demo_ui_state);
+    return demo_ui_state.defer_draw ? 0 : demo_ui_draw_internal(&demo_ui_state);
 }
 
-static void demo_xml_action_greet(void)
+static int demo_xml_action_greet(void)
 {
-    demo_xml_action_show_greeting();
+    if (demo_xml_action_show_greeting() < 0) return -1;
+    return 0;
 }
 
-static void demo_xml_action_show_greeting(void)
+static int demo_xml_action_show_greeting(void)
 {
-    (void)demo_ui_set_status("Hello from an XML action!");
+    if (demo_ui_set_status("Hello from an XML action!") < 0) return -1;
+    return 0;
+}
+
+static int demo_xml_action_init(void)
+{
+    if (demo_ui_add_items("Merlin native", 1) < 0) return -1;
+    if (demo_ui_add_items("XML generated", 2) < 0) return -1;
+    if (demo_ui_add_items("Ready to use", 3) < 0) return -1;
+    if (demo_ui_add_theme("Classic", 0) < 0) return -1;
+    if (demo_ui_add_theme("Sunset", 1) < 0) return -1;
+    if (demo_ui_add_theme("Teal", 2) < 0) return -1;
+    if (demo_ui_select_theme(1) < 0) return -1;
+    return 0;
 }
 
 int demo_ui_run(void)

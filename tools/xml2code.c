@@ -39,13 +39,16 @@ typedef struct Widget {
     int control_index;
 } Widget;
 
-typedef enum ActionKind { ACTION_CALL, ACTION_SET_TEXT } ActionKind;
+typedef enum ActionKind {
+    ACTION_CALL, ACTION_SET_TEXT, ACTION_ADD_ITEM, ACTION_SELECT_ITEM
+} ActionKind;
 
 typedef struct Action {
     ActionKind kind;
     char name[ID_CAP];
     char target_id[ID_CAP];
     char text[TEXT_CAP];
+    int value;
     int reference_index;
 } Action;
 
@@ -57,6 +60,7 @@ typedef struct XmlFunction {
 
 typedef struct Layout {
     char title[VALUE_CAP];
+    char onload[ID_CAP];
     int width, height;
     unsigned int bg;
     Widget widgets[MAX_WIDGETS];
@@ -612,6 +616,56 @@ static int parse_set_text(Parser *p, Layout *layout, XmlFunction *function,
     return append_action(p, layout, function, &action);
 }
 
+static int parse_add_item(Parser *p, Layout *layout, XmlFunction *function,
+    const Tag *tag)
+{
+    static const char *const allowed[] = { "id", "text", "value" };
+    const char *id, *text;
+    Action action;
+    if (!tag->self_closing) { fail(p, "<add-item> must be self-closing"); return 0; }
+    if (!attr_allowed(p, tag, allowed, sizeof(allowed) / sizeof(allowed[0]))) { return 0; }
+    id = required_attr(p, tag, "id");
+    text = required_attr(p, tag, "text");
+    if (id == NULL || text == NULL) { return 0; }
+    if (!c_identifier(id) || strlen(id) >= sizeof(action.target_id)) {
+        fail(p, "<add-item> id must be a short, non-keyword widget identifier");
+        return 0;
+    }
+    if (text[0] == '\0' || strlen(text) >= 64 || !text_is_single_line(text)) {
+        fail(p, "<add-item> text must contain 1..63 single-line bytes (Merlin SDK limit)");
+        return 0;
+    }
+    memset(&action, 0, sizeof(action));
+    action.kind = ACTION_ADD_ITEM;
+    strcpy(action.target_id, id);
+    strcpy(action.text, text);
+    action.reference_index = -1;
+    if (!parse_integer(p, tag, "value", 0, 1, INT_MIN, INT_MAX, &action.value)) { return 0; }
+    return append_action(p, layout, function, &action);
+}
+
+static int parse_select_item(Parser *p, Layout *layout, XmlFunction *function,
+    const Tag *tag)
+{
+    static const char *const allowed[] = { "id", "index" };
+    const char *id;
+    Action action;
+    if (!tag->self_closing) { fail(p, "<select-item> must be self-closing"); return 0; }
+    if (!attr_allowed(p, tag, allowed, sizeof(allowed) / sizeof(allowed[0]))) { return 0; }
+    id = required_attr(p, tag, "id");
+    if (id == NULL) { return 0; }
+    if (!c_identifier(id) || strlen(id) >= sizeof(action.target_id)) {
+        fail(p, "<select-item> id must be a short, non-keyword widget identifier");
+        return 0;
+    }
+    memset(&action, 0, sizeof(action));
+    action.kind = ACTION_SELECT_ITEM;
+    strcpy(action.target_id, id);
+    action.reference_index = -1;
+    if (!parse_integer(p, tag, "index", 0, 1, 0, 63, &action.value)) { return 0; }
+    return append_action(p, layout, function, &action);
+}
+
 static int parse_function(Parser *p, Layout *layout, const Tag *tag)
 {
     static const char *const allowed[] = { "func-name", "parameters" };
@@ -673,6 +727,10 @@ static int parse_function(Parser *p, Layout *layout, const Tag *tag)
             if (!parse_call(p, layout, function, &child)) { return 0; }
         } else if (!strcmp(child.name, "set-text")) {
             if (!parse_set_text(p, layout, function, &child)) { return 0; }
+        } else if (!strcmp(child.name, "add-item")) {
+            if (!parse_add_item(p, layout, function, &child)) { return 0; }
+        } else if (!strcmp(child.name, "select-item")) {
+            if (!parse_select_item(p, layout, function, &child)) { return 0; }
         } else {
             fail(p, "unsupported XML action <%s>", child.name);
             return 0;
@@ -725,21 +783,32 @@ static int validate_actions(Parser *p, Layout *layout)
             Widget *widget;
             action->reference_index = find_widget_index(layout, action->target_id);
             if (action->reference_index < 0) {
-                fail(p, "<set-text> references unknown widget '%s'", action->target_id);
+                fail(p, "XML action references unknown widget '%s'", action->target_id);
                 return 0;
             }
             widget = &layout->widgets[action->reference_index];
-            if (widget->kind != W_LABEL && widget->kind != W_BUTTON &&
-                widget->kind != W_TEXT_FIELD) {
-                fail(p, "<set-text> target '%s' is not a text-capable widget", action->target_id);
-                return 0;
-            }
-            if (strlen(action->text) >= TEXT_CAP ||
-                (widget->kind == W_TEXT_FIELD && strlen(action->text) >= (size_t)widget->max)) {
-                fail(p, "<set-text> value is too long for widget '%s'", action->target_id);
-                return 0;
+            if (action->kind == ACTION_SET_TEXT) {
+                if (widget->kind != W_LABEL && widget->kind != W_BUTTON &&
+                    widget->kind != W_TEXT_FIELD) {
+                    fail(p, "<set-text> target '%s' is not a text-capable widget", action->target_id);
+                    return 0;
+                }
+                if (strlen(action->text) >= TEXT_CAP ||
+                    (widget->kind == W_TEXT_FIELD && strlen(action->text) >= (size_t)widget->max)) {
+                    fail(p, "<set-text> value is too long for widget '%s'", action->target_id);
+                    return 0;
+                }
+            } else if (action->kind == ACTION_ADD_ITEM || action->kind == ACTION_SELECT_ITEM) {
+                if (widget->kind != W_LIST_BOX && widget->kind != W_COMBO_BOX) {
+                    fail(p, "XML item action target '%s' is not a ListBox or ComboBox", action->target_id);
+                    return 0;
+                }
             }
         }
+    }
+    if (layout->onload[0] && find_function_index(layout, layout->onload) < 0) {
+        fail(p, "Window onload references unknown function '%s'", layout->onload);
+        return 0;
     }
     for (i = 0; i < layout->function_count; i++) {
         if (!validate_function_calls(p, layout, i, state)) { return 0; }
@@ -749,8 +818,8 @@ static int validate_actions(Parser *p, Layout *layout)
 
 static int parse_layout(Parser *p, Layout *layout)
 {
-    Tag tag; const char *const window_attrs[] = { "title", "width", "height", "bg" };
-    const char *title; int closed = 0;
+    Tag tag; const char *const window_attrs[] = { "title", "width", "height", "bg", "onload" };
+    const char *title, *onload; int closed = 0;
     memset(layout, 0, sizeof(*layout)); layout->bg = 0xc0c0c0u;
     if (p->length >= 3 && (unsigned char)p->data[0] == 0xef &&
         (unsigned char)p->data[1] == 0xbb && (unsigned char)p->data[2] == 0xbf) { p->pos = 3; p->column = 4; }
@@ -769,6 +838,14 @@ static int parse_layout(Parser *p, Layout *layout)
         return 0;
     }
     strcpy(layout->title, title);
+    onload = attribute(&tag, "onload");
+    if (onload != NULL) {
+        if (!c_identifier(onload) || strlen(onload) >= sizeof(layout->onload)) {
+            fail(p, "Window onload must name a short, non-keyword function");
+            return 0;
+        }
+        strcpy(layout->onload, onload);
+    }
     if (!parse_integer(p, &tag, "width", 0, 1, 64, 1024, &layout->width) ||
         !parse_integer(p, &tag, "height", 0, 1, 48, 768, &layout->height) ||
         !parse_color(p, &tag, "bg", 0, 0xc0c0c0u, &layout->bg)) { return 0; }
@@ -878,7 +955,7 @@ static int is_control(const Widget *w)
 static void emit_struct(FILE *out, const Layout *layout, const char *prefix)
 {
     int i;
-    fprintf(out, "typedef struct %sUI {\n    MerlinUIContext *context;\n    int initialized;\n", prefix);
+    fprintf(out, "typedef struct %sUI {\n    MerlinUIContext *context;\n    int initialized;\n    int defer_draw;\n", prefix);
     for (i = 0; i < layout->count; i++) {
         const Widget *w = &layout->widgets[i];
         if (w->kind == W_BUTTON) fprintf(out, "    NewButton button_%s;\n    char text_%s[%d];\n", w->id, w->id, TEXT_CAP);
@@ -978,13 +1055,14 @@ static void emit_source_preamble(FILE *out, const Layout *layout,
         fprintf(out, "static %sUI *%s_xml_action_ui;\n\n", prefix, prefix);
     }
     for (i = 0; i < layout->function_count; i++) {
-        fprintf(out, "static void %s_xml_action_%s(void);\n", prefix,
+        fprintf(out, "static int %s_xml_action_%s(void);\n", prefix,
             layout->functions[i].name);
     }
     if (layout->function_count != 0) { fputc('\n', out); }
 }
 
-static void emit_init(FILE *out, const Layout *layout, const char *prefix)
+static void emit_init(FILE *out, const Layout *layout, const char *prefix,
+    enum OutputMode mode)
 {
     int i;
     fprintf(out, "static int %s_ui_init_internal(%sUI *ui)\n{\n    if (ui == 0) return -1;\n    memset(ui, 0, sizeof(*ui));\n    ui->context = NewUIContext();\n    if (ui->context == 0) return -1;\n", prefix, prefix);
@@ -1008,7 +1086,21 @@ static void emit_init(FILE *out, const Layout *layout, const char *prefix)
                 w->id, w->x, w->y, w->width, w->id, w->id);
         }
     }
-    fputs("    ui->initialized = 1;\n    return 0;\nfail:\n", out);
+    fputs("    ui->initialized = 1;\n", out);
+    if (mode == MODE_SPLIT) {
+        fprintf(out, "    %s_xml_action_ui = ui;\n", prefix);
+    }
+    if (layout->onload[0]) {
+        fputs("    ui->defer_draw = 1;\n", out);
+        fprintf(out, "    if (%s_xml_action_%s() < 0) goto fail;\n",
+            prefix, layout->onload);
+        fputs("    ui->defer_draw = 0;\n", out);
+    }
+    fputs("    return 0;\nfail:\n", out);
+    if (mode == MODE_SPLIT) {
+        fprintf(out, "    if (%s_xml_action_ui == ui) %s_xml_action_ui = 0;\n",
+            prefix, prefix);
+    }
     fprintf(out, "    %s_ui_destroy_internal(ui);\n    return -1;\n}\n\n", prefix);
 }
 
@@ -1036,7 +1128,7 @@ static void emit_draw(FILE *out, const Layout *layout, const char *prefix,
     for (i = 0; i < layout->count; i++) {
         const Widget *w = &layout->widgets[i];
         if (w->kind == W_BUTTON && w->onclick[0]) {
-            fprintf(out, "        if (activated == %d) %s_xml_action_%s();\n",
+            fprintf(out, "        if (activated == %d && %s_xml_action_%s() < 0) return -1;\n",
                 w->control_index, prefix, w->onclick);
         } else if (is_control(w)) {
             fprintf(out, "        if (activated == %d) on_%s_click();\n",
@@ -1057,25 +1149,44 @@ static void emit_xml_actions(FILE *out, const Layout *layout,
     int i, j;
     for (i = 0; i < layout->function_count; i++) {
         const XmlFunction *function = &layout->functions[i];
-        fprintf(out, "static void %s_xml_action_%s(void)\n{\n", prefix,
+        fprintf(out, "static int %s_xml_action_%s(void)\n{\n", prefix,
             function->name);
         for (j = 0; j < function->action_count; j++) {
             const Action *action = &layout->actions[function->action_start + j];
             if (action->kind == ACTION_CALL) {
-                fprintf(out, "    %s_xml_action_%s();\n", prefix,
+                fprintf(out, "    if (%s_xml_action_%s() < 0) return -1;\n", prefix,
                     layout->functions[action->reference_index].name);
             } else if (mode == MODE_SPLIT) {
-                fprintf(out, "    if (%s_xml_action_ui != 0) (void)%s_ui_set_%s(%s_xml_action_ui, ",
-                    prefix, prefix, action->target_id, prefix);
-                c_string(out, action->text);
-                fputs(");\n", out);
+                if (action->kind == ACTION_SET_TEXT) {
+                    fprintf(out, "    if (%s_xml_action_ui == 0 || %s_ui_set_%s(%s_xml_action_ui, ",
+                        prefix, prefix, action->target_id, prefix);
+                    c_string(out, action->text);
+                    fputs(") < 0) return -1;\n", out);
+                } else if (action->kind == ACTION_ADD_ITEM) {
+                    fprintf(out, "    if (%s_xml_action_ui == 0 || %s_ui_add_%s(%s_xml_action_ui, ",
+                        prefix, prefix, action->target_id, prefix);
+                    c_string(out, action->text);
+                    fprintf(out, ", %d) < 0) return -1;\n", action->value);
+                } else {
+                    fprintf(out, "    if (%s_xml_action_ui == 0 || %s_ui_select_%s(%s_xml_action_ui, %d) < 0) return -1;\n",
+                        prefix, prefix, action->target_id, prefix, action->value);
+                }
             } else {
-                fprintf(out, "    (void)%s_ui_set_%s(", prefix, action->target_id);
-                c_string(out, action->text);
-                fputs(");\n", out);
+                if (action->kind == ACTION_SET_TEXT) {
+                    fprintf(out, "    if (%s_ui_set_%s(", prefix, action->target_id);
+                    c_string(out, action->text);
+                    fputs(") < 0) return -1;\n", out);
+                } else if (action->kind == ACTION_ADD_ITEM) {
+                    fprintf(out, "    if (%s_ui_add_%s(", prefix, action->target_id);
+                    c_string(out, action->text);
+                    fprintf(out, ", %d) < 0) return -1;\n", action->value);
+                } else {
+                    fprintf(out, "    if (%s_ui_select_%s(%d) < 0) return -1;\n",
+                        prefix, action->target_id, action->value);
+                }
             }
         }
-        fputs("}\n\n", out);
+        fputs("    return 0;\n}\n\n", out);
     }
 }
 
@@ -1133,22 +1244,22 @@ static void emit_public_widget_functions_full(FILE *out, const Layout *layout,
             fprintf(out, "int %s_ui_set_%s(const char *text)\n{\n    %sUI *ui = &%s_ui_state;\n    if (!ui->initialized || text == 0) return -1;\n", prefix, w->id, prefix, prefix);
             fprintf(out, "    if (%s_ui_copy_text(ui->text_%s, sizeof(ui->text_%s), text) < 0) return -1;\n", prefix, w->id, w->id);
             if (w->kind == W_BUTTON) fprintf(out, "    ui->button_%s.label = ui->text_%s;\n", w->id, w->id);
-            fputs("    return " , out); fprintf(out, "%s_ui_draw_internal(ui);\n}\n\n", prefix);
+            fprintf(out, "    return ui->defer_draw ? 0 : %s_ui_draw_internal(ui);\n}\n\n", prefix);
         } else if (w->kind == W_TEXT_FIELD) {
-            fprintf(out, "int %s_ui_set_%s(const char *text)\n{\n    %sUI *ui = &%s_ui_state;\n    if (!ui->initialized) return -1;\n    if (TextFieldSetValue(ui->textfield_%s, text) < 0) return -1;\n    return %s_ui_draw_internal(ui);\n}\n\n",
+            fprintf(out, "int %s_ui_set_%s(const char *text)\n{\n    %sUI *ui = &%s_ui_state;\n    if (!ui->initialized) return -1;\n    if (TextFieldSetValue(ui->textfield_%s, text) < 0) return -1;\n    return ui->defer_draw ? 0 : %s_ui_draw_internal(ui);\n}\n\n",
                 prefix, w->id, prefix, prefix, w->id, prefix);
             fprintf(out, "const char *%s_ui_get_%s(void)\n{\n    return %s_ui_state.initialized ? TextFieldGetValue(%s_ui_state.textfield_%s) : 0;\n}\n\n",
                 prefix, w->id, prefix, prefix, w->id);
         } else if (w->kind == W_LIST_BOX) {
-            fprintf(out, "int %s_ui_add_%s(const char *label, int value)\n{\n    int result;\n    if (!%s_ui_state.initialized) return -1;\n    result = ListBoxAddItem(%s_ui_state.listbox_%s, label, value);\n    if (result >= 0) %s_ui_draw_internal(&%s_ui_state);\n    return result;\n}\n\n",
-                prefix, w->id, prefix, prefix, w->id, prefix, prefix);
-            fprintf(out, "int %s_ui_select_%s(int index)\n{\n    if (!%s_ui_state.initialized) return -1;\n    if (ListBoxSetSelected(%s_ui_state.listbox_%s, index) < 0) return -1;\n    return %s_ui_draw_internal(&%s_ui_state);\n}\n\n",
-                prefix, w->id, prefix, prefix, w->id, prefix, prefix);
+            fprintf(out, "int %s_ui_add_%s(const char *label, int value)\n{\n    int result;\n    if (!%s_ui_state.initialized) return -1;\n    result = ListBoxAddItem(%s_ui_state.listbox_%s, label, value);\n    if (result >= 0 && !%s_ui_state.defer_draw) (void)%s_ui_draw_internal(&%s_ui_state);\n    return result;\n}\n\n",
+                prefix, w->id, prefix, prefix, w->id, prefix, prefix, prefix);
+            fprintf(out, "int %s_ui_select_%s(int index)\n{\n    if (!%s_ui_state.initialized) return -1;\n    if (ListBoxSetSelected(%s_ui_state.listbox_%s, index) < 0) return -1;\n    return %s_ui_state.defer_draw ? 0 : %s_ui_draw_internal(&%s_ui_state);\n}\n\n",
+                prefix, w->id, prefix, prefix, w->id, prefix, prefix, prefix);
         } else if (w->kind == W_COMBO_BOX) {
-            fprintf(out, "int %s_ui_add_%s(const char *label, int value)\n{\n    int result;\n    if (!%s_ui_state.initialized) return -1;\n    result = ComboBoxAddItem(%s_ui_state.combobox_%s, label, value);\n    if (result >= 0) %s_ui_draw_internal(&%s_ui_state);\n    return result;\n}\n\n",
-                prefix, w->id, prefix, prefix, w->id, prefix, prefix);
-            fprintf(out, "int %s_ui_select_%s(int index)\n{\n    if (!%s_ui_state.initialized) return -1;\n    if (ComboBoxSetSelected(%s_ui_state.combobox_%s, index) < 0) return -1;\n    return %s_ui_draw_internal(&%s_ui_state);\n}\n\n",
-                prefix, w->id, prefix, prefix, w->id, prefix, prefix);
+            fprintf(out, "int %s_ui_add_%s(const char *label, int value)\n{\n    int result;\n    if (!%s_ui_state.initialized) return -1;\n    result = ComboBoxAddItem(%s_ui_state.combobox_%s, label, value);\n    if (result >= 0 && !%s_ui_state.defer_draw) (void)%s_ui_draw_internal(&%s_ui_state);\n    return result;\n}\n\n",
+                prefix, w->id, prefix, prefix, w->id, prefix, prefix, prefix);
+            fprintf(out, "int %s_ui_select_%s(int index)\n{\n    if (!%s_ui_state.initialized) return -1;\n    if (ComboBoxSetSelected(%s_ui_state.combobox_%s, index) < 0) return -1;\n    return %s_ui_state.defer_draw ? 0 : %s_ui_draw_internal(&%s_ui_state);\n}\n\n",
+                prefix, w->id, prefix, prefix, w->id, prefix, prefix, prefix);
         }
     }
 }
@@ -1157,7 +1268,7 @@ static void emit_common(FILE *out, const Layout *layout, const char *prefix,
     const char *header_name, enum OutputMode mode)
 {
     emit_source_preamble(out, layout, prefix, header_name, mode);
-    emit_init(out, layout, prefix);
+    emit_init(out, layout, prefix, mode);
     emit_draw(out, layout, prefix, mode);
     emit_destroy(out, layout, prefix);
     if (mode == MODE_SPLIT) {
