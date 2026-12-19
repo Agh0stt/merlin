@@ -18,6 +18,7 @@
 #define MAX_MACRO_NAME 128
 #define MAX_MACRO_VALUE 1024
 #define MAX_MACRO_PARAMS 32
+#define MAX_MACRO_TOKENS 65536
 #define MAX_MACRO_EXPANSION_DEPTH 32
 #define MAX_CONDITIONAL_DEPTH 64
 #define ECC_DIRECTIVE_LIMIT 8192
@@ -46,6 +47,18 @@ typedef struct {
     int active;
     int else_seen;
 } ConditionalFrame;
+typedef struct {
+    char *text;
+    size_t length;
+    int leading_space;
+    int kind;
+    int placemarker;
+} MacroToken;
+typedef struct {
+    MacroToken *items;
+    size_t count;
+    size_t capacity;
+} MacroTokenVector;
 
 static char *source;
 static size_t source_len, source_pos;
@@ -328,39 +341,271 @@ static void free_macro_arguments(char **arguments, int count) {
     int i;
     for (i = 0; i < count; ++i) { free(arguments[i]); arguments[i] = NULL; }
 }
-static int substitute_macro_parameters(const Macro *macro, char **arguments,
-                                       const char *variadic_arguments,
-                                       SourceBuffer *replacement) {
-    const char *p = macro->value;
+enum { MACRO_TOKEN_NORMAL, MACRO_TOKEN_IDENTIFIER, MACRO_TOKEN_PLACEMARKER };
+static void macro_tokens_destroy(MacroTokenVector *tokens) {
+    size_t i;
+    for (i = 0; i < tokens->count; ++i) free(tokens->items[i].text);
+    free(tokens->items); memset(tokens, 0, sizeof(*tokens));
+}
+static int macro_tokens_push(MacroTokenVector *tokens, const char *text,
+                             size_t length, int leading_space, int kind) {
+    MacroToken *grown; size_t capacity;
+    if (tokens->count >= MAX_MACRO_TOKENS) {
+        set_macro_expansion_error("macro replacement exceeds token limit"); return 0;
+    }
+    if (tokens->count == tokens->capacity) {
+        capacity = tokens->capacity ? tokens->capacity * 2 : 32;
+        if (capacity > MAX_MACRO_TOKENS) capacity = MAX_MACRO_TOKENS;
+        grown = (MacroToken *)realloc(tokens->items, capacity * sizeof(MacroToken));
+        if (!grown) { set_macro_expansion_error("out of memory tokenizing macro replacement"); return 0; }
+        tokens->items = grown; tokens->capacity = capacity;
+    }
+    memset(&tokens->items[tokens->count], 0, sizeof(tokens->items[tokens->count]));
+    if (kind != MACRO_TOKEN_PLACEMARKER) {
+        tokens->items[tokens->count].text = (char *)malloc(length + 1);
+        if (!tokens->items[tokens->count].text) {
+            set_macro_expansion_error("out of memory tokenizing macro replacement"); return 0;
+        }
+        memcpy(tokens->items[tokens->count].text, text, length);
+        tokens->items[tokens->count].text[length] = 0;
+    }
+    tokens->items[tokens->count].length = length;
+    tokens->items[tokens->count].leading_space = leading_space;
+    tokens->items[tokens->count].kind = kind;
+    tokens->items[tokens->count].placemarker = kind == MACRO_TOKEN_PLACEMARKER;
+    tokens->count++;
+    return 1;
+}
+static int macro_tokens_lex(const char *text, MacroTokenVector *tokens) {
+    const char *p = text;
     while (*p) {
-        if (*p == '"' || *p == '\'') {
-            char quote = *p++;
-            if (!buffer_append_char(replacement, quote)) return 0;
+        const char *start; size_t length; int leading_space = 0, kind;
+        for (;;) {
+            while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == '\f' || *p == '\v') {
+                leading_space = 1; p++;
+            }
+            if (p[0] == '/' && p[1] == '/') { while (*p) p++; break; }
+            if (p[0] == '/' && p[1] == '*') {
+                leading_space = 1; p += 2;
+                while (*p && !(p[0] == '*' && p[1] == '/')) p++;
+                if (!*p) { set_macro_expansion_error("unterminated comment in macro argument"); return 0; }
+                p += 2; continue;
+            }
+            break;
+        }
+        if (!*p) break;
+        start = p;
+        if (ident_start((unsigned char)*p)) {
+            kind = MACRO_TOKEN_IDENTIFIER; p++;
+            while (ident_part((unsigned char)*p)) p++;
+        } else if ((*p >= '0' && *p <= '9') || (*p == '.' && p[1] >= '0' && p[1] <= '9')) {
+            kind = MACRO_TOKEN_NORMAL; p++;
+            for (;;) {
+                char previous = p[-1];
+                if (ident_part((unsigned char)*p) || *p == '.') p++;
+                else if ((*p == '+' || *p == '-') &&
+                         (previous == 'e' || previous == 'E' || previous == 'p' || previous == 'P')) p++;
+                else break;
+            }
+        } else if (*p == '"' || *p == '\'') {
+            char quote = *p++; int closed = 0; kind = MACRO_TOKEN_NORMAL;
             while (*p) {
-                char c = *p++;
-                if (!buffer_append_char(replacement, c)) return 0;
-                if (c == '\\' && *p) {
-                    if (!buffer_append_char(replacement, *p++)) return 0;
-                } else if (c == quote) break;
+                if (*p == '\\' && p[1]) p += 2;
+                else if (*p++ == quote) { closed = 1; break; }
             }
-        } else if (ident_start((unsigned char)*p)) {
-            char name[MAX_MACRO_NAME]; size_t n = 0; int too_long = 0, index;
-            const char *start = p;
-            while (ident_part((unsigned char)*p)) {
-                if (n + 1 < sizeof(name)) name[n++] = *p;
-                else too_long = 1;
-                p++;
+            if (!closed) { set_macro_expansion_error("unterminated literal in macro replacement"); return 0; }
+        } else {
+            static const char *operators[] = {
+                "%:%:", ">>=", "<<=", "...", "##", "->", "++", "--", "<<", ">>",
+                "<=", ">=", "==", "!=", "&&", "||", "*=", "/=", "%=", "+=", "-=",
+                "&=", "^=", "|=", "<:", ":>", "<%", "%>", "%:", NULL
+            };
+            int i; length = 1; kind = MACRO_TOKEN_NORMAL;
+            for (i = 0; operators[i]; ++i) {
+                size_t op_length = strlen(operators[i]);
+                if (!strncmp(p, operators[i], op_length)) { length = op_length; break; }
             }
-            name[n] = 0;
-            index = too_long ? -1 : macro_parameter_index(macro, name);
-            if (index >= 0) {
-                if (!source_buffer_append(replacement, arguments[index], strlen(arguments[index]))) return 0;
-            } else if (!too_long && macro->variadic && !strcmp(name, "__VA_ARGS__")) {
-                if (!source_buffer_append(replacement, variadic_arguments, strlen(variadic_arguments))) return 0;
-            } else if (!source_buffer_append(replacement, start, (size_t)(p - start))) return 0;
-        } else if (!buffer_append_char(replacement, *p++)) return 0;
+            p += length;
+        }
+        length = (size_t)(p - start);
+        if (!macro_tokens_push(tokens, start, length, leading_space, kind)) return 0;
     }
     return 1;
+}
+static int macro_tokens_append(MacroTokenVector *destination,
+                               const MacroTokenVector *source,
+                               int first_leading_space) {
+    size_t i;
+    for (i = 0; i < source->count; ++i) {
+        const MacroToken *token = &source->items[i];
+        int leading = i ? token->leading_space : first_leading_space;
+        int kind = token->placemarker ? MACRO_TOKEN_PLACEMARKER :
+            (token->kind == MACRO_TOKEN_IDENTIFIER ? MACRO_TOKEN_IDENTIFIER : MACRO_TOKEN_NORMAL);
+        if (!macro_tokens_push(destination, token->text ? token->text : "",
+                               token->length, leading, kind)) return 0;
+    }
+    return 1;
+}
+static int macro_tokens_single_token(const char *text) {
+    MacroTokenVector tokens; int valid;
+    memset(&tokens, 0, sizeof(tokens));
+    valid = macro_tokens_lex(text, &tokens) && tokens.count == 1 &&
+        !tokens.items[0].leading_space && tokens.items[0].length == strlen(text);
+    macro_tokens_destroy(&tokens);
+    return valid;
+}
+static int macro_tokens_paste_last(MacroTokenVector *destination,
+                                   const MacroToken *right) {
+    MacroToken *left; char *combined;
+    if (!destination->count) {
+        set_macro_expansion_error("## has no left preprocessing token"); return 0;
+    }
+    left = &destination->items[destination->count - 1];
+    if (left->placemarker && right->placemarker) return 1;
+    if (left->placemarker) {
+        free(left->text); left->text = NULL;
+        if (right->length) {
+            left->text = (char *)malloc(right->length + 1);
+            if (!left->text) { set_macro_expansion_error("out of memory applying ##"); return 0; }
+            memcpy(left->text, right->text, right->length + 1);
+        }
+        left->length = right->length; left->placemarker = right->placemarker;
+        left->kind = right->kind;
+        return 1;
+    }
+    if (right->placemarker) return 1;
+    combined = (char *)malloc(left->length + right->length + 1);
+    if (!combined) { set_macro_expansion_error("out of memory applying ##"); return 0; }
+    memcpy(combined, left->text, left->length);
+    memcpy(combined + left->length, right->text, right->length);
+    combined[left->length + right->length] = 0;
+    if (!macro_tokens_single_token(combined)) {
+        free(combined); set_macro_expansion_error("## did not produce one valid preprocessing token"); return 0;
+    }
+    free(left->text); left->text = combined; left->length += right->length;
+    left->placemarker = 0; left->kind = MACRO_TOKEN_NORMAL;
+    return 1;
+}
+static int macro_argument_string(const char *argument, MacroToken *result) {
+    MacroTokenVector tokens; SourceBuffer literal; size_t i, j;
+    memset(&tokens, 0, sizeof(tokens)); memset(&literal, 0, sizeof(literal));
+    if (!macro_tokens_lex(argument, &tokens) || !buffer_append_char(&literal, '"')) goto fail;
+    for (i = 0; i < tokens.count; ++i) {
+        MacroToken *token = &tokens.items[i];
+        if (i && token->leading_space && !buffer_append_char(&literal, ' ')) goto fail;
+        for (j = 0; j < token->length; ++j) {
+            char c = token->text[j];
+            if ((c == '\\' || c == '"') && !buffer_append_char(&literal, '\\')) goto fail;
+            if (!buffer_append_char(&literal, c)) goto fail;
+        }
+    }
+    if (!buffer_append_char(&literal, '"')) goto fail;
+    result->text = literal.data; result->length = literal.length;
+    result->leading_space = 0; result->placemarker = 0;
+    macro_tokens_destroy(&tokens);
+    return 1;
+fail:
+    macro_tokens_destroy(&tokens); free(literal.data);
+    set_macro_expansion_error("could not stringify macro argument"); return 0;
+}
+static int substitute_macro_parameters(const Macro *macro, char **raw_arguments,
+                                       char **expanded_arguments,
+                                       const char *raw_variadic_arguments,
+                                       const char *expanded_variadic_arguments,
+                                       SourceBuffer *replacement) {
+    MacroTokenVector body, output; size_t i;
+    int paste_pending = 0;
+    memset(&body, 0, sizeof(body)); memset(&output, 0, sizeof(output));
+    if (!macro_tokens_lex(macro->value, &body)) goto fail;
+    for (i = 0; i < body.count; ++i) {
+        MacroToken *token = &body.items[i];
+        int parameter = token->kind == MACRO_TOKEN_IDENTIFIER ?
+            macro_parameter_index(macro, token->text) : -1;
+        int variadic_parameter = macro->variadic && token->kind == MACRO_TOKEN_IDENTIFIER &&
+            !strcmp(token->text, "__VA_ARGS__");
+        MacroTokenVector sequence; const char *argument_text = NULL;
+        int adjacent_paste;
+        memset(&sequence, 0, sizeof(sequence));
+        if (!token->placemarker && token->kind == MACRO_TOKEN_NORMAL &&
+            !strcmp(token->text, "#")) {
+            MacroToken stringified; MacroToken *parameter_token;
+            int string_parameter, string_variadic;
+            if (i + 1 >= body.count) {
+                set_macro_expansion_error("# must precede a macro parameter"); goto fail;
+            }
+            parameter_token = &body.items[i + 1];
+            string_parameter = parameter_token->kind == MACRO_TOKEN_IDENTIFIER ?
+                macro_parameter_index(macro, parameter_token->text) : -1;
+            string_variadic = macro->variadic && parameter_token->kind == MACRO_TOKEN_IDENTIFIER &&
+                !strcmp(parameter_token->text, "__VA_ARGS__");
+            if (string_parameter < 0 && !string_variadic) {
+                set_macro_expansion_error("# must precede a macro parameter"); goto fail;
+            }
+            argument_text = string_parameter >= 0 ? raw_arguments[string_parameter] : raw_variadic_arguments;
+            memset(&stringified, 0, sizeof(stringified));
+            if (!macro_argument_string(argument_text ? argument_text : "", &stringified)) goto fail;
+            if (!macro_tokens_push(&output, stringified.text, stringified.length,
+                                  token->leading_space, MACRO_TOKEN_NORMAL)) {
+                free(stringified.text); goto fail;
+            }
+            free(stringified.text); i++; continue;
+        }
+        if (!token->placemarker && token->kind == MACRO_TOKEN_NORMAL &&
+            !strcmp(token->text, "##")) {
+            if (paste_pending || !output.count) {
+                set_macro_expansion_error("## must have a token on each side"); goto fail;
+            }
+            paste_pending = 1; continue;
+        }
+        adjacent_paste = paste_pending || (i + 1 < body.count &&
+            !body.items[i + 1].placemarker && body.items[i + 1].kind == MACRO_TOKEN_NORMAL &&
+            !strcmp(body.items[i + 1].text, "##"));
+        if (parameter >= 0) argument_text = adjacent_paste ? raw_arguments[parameter] : expanded_arguments[parameter];
+        else if (variadic_parameter) argument_text = adjacent_paste ? raw_variadic_arguments : expanded_variadic_arguments;
+        if (argument_text) {
+            if (!macro_tokens_lex(argument_text, &sequence)) { macro_tokens_destroy(&sequence); goto fail; }
+        } else if (!macro_tokens_push(&sequence, token->text, token->length,
+                                     token->leading_space, token->kind)) {
+            macro_tokens_destroy(&sequence); goto fail;
+        }
+        if (paste_pending) {
+            MacroToken empty; MacroToken *right;
+            if (!sequence.count) {
+                memset(&empty, 0, sizeof(empty)); empty.placemarker = 1;
+                if (!macro_tokens_paste_last(&output, &empty)) { macro_tokens_destroy(&sequence); goto fail; }
+            } else {
+                right = &sequence.items[0];
+                if (!macro_tokens_paste_last(&output, right)) { macro_tokens_destroy(&sequence); goto fail; }
+                if (sequence.count > 1) {
+                    MacroTokenVector tail; memset(&tail, 0, sizeof(tail));
+                    tail.items = sequence.items + 1; tail.count = tail.capacity = sequence.count - 1;
+                    if (!macro_tokens_append(&output, &tail, 0)) { macro_tokens_destroy(&sequence); goto fail; }
+                    tail.items = NULL; tail.count = tail.capacity = 0;
+                }
+            }
+            paste_pending = 0;
+        } else if (!sequence.count && adjacent_paste) {
+            if (!macro_tokens_push(&output, "", 0, token->leading_space, MACRO_TOKEN_PLACEMARKER)) {
+                macro_tokens_destroy(&sequence); goto fail;
+            }
+        } else if (sequence.count && !macro_tokens_append(&output, &sequence, token->leading_space)) {
+            macro_tokens_destroy(&sequence); goto fail;
+        }
+        macro_tokens_destroy(&sequence);
+    }
+    if (paste_pending) { set_macro_expansion_error("## is missing its right token"); goto fail; }
+    for (i = 0; i < output.count; ++i) {
+        MacroToken *token = &output.items[i];
+        if (token->placemarker) continue;
+        if (replacement->length && token->leading_space && !buffer_append_char(replacement, ' ')) goto fail;
+        if (!source_buffer_append(replacement, token->text, token->length)) goto fail;
+    }
+    macro_tokens_destroy(&body); macro_tokens_destroy(&output);
+    return 1;
+fail:
+    macro_tokens_destroy(&body); macro_tokens_destroy(&output);
+    if (!macro_expansion_error[0]) set_macro_expansion_error("macro replacement exceeds size or memory limit");
+    return 0;
 }
 static int expand_function_macro(int index, const char **cursor,
                                  SourceBuffer *output, int depth,
@@ -371,8 +616,9 @@ static int expand_function_macro(int index, const char **cursor,
     int argument_count = 0, expanded_count = 0, supplied_count, parsed, i;
     const char *after_call = *cursor;
     Macro *macro = &macros[index];
-    SourceBuffer replacement, joined;
+    SourceBuffer replacement, joined, raw_joined;
     memset(&replacement, 0, sizeof(replacement)); memset(&joined, 0, sizeof(joined));
+    memset(&raw_joined, 0, sizeof(raw_joined));
     parsed = macro_invocation_arguments(&after_call, raw_arguments, &argument_count);
     if (!parsed) return 0;
     if (parsed < 0) goto fail;
@@ -396,7 +642,6 @@ static int expand_function_macro(int index, const char **cursor,
         if (!expand_macro_text(raw_arguments[i], &expanded, depth + 1, preserve_defined)) {
             free(expanded.data); goto fail;
         }
-        free(raw_arguments[i]); raw_arguments[i] = NULL;
         expanded_arguments[i] = expanded.data;
         if (!expanded_arguments[i]) {
             expanded_arguments[i] = (char *)malloc(1);
@@ -408,12 +653,15 @@ static int expand_function_macro(int index, const char **cursor,
     supplied_count = argument_count;
     if (macro->variadic) {
         for (i = macro->parameter_count; i < supplied_count; ++i) {
-            if (i > macro->parameter_count && !buffer_append_char(&joined, ',')) goto fail;
+            if (i > macro->parameter_count &&
+                (!buffer_append_char(&joined, ',') || !buffer_append_char(&raw_joined, ','))) goto fail;
             if (!source_buffer_append(&joined, expanded_arguments[i], strlen(expanded_arguments[i]))) goto fail;
+            if (!source_buffer_append(&raw_joined, raw_arguments[i], strlen(raw_arguments[i]))) goto fail;
         }
         variadic_arguments = joined.data;
     }
-    if (!substitute_macro_parameters(macro, expanded_arguments,
+    if (!substitute_macro_parameters(macro, raw_arguments, expanded_arguments,
+                                     raw_joined.data ? raw_joined.data : "",
                                      variadic_arguments ? variadic_arguments : "",
                                      &replacement)) goto fail;
     macro->expanding = 1;
@@ -427,13 +675,13 @@ static int expand_function_macro(int index, const char **cursor,
     *cursor = after_call;
     free_macro_arguments(raw_arguments, argument_count);
     free_macro_arguments(expanded_arguments, expanded_count);
-    free(joined.data); free(replacement.data);
+    free(joined.data); free(raw_joined.data); free(replacement.data);
     return 1;
 fail:
     macro->expanding = 0;
     free_macro_arguments(raw_arguments, MAX_ARGS);
     free_macro_arguments(expanded_arguments, expanded_count);
-    free(joined.data); free(replacement.data);
+    free(joined.data); free(raw_joined.data); free(replacement.data);
     return -1;
 }
 static int expand_macro_text(const char *text, SourceBuffer *output,

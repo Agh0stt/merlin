@@ -13,16 +13,31 @@ object-like macros, parentheses, unary `+`, `-`, `!`, and `~`, arithmetic,
 shifts, comparisons, bitwise operators, logical operators, and `?:`. Undefined
 identifiers in `#if` expressions evaluate to zero. Function-like macros support
 parameter substitution, nested calls, balanced parenthesized arguments, commas
-inside strings, and variadic `...`/`__VA_ARGS__`. Macro invocations must fit on
-one source line. `#pragma` is ignored; `#error` stops compilation when its
-branch is active.
+inside strings, variadic `...`/`__VA_ARGS__`, stringification with `#`, and
+token pasting with `##`. Stringification collapses comments and whitespace and
+escapes quotes and backslashes; token pasting must produce exactly one valid
+preprocessing token. Macro invocations must fit on one source line. `#pragma`
+is ignored; `#error` stops compilation when its branch is active.
 
 The supported SDK header subset includes function prototypes (including
 variadic prototypes), pointer parameters using declared `typedef` names, and
 integer enum constants. Struct typedef bodies are skipped so their pointer
 types can appear in prototypes; ECC does not yet support struct field access or
-struct-valued locals. Macro stringification and token-pasting operators (`#`
-and `##`) are not supported.
+struct-valued locals.
+
+```c
+#include "merlin.h"
+
+#define JOIN(a, b) a ## b
+#define STRINGIFY(value) #value
+
+int main(void)
+{
+    int value42 = 42;
+    printf("%s: %d\n", STRINGIFY(hello world), JOIN(value, 42));
+    return 0;
+}
+```
 
 ```c
 #include "merlin.h"
