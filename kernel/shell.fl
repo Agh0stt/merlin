@@ -4,11 +4,22 @@
 import "tasking"
 import "graphics"
 
+func shell_pget_repository_init() -> void {
+    if (fs_find("/etc/pget.conf")) { return }
+    if (g_fs_io_error) { return }
+    if (fs_create("/etc/pget.conf", 0) and
+        fs_write("/etc/pget.conf", "repo=https://repo-pget.pages.dev\n",
+            kstrlen("repo=https://repo-pget.pages.dev\n"))) {
+        vga_print("[ok] default PGet repository configured\n")
+    }
+}
+
 func shell_init() -> void {
     if (fs_init()) {
         vga_print("[ok] ATA disk detected, ")
         vga_print_dec(g_fs_disk_sectors)
         vga_print(" sectors available\n")
+        shell_pget_repository_init()
     } else {
         vga_set_color(0x0E)
         vga_print("[!!] no usable primary-master ATA disk detected\n")
