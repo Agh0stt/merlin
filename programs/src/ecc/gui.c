@@ -1,12 +1,5 @@
 /* Small Merlin GUI example compiled by ECC itself during `make all`. */
-extern int merlin_window_open(const char *title, int width, int height);
-extern int merlin_gui_fill_rect(int x, int y, int width, int height,
-    unsigned int color);
-extern int merlin_gui_draw_text(int x, int y, unsigned int color,
-    const char *text);
-extern int merlin_gui_present(void);
-extern int merlin_window_wait_event(int *event);
-extern int merlin_window_close(void);
+#include "merlin.h"
 
 int main(void)
 {
@@ -44,14 +37,15 @@ int main(void)
         if (merlin_window_wait_event(&event_type) < 0) {
             return 1;
         }
-        if (event_type == 1 &&
+        if (event_type == MERLIN_EVENT_KEY_DOWN &&
             (event_key == 27 || event_key == 'q' || event_key == 'Q')) {
             merlin_window_close();
             return 0;
         }
-        if (event_type == 1 || event_type == 4) {
+        if (event_type == MERLIN_EVENT_KEY_DOWN ||
+            event_type == MERLIN_EVENT_MOUSE_DOWN) {
             merlin_gui_fill_rect(24, 204, 390, 22, 0xF2F4F8);
-            if (event_type == 4) {
+            if (event_type == MERLIN_EVENT_MOUSE_DOWN) {
                 merlin_gui_draw_text(24, 208, 0x202A38,
                     "Mouse click received.");
             } else {

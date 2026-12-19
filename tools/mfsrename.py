@@ -26,7 +26,7 @@ def path_bytes(value: str) -> bytes:
     if (not encoded.startswith(b"/") or len(encoded) > 31
             or b"//" in encoded or b".." in encoded
             or encoded.rsplit(b"/", 1)[0] not in
-            {b"/bin", b"/ld", b"/boot", b"/home", b"/etc", b"/lib"}):
+            {b"/bin", b"/ld", b"/boot", b"/home", b"/etc", b"/lib", b"/include"}):
         fail("paths must be valid absolute MerlinFS file paths")
     return encoded
 

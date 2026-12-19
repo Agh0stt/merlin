@@ -11,12 +11,19 @@
 #define MAX_ARGS 32
 #define MAX_LOOPS 128
 #define MAX_STRINGS 512
+#define MAX_INCLUDE_DEPTH 16
+#define MAX_INCLUDE_FILES 64
+#define MAX_INCLUDE_DIRS 16
+#define ECC_PATH_CAP 512
+#define ECC_SOURCE_LIMIT (4u * 1024u * 1024u)
 
 typedef enum { T_EOF, T_ID, T_NUM, T_STR, T_CHAR, T_PUNCT } TokenKind;
 typedef struct { TokenKind kind; char text[TOKEN_TEXT]; int line; long number; } Token;
 typedef struct { char name[TOKEN_TEXT]; int offset; int parameter; int scope; } Variable;
 typedef struct { char name[TOKEN_TEXT]; long value; int initialized; } Global;
+typedef struct { char name[TOKEN_TEXT]; long value; } Constant;
 typedef struct { char bytes[TOKEN_TEXT]; int length; int label; } StringLiteral;
+typedef struct { char *data; size_t length; size_t capacity; } SourceBuffer;
 
 static char *source;
 static size_t source_len, source_pos;
@@ -30,12 +37,21 @@ static int var_count, local_slots, max_slots, current_scope;
 static int call_temp_depth;
 static Global globals[MAX_VARS];
 static int global_count;
+static Constant constants[MAX_VARS];
+static int constant_count;
 static StringLiteral strings[MAX_STRINGS];
 static int string_count;
 static int label_id, loop_break[MAX_LOOPS], loop_continue[MAX_LOOPS], loop_depth;
 static int failed;
 static char error_message[256];
 static int target_merlin;
+static char include_dirs[MAX_INCLUDE_DIRS][ECC_PATH_CAP];
+static int include_dir_count;
+static char included_files[MAX_INCLUDE_FILES][ECC_PATH_CAP];
+static int included_file_count;
+static char typedef_names[MAX_VARS][TOKEN_TEXT];
+static int typedef_count;
+static char preprocess_error[256];
 
 static int ch_at(size_t p) { return p < source_len ? (unsigned char)source[p] : 0; }
 static int ident_start(int c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; }
@@ -47,6 +63,199 @@ static void copy_text(char *dst, size_t capacity, const char *src) {
 }
 static void set_error(const char *message) {
     if (!failed) { failed = 1; copy_text(error_message, sizeof(error_message), message); }
+}
+
+static int source_buffer_append(SourceBuffer *buffer, const char *data, size_t length) {
+    size_t needed, capacity;
+    char *grown;
+    if (length > ECC_SOURCE_LIMIT || buffer->length > ECC_SOURCE_LIMIT - length) return 0;
+    needed = buffer->length + length + 1;
+    if (needed > buffer->capacity) {
+        capacity = buffer->capacity ? buffer->capacity : 4096;
+        while (capacity < needed) {
+            if (capacity > ECC_SOURCE_LIMIT / 2) { capacity = ECC_SOURCE_LIMIT + 1; break; }
+            capacity *= 2;
+        }
+        if (capacity > ECC_SOURCE_LIMIT + 1) return 0;
+        grown = (char *)realloc(buffer->data, capacity);
+        if (!grown) return 0;
+        buffer->data = grown; buffer->capacity = capacity;
+    }
+    memcpy(buffer->data + buffer->length, data, length);
+    buffer->length += length; buffer->data[buffer->length] = 0;
+    return 1;
+}
+
+static int path_is_absolute(const char *path) {
+    return path[0] == '/' || path[0] == '\\' ||
+        (ident_start((unsigned char)path[0]) && path[1] == ':');
+}
+static int path_exists(const char *path) {
+    FILE *file = fopen(path, "rb");
+    if (!file) return 0;
+    fclose(file); return 1;
+}
+static int join_path(char *result, size_t capacity, const char *directory,
+                     const char *name) {
+    size_t length = strlen(directory);
+    int written = snprintf(result, capacity, "%s%s%s", directory,
+        (length && directory[length - 1] != '/' && directory[length - 1] != '\\') ? "/" : "", name);
+    return written >= 0 && (size_t)written < capacity;
+}
+static int find_include_path(const char *including_file, const char *name,
+                             int quoted, char *result, size_t capacity) {
+    char directory[ECC_PATH_CAP];
+    const char *slash, *backslash;
+    int i;
+    if (path_is_absolute(name)) {
+        if (strlen(name) >= capacity) return 0;
+        copy_text(result, capacity, name); return path_exists(result);
+    }
+    slash = strrchr(including_file, '/'); backslash = strrchr(including_file, '\\');
+    if (backslash && (!slash || backslash > slash)) slash = backslash;
+    if (quoted && slash) {
+        size_t length = (size_t)(slash - including_file);
+        if (length < sizeof(directory)) {
+            if (!length && *slash == '/') { directory[0] = '/'; directory[1] = 0; length = 1; }
+            else { memcpy(directory, including_file, length); directory[length] = 0; }
+            if (join_path(result, capacity, directory, name) && path_exists(result)) return 1;
+        }
+    } else if (quoted && join_path(result, capacity, ".", name) && path_exists(result)) return 1;
+    for (i = 0; i < include_dir_count; ++i)
+        if (join_path(result, capacity, include_dirs[i], name) && path_exists(result)) return 1;
+    if (join_path(result, capacity, "include", name) && path_exists(result)) return 1;
+    if (join_path(result, capacity, "/include", name) && path_exists(result)) return 1;
+    return 0;
+}
+static int was_included(const char *path) {
+    int i;
+    for (i = 0; i < included_file_count; ++i)
+        if (!strcmp(included_files[i], path)) return 1;
+    return 0;
+}
+static int preprocess_file(const char *path, SourceBuffer *output, int depth);
+static const char *skip_space(const char *p) {
+    while (*p == ' ' || *p == '\t' || *p == '\r') p++;
+    return p;
+}
+static int integer_digit(int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+static unsigned int parse_integer_bits(const char *text, const char **end) {
+    const char *p = text;
+    unsigned int value = 0;
+    int base = 10, digits = 0, digit;
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) { base = 16; p += 2; }
+    else if (p[0] == '0' && p[1] >= '0' && p[1] <= '7') { base = 8; p++; digits = 1; }
+    while ((digit = integer_digit((unsigned char)*p)) >= 0 && digit < base) {
+        value = value * (unsigned int)base + (unsigned int)digit; p++; digits++;
+    }
+    if (!digits && text[0] == '0' && text[1] != 'x' && text[1] != 'X') digits = 1;
+    if (end) *end = digits ? p : text;
+    return value;
+}
+static int process_directive(const char *line, const char *path,
+                             SourceBuffer *output, int depth) {
+    const char *p = skip_space(line);
+    char directive[32]; size_t d = 0;
+    if (*p != '#') return 0;
+    p = skip_space(p + 1);
+    while (ident_part((unsigned char)*p) && d + 1 < sizeof(directive)) directive[d++] = *p++;
+    directive[d] = 0; p = skip_space(p);
+    if (!strcmp(directive, "include")) {
+        char name[ECC_PATH_CAP], resolved[ECC_PATH_CAP]; size_t n = 0;
+        int quoted; char delimiter;
+        if (*p != '"' && *p != '<') {
+            snprintf(preprocess_error, sizeof(preprocess_error), "%s: malformed #include", path); return -1;
+        }
+        quoted = *p == '"'; delimiter = quoted ? '"' : '>'; p++;
+        while (*p && *p != delimiter && n + 1 < sizeof(name)) name[n++] = *p++;
+        name[n] = 0;
+        if (*p != delimiter || !n) {
+            snprintf(preprocess_error, sizeof(preprocess_error), "%s: malformed or oversized #include", path); return -1;
+        }
+        if (!find_include_path(path, name, quoted, resolved, sizeof(resolved))) {
+            snprintf(preprocess_error, sizeof(preprocess_error), "%s: cannot find include '%s' (use -I DIR)", path, name); return -1;
+        }
+        if (!preprocess_file(resolved, output, depth + 1)) return -1;
+        return source_buffer_append(output, "\n", 1) ? 1 : -1;
+    }
+    if (!strcmp(directive, "define")) {
+        char name[TOKEN_TEXT]; size_t n = 0;
+        const char *literal_start, *literal_end, *end, *number;
+        int negative;
+        unsigned int value;
+        if (!ident_start((unsigned char)*p)) return 1;
+        while (ident_part((unsigned char)*p) && n + 1 < sizeof(name)) name[n++] = *p++;
+        name[n] = 0;
+        if (*p == '(') return 1; /* function-like macro */
+        p = skip_space(p);
+        if (!*p || *p == '\n' || *p == '\r') return 1;
+        literal_start = p; negative = *p == '-'; number = negative ? p + 1 : p;
+        value = parse_integer_bits(number, &literal_end);
+        if (literal_end == number) return 1;
+        end = literal_end;
+        while (*end == 'u' || *end == 'U' || *end == 'l' || *end == 'L') end++;
+        end = skip_space(end);
+        if (*end && *end != '\n' && *end != '\r' && strncmp(end, "//", 2)) return 1;
+        (void)value;
+        if (!source_buffer_append(output, "enum { ", 7) ||
+            !source_buffer_append(output, name, strlen(name)) ||
+            !source_buffer_append(output, " = ", 3) ||
+            !source_buffer_append(output, literal_start, (size_t)(literal_end - literal_start)) ||
+            !source_buffer_append(output, " };\n", 4)) return -1;
+        return 1;
+    }
+    /* Include guards and other directives are ignored; files are included once. */
+    return 1;
+}
+static int preprocess_file(const char *path, SourceBuffer *output, int depth) {
+    FILE *file;
+    long file_size;
+    char *contents;
+    size_t read_size, offset = 0;
+    if (depth > MAX_INCLUDE_DEPTH) {
+        snprintf(preprocess_error, sizeof(preprocess_error), "%s: include nesting exceeds %d", path, MAX_INCLUDE_DEPTH); return 0;
+    }
+    if (was_included(path)) return 1;
+    if (included_file_count >= MAX_INCLUDE_FILES) {
+        snprintf(preprocess_error, sizeof(preprocess_error), "too many included files (limit %d)", MAX_INCLUDE_FILES); return 0;
+    }
+    copy_text(included_files[included_file_count++], ECC_PATH_CAP, path);
+    file = fopen(path, "rb");
+    if (!file) { snprintf(preprocess_error, sizeof(preprocess_error), "cannot open '%s'", path); return 0; }
+    if (fseek(file, 0, SEEK_END) != 0 || (file_size = ftell(file)) < 0 ||
+        fseek(file, 0, SEEK_SET) != 0 || (unsigned long)file_size > ECC_SOURCE_LIMIT) {
+        snprintf(preprocess_error, sizeof(preprocess_error), "cannot size '%s' or file exceeds %u bytes", path, ECC_SOURCE_LIMIT);
+        fclose(file); return 0;
+    }
+    contents = (char *)malloc((size_t)file_size + 1);
+    if (!contents) { snprintf(preprocess_error, sizeof(preprocess_error), "out of memory reading '%s'", path); fclose(file); return 0; }
+    read_size = fread(contents, 1, (size_t)file_size, file); fclose(file);
+    if (read_size != (size_t)file_size) { snprintf(preprocess_error, sizeof(preprocess_error), "failed reading '%s'", path); free(contents); return 0; }
+    contents[read_size] = 0;
+    while (offset < read_size) {
+        size_t line_start = offset, line_length;
+        int result;
+        while (offset < read_size && contents[offset] != '\n') offset++;
+        if (offset < read_size) offset++;
+        line_length = offset - line_start;
+        {
+            char saved = contents[offset ? offset - 1 : offset];
+            if (offset > line_start && saved == '\n') contents[offset - 1] = 0;
+            result = process_directive(contents + line_start, path, output, depth);
+            if (offset > line_start && saved == '\n') contents[offset - 1] = saved;
+        }
+        if (result < 0) { free(contents); return 0; }
+        if (!result && !source_buffer_append(output, contents + line_start, line_length)) {
+            snprintf(preprocess_error, sizeof(preprocess_error), "preprocessed source exceeds %u bytes", ECC_SOURCE_LIMIT);
+            free(contents); return 0;
+        }
+    }
+    free(contents); return 1;
 }
 
 static Token lex_token(void) {
@@ -87,7 +296,7 @@ static Token lex_token(void) {
             if (n + 1 < sizeof(number)) number[n++] = (char)ch_at(source_pos);
             source_pos++;
         }
-        number[n] = 0; t.number = strtol(number, NULL, 0);
+        number[n] = 0; t.number = (long)(int)parse_integer_bits(number, NULL);
         copy_text(t.text, sizeof(t.text), number); return t;
     }
     if (c == '"' || c == '\'') {
@@ -118,6 +327,9 @@ static Token lex_token(void) {
         return t;
     }
     t.kind = T_PUNCT;
+    if (c == '.' && ch_at(source_pos + 1) == '.' && ch_at(source_pos + 2) == '.') {
+        copy_text(t.text, sizeof(t.text), "..."); source_pos += 3; return t;
+    }
     if ((c == '=' && ch_at(source_pos + 1) == '=') || (c == '!' && ch_at(source_pos + 1) == '=') ||
         (c == '<' && (ch_at(source_pos + 1) == '=' || ch_at(source_pos + 1) == '<')) ||
         (c == '>' && (ch_at(source_pos + 1) == '=' || ch_at(source_pos + 1) == '>')) ||
@@ -155,15 +367,30 @@ static void emitf(const char *format, ...) {
         va_start(ap, format); vsnprintf(large, (size_t)n + 1, format, ap); va_end(ap); emit_raw(large, (size_t)n); free(large); }
 }
 static int new_label(void) { return label_id++; }
+static int is_typedef_name(const char *name) {
+    int i;
+    for (i = 0; i < typedef_count; ++i) if (!strcmp(typedef_names[i], name)) return 1;
+    return 0;
+}
+static void add_typedef_name(const char *name) {
+    if (!name[0] || is_typedef_name(name)) return;
+    if (typedef_count >= MAX_VARS) { set_error("too many typedef names in translation unit"); return; }
+    copy_text(typedef_names[typedef_count++], sizeof(typedef_names[0]), name);
+}
 static int type_start(void) {
     return is("void") || is("char") || is("short") || is("int") || is("long") || is("signed") ||
-        is("unsigned") || is("const") || is("volatile") || is("static") || is("extern") || is("register");
+        is("unsigned") || is("const") || is("volatile") || is("static") || is("extern") || is("register") ||
+        is("struct") || is("union") || is("enum") || (tok.kind == T_ID && is_typedef_name(tok.text));
 }
 static void parse_type(void) {
     int consumed = 0;
     while (is("const") || is("volatile") || is("static") || is("extern") || is("register") ||
            is("signed") || is("unsigned") || is("short") || is("long")) { advance(); consumed = 1; }
     if (is("void") || is("char") || is("int")) { advance(); consumed = 1; }
+    else if (is("struct") || is("union") || is("enum")) {
+        advance(); consumed = 1;
+        if (tok.kind == T_ID) advance();
+    } else if (tok.kind == T_ID && is_typedef_name(tok.text)) { advance(); consumed = 1; }
     if (!consumed) set_error("expected a C type (supported: void, char, int, and common modifiers)");
     while (accept("*")) { /* 32-bit data pointers share the integer representation. */ }
 }
@@ -173,6 +400,10 @@ static int find_var(const char *name) {
 static int find_global(const char *name) {
     int i; for (i = 0; i < global_count; ++i) if (!strcmp(globals[i].name, name)) return i; return -1;
 }
+static int find_constant(const char *name) {
+    int i; for (i = 0; i < constant_count; ++i) if (!strcmp(constants[i].name, name)) return i; return -1;
+}
+static long signed32_negate(long value) { return (long)(int)(0u - (unsigned int)value); }
 static int add_var(const char *name, int parameter, int param_index) {
     Variable *v;
     if (var_count >= MAX_VARS) { set_error("too many variables in one function"); return 0; }
@@ -183,21 +414,24 @@ static int add_var(const char *name, int parameter, int param_index) {
     return 1;
 }
 static void emit_load(const char *name) {
-    int idx = find_var(name), g;
+    int idx = find_var(name), g, c;
     if (idx >= 0) emitf("\tmovl %d(%%ebp), %%eax\n", vars[idx].offset);
     else if ((g = find_global(name)) >= 0) emitf("\tmovl %s, %%eax\n", globals[g].name);
+    else if ((c = find_constant(name)) >= 0) emitf("\tmovl $%ld, %%eax\n", constants[c].value);
     else { char msg[200]; snprintf(msg, sizeof(msg), "line %d: undeclared variable '%.96s'", tok.line, name); set_error(msg); }
 }
 static void emit_store(const char *name) {
     int idx = find_var(name), g;
     if (idx >= 0) emitf("\tmovl %%eax, %d(%%ebp)\n", vars[idx].offset);
     else if ((g = find_global(name)) >= 0) emitf("\tmovl %%eax, %s\n", globals[g].name);
+    else if (find_constant(name) >= 0) set_error("cannot assign to an enum or numeric #define constant");
     else { char msg[200]; snprintf(msg, sizeof(msg), "line %d: undeclared variable '%.96s'", tok.line, name); set_error(msg); }
 }
 static void emit_adjust(const char *name, int amount) {
     int idx = find_var(name), g;
     if (idx >= 0) emitf("\taddl $%d, %d(%%ebp)\n", amount, vars[idx].offset);
     else if ((g = find_global(name)) >= 0) emitf("\taddl $%d, %s\n", amount, globals[g].name);
+    else if (find_constant(name) >= 0) set_error("cannot modify an enum or numeric #define constant");
     else { char msg[180]; snprintf(msg, sizeof(msg), "line %d: undeclared variable '%.96s'", tok.line, name); set_error(msg); }
 }
 
@@ -323,6 +557,59 @@ static int declaration(void) {
     if (accept("=")) { expression(); emit_store(name); }
     expect(";"); return 1;
 }
+static void typedef_declaration(void) {
+    char alias[TOKEN_TEXT] = "";
+    int brace_depth = 0;
+    advance();
+    while (tok.kind != T_EOF && !failed) {
+        if (tok.kind == T_ID) copy_text(alias, sizeof(alias), tok.text);
+        if (is("{")) brace_depth++;
+        else if (is("}")) { if (brace_depth) brace_depth--; }
+        else if (is(";") && brace_depth == 0) {
+            advance(); add_typedef_name(alias); return;
+        }
+        advance();
+    }
+    set_error("unterminated typedef declaration");
+}
+static void add_constant(const char *name, long value) {
+    if (find_global(name) >= 0 || find_constant(name) >= 0) {
+        set_error("duplicate enumerator or numeric macro name"); return;
+    }
+    if (constant_count >= MAX_VARS) { set_error("too many global constants"); return; }
+    copy_text(constants[constant_count].name, sizeof(constants[constant_count].name), name);
+    constants[constant_count++].value = value;
+}
+static void enum_declaration(void) {
+    long next_value = 0;
+    advance(); /* enum */
+    if (tok.kind == T_ID) advance(); /* optional tag */
+    if (!accept("{")) {
+        while (tok.kind != T_EOF && !accept(";")) advance();
+        return;
+    }
+    while (tok.kind != T_EOF && !is("}") && !failed) {
+        char name[TOKEN_TEXT];
+        long value = next_value;
+        if (tok.kind != T_ID) { set_error("expected an enumerator name"); break; }
+        copy_text(name, sizeof(name), tok.text); advance();
+        if (accept("=")) {
+            int negative = accept("-");
+            if (tok.kind == T_NUM || tok.kind == T_CHAR) {
+                value = negative ? signed32_negate(tok.number) : tok.number; advance();
+            } else if (tok.kind == T_ID && find_constant(tok.text) >= 0) {
+                long previous = constants[find_constant(tok.text)].value;
+                value = negative ? signed32_negate(previous) : previous; advance();
+            } else { set_error("enum values must be integer constants or earlier enumerators"); break; }
+        }
+        add_constant(name, value); next_value = value + 1;
+        if (accept(",")) continue;
+        if (!is("}")) { set_error("expected ',' or '}' in enum declaration"); break; }
+    }
+    expect("}");
+    if (tok.kind == T_ID) advance(); /* optional enum object name */
+    expect(";");
+}
 static void statement(void);
 static void block(void) {
     int saved_vars = var_count; current_scope++; expect("{");
@@ -376,6 +663,7 @@ static void function(void) {
     if (!is(")")) {
         if (is("void") && !strcmp(look.text, ")")) advance();
         else do {
+            if (accept("...")) break;
             if (params >= MAX_PARAMS) { set_error("functions are limited to 32 parameters"); break; }
             parse_type();
             if (tok.kind == T_ID) { add_var(tok.text, 1, params); advance(); }
@@ -412,25 +700,39 @@ static void function(void) {
 static void top_level(void) {
     while (tok.kind != T_EOF && !failed) {
         if (accept(";")) continue;
+        if (is("typedef")) { typedef_declaration(); continue; }
+        if (is("enum")) { enum_declaration(); continue; }
         if (!type_start()) { char msg[180]; snprintf(msg, sizeof(msg), "line %d: expected top-level function or variable declaration", tok.line); set_error(msg); break; }
         parse_type();
         if (tok.kind != T_ID) { set_error("expected a top-level identifier"); break; }
         if (!strcmp(look.text, "(")) { function(); continue; }
         if (global_count >= MAX_VARS) { set_error("too many global variables"); break; }
+        if (find_constant(tok.text) >= 0) { set_error("global variable conflicts with an enum or numeric #define constant"); break; }
         copy_text(globals[global_count].name, sizeof(globals[global_count].name), tok.text); advance();
         globals[global_count].initialized = 0; globals[global_count].value = 0;
-        if (accept("=")) { int neg = accept("-"); if (tok.kind != T_NUM && tok.kind != T_CHAR) { set_error("global initializer must be an integer constant"); }
-            else { globals[global_count].value = tok.number * (neg ? -1 : 1); globals[global_count].initialized = 1; advance(); } }
+        if (accept("=")) {
+            int neg = accept("-");
+            if (tok.kind == T_NUM || tok.kind == T_CHAR) {
+                globals[global_count].value = neg ? signed32_negate(tok.number) : tok.number;
+                globals[global_count].initialized = 1; advance();
+            } else if (tok.kind == T_ID && find_constant(tok.text) >= 0) {
+                long value = constants[find_constant(tok.text)].value;
+                globals[global_count].value = neg ? signed32_negate(value) : value;
+                globals[global_count].initialized = 1; advance();
+            } else set_error("global initializer must be an integer constant");
+        }
         expect(";"); global_count++;
     }
 }
 static int read_file(const char *path) {
-    FILE *f = fopen(path, "rb"); long n;
-    if (!f) { fprintf(stderr, "ecc: cannot open input '%s'\n", path); return 0; }
-    if (fseek(f, 0, SEEK_END) != 0 || (n = ftell(f)) < 0 || fseek(f, 0, SEEK_SET) != 0) { fprintf(stderr, "ecc: cannot size input '%s'\n", path); fclose(f); return 0; }
-    source = (char *)malloc((size_t)n + 1); if (!source) { fprintf(stderr, "ecc: out of memory reading input\n"); fclose(f); return 0; }
-    if (fread(source, 1, (size_t)n, f) != (size_t)n) { fprintf(stderr, "ecc: failed reading '%s'\n", path); fclose(f); return 0; }
-    source[n] = 0; source_len = (size_t)n; fclose(f); return 1;
+    SourceBuffer expanded;
+    memset(&expanded, 0, sizeof(expanded));
+    if (!preprocess_file(path, &expanded, 0)) {
+        fprintf(stderr, "ecc: %s\n", preprocess_error[0] ? preprocess_error : "source preprocessing failed");
+        free(expanded.data); return 0;
+    }
+    source = expanded.data; source_len = expanded.length; source_pos = 0; source_line = 1;
+    return 1;
 }
 static void write_assembly(FILE *f) {
     int i, j;
@@ -486,12 +788,27 @@ static char *build_complete_assembly(size_t *length) {
     return full;
 }
 static void usage(void) {
-    fputs("Eclipse C Compiler (ECC) 0.1\nUsage: ecc [-target linux-i386|merlin-i386] -ffreestanding -o output.s input.c\n", stderr);
+    fputs("Eclipse C Compiler (ECC) 0.1\n"
+          "Usage: ecc [-I DIR]... [-target linux-i386|merlin-i386] -ffreestanding -o output.s input.c\n"
+          "Supports includes, numeric #define constants, enums, typedef names, and function prototypes.\n", stderr);
 }
 int main(int argc, char **argv) {
     const char *input = NULL, *output = NULL; int i; (void)out;
     for (i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "-o") && i + 1 < argc) output = argv[++i];
+        else if (!strcmp(argv[i], "-I") && i + 1 < argc) {
+            const char *directory = argv[++i];
+            if (include_dir_count >= MAX_INCLUDE_DIRS || strlen(directory) >= ECC_PATH_CAP) {
+                fprintf(stderr, "ecc: too many or oversized include directories\n"); return 2;
+            }
+            copy_text(include_dirs[include_dir_count++], ECC_PATH_CAP, directory);
+        } else if (!strncmp(argv[i], "-I", 2) && argv[i][2]) {
+            const char *directory = argv[i] + 2;
+            if (include_dir_count >= MAX_INCLUDE_DIRS || strlen(directory) >= ECC_PATH_CAP) {
+                fprintf(stderr, "ecc: too many or oversized include directories\n"); return 2;
+            }
+            copy_text(include_dirs[include_dir_count++], ECC_PATH_CAP, directory);
+        }
         else if (!strcmp(argv[i], "-target") && i + 1 < argc) {
             const char *target = argv[++i];
             if (strcmp(target, "linux-i386") && strcmp(target, "merlin-i386")) { fprintf(stderr, "ecc: unsupported target '%s'\n", target); return 2; }

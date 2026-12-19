@@ -95,7 +95,7 @@ def main() -> None:
         if not name.startswith(b"/") or name.count(b"/") < 2:
             fail("destination paths must be absolute, such as /bin/hello.xf")
         parent = name.rsplit(b"/", 1)[0]
-        if parent not in {b"/bin", b"/ld", b"/boot", b"/home", b"/etc", b"/lib"}:
+        if parent not in {b"/bin", b"/ld", b"/boot", b"/home", b"/etc", b"/lib", b"/include"}:
             fail("destination parent must be a MerlinOS system directory")
     elif len(name) > 31:
         fail("destination filename must fit in 31 bytes")

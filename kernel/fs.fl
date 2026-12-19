@@ -612,7 +612,8 @@ func fs_string_equals(a: int, b: int) -> bool {
 func fs_is_system_directory(path: int) -> bool {
     if (fs_string_equals(path, "/bin") or fs_string_equals(path, "/ld") or
         fs_string_equals(path, "/boot") or fs_string_equals(path, "/home") or
-        fs_string_equals(path, "/etc") or fs_string_equals(path, "/lib")) {
+        fs_string_equals(path, "/etc") or fs_string_equals(path, "/lib") or
+        fs_string_equals(path, "/include")) {
         return true
     }
     return false
@@ -1440,6 +1441,7 @@ func fs_list_entries(path: int, output: int, capacity: int) -> int {
         if (count < capacity) { count = fs_write_list_entry(output, count, "home", 0, 1) }
         if (count < capacity) { count = fs_write_list_entry(output, count, "etc", 0, 1) }
         if (count < capacity) { count = fs_write_list_entry(output, count, "lib", 0, 1) }
+        if (count < capacity) { count = fs_write_list_entry(output, count, "include", 0, 1) }
     }
     slot: int = 0
     while (slot < FS_MAX_FILES and count < capacity) {
@@ -1855,7 +1857,7 @@ func fs_list(path: int) -> void {
     slot: int = 0
     any_found: bool = false
     if (fs_string_equals(path, "/")) {
-        vga_print("  bin/\n  ld/\n  boot/\n  home/\n  etc/\n  lib/\n")
+        vga_print("  bin/\n  ld/\n  boot/\n  home/\n  etc/\n  lib/\n  include/\n")
         any_found = true
     }
     while (slot < FS_MAX_FILES) {

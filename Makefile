@@ -119,8 +119,8 @@ programs/ecc_xfpack.obj: programs/src/ecc/xfpack.c programs/src/ecc/xfpack.h pro
 programs/ecc-host: programs/src/ecc/ecc.c programs/src/ecc/xfpack.c programs/src/ecc/xfpack.h
 	$(HOSTCC) -std=c99 -O2 -Wall -Wextra -Iprograms/src/ecc programs/src/ecc/ecc.c programs/src/ecc/xfpack.c -o programs/ecc-host
 
-programs/ecc_gui.xf: programs/ecc-host programs/src/ecc/gui.c
-	./programs/ecc-host -target merlin-i386 -o programs/ecc_gui.xf programs/src/ecc/gui.c
+programs/ecc_gui.xf: programs/ecc-host programs/src/ecc/gui.c programs/merlin.h
+	./programs/ecc-host -I programs -target merlin-i386 -o programs/ecc_gui.xf programs/src/ecc/gui.c
 
 programs/hello_c.obj: programs/hello.c programs/merlin.h
 	$(CC) $(CFLAGS) -Iprograms -c programs/hello.c -o programs/hello_c.obj
@@ -454,6 +454,7 @@ INSTALL_XF = hello hello_c ecc ecc_gui fd_demo hello_dl hello_auto hello_falcon 
 INSTALL_XF += xml2code_demo pget curl
 INSTALL_XINS = installer_demo
 INSTALL_RUNTIME_LIBS = libc libhello
+INSTALL_PUBLIC_HEADERS = merlin.h stdio.h stdlib.h string.h ctype.h errno.h wizard.h trash_api.h lodepng.h
 INSTALL_LINK_SUPPORT = crt0.obj crtbegin.obj crtend.obj import_stubs.obj
 INSTALL_LINK_SCRIPTS = hello.ld dynhello.ld libc.ld
 
@@ -472,6 +473,9 @@ install-all-apps: build
 	done; \
 	for lib in $(INSTALL_RUNTIME_LIBS); do \
 		python3 tools/mfsput.py --replace --name "/lib/$$lib.dl" "$(DISK_IMAGE)" "programs/$$lib.dl"; \
+	done; \
+	for header in $(INSTALL_PUBLIC_HEADERS); do \
+		python3 tools/mfsput.py --replace --name "/include/$$header" "$(DISK_IMAGE)" "programs/$$header"; \
 	done; \
 	python3 tools/mfsput.py --replace --name /lib/libmerlin.lib "$(DISK_IMAGE)" programs/libmerlin.lib; \
 	python3 tools/mfsput.py --replace --name /lib/wizard.lib "$(DISK_IMAGE)" programs/wizard.lib; \
