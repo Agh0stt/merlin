@@ -2,19 +2,25 @@
 
 ECC expands quoted and angle-bracket `#include` directives before parsing. It
 searches beside the including file for quoted headers, then `-I DIR` paths,
-`include/`, and `/include/`. Repeated files are included once. Source size,
-include depth, and included-file count are bounded.
+`include/`, and `/include/`. Repeated files are processed again, so conventional
+include guards control duplicate declarations. Source size, include depth, and
+the number of unique included files are bounded.
+
+The preprocessor supports object-like `#define` and `#undef`, nested `#if`,
+`#ifdef`, `#ifndef`, `#elif`, `#else`, and `#endif`, plus `defined(NAME)` and
+`defined NAME`. Conditional expressions support integer constants, expanded
+object-like macros, parentheses, unary `+`, `-`, `!`, and `~`, arithmetic,
+shifts, comparisons, bitwise operators, logical operators, and `?:`. Undefined
+identifiers in `#if` expressions evaluate to zero. Function-like macros are
+recognized as defined, but their invocations are not expanded. `#pragma` is
+ignored; `#error` stops compilation when its branch is active.
 
 The supported SDK header subset includes function prototypes (including
-variadic prototypes), pointer parameters using declared `typedef` names,
-integer enum constants, and literal numeric `#define` constants. Struct typedef
-bodies are skipped so their pointer types can appear in prototypes; ECC does
-not yet support struct field access or struct-valued locals.
-
-ECC is not a complete C preprocessor: function-like macros and conditional
-`#if` evaluation are not implemented. The Merlin SDK header works with this
-subset, so an app can include `merlin.h` and call the declared SDK APIs without
-copying `extern` declarations.
+variadic prototypes), pointer parameters using declared `typedef` names, and
+integer enum constants. Struct typedef bodies are skipped so their pointer
+types can appear in prototypes; ECC does not yet support struct field access or
+struct-valued locals. Function-like macro expansion and token pasting/stringify
+operators are not supported.
 
 ```c
 #include "merlin.h"

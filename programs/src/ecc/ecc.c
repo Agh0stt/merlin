@@ -14,6 +14,12 @@
 #define MAX_INCLUDE_DEPTH 16
 #define MAX_INCLUDE_FILES 64
 #define MAX_INCLUDE_DIRS 16
+#define MAX_MACROS 512
+#define MAX_MACRO_NAME 128
+#define MAX_MACRO_VALUE 1024
+#define MAX_MACRO_EXPANSION_DEPTH 32
+#define MAX_CONDITIONAL_DEPTH 64
+#define ECC_DIRECTIVE_LIMIT 8192
 #define ECC_PATH_CAP 512
 #define ECC_SOURCE_LIMIT (4u * 1024u * 1024u)
 
@@ -24,6 +30,18 @@ typedef struct { char name[TOKEN_TEXT]; long value; int initialized; } Global;
 typedef struct { char name[TOKEN_TEXT]; long value; } Constant;
 typedef struct { char bytes[TOKEN_TEXT]; int length; int label; } StringLiteral;
 typedef struct { char *data; size_t length; size_t capacity; } SourceBuffer;
+typedef struct {
+    char name[MAX_MACRO_NAME];
+    char value[MAX_MACRO_VALUE];
+    int function_like;
+    int expanding;
+} Macro;
+typedef struct {
+    int parent_active;
+    int branch_taken;
+    int active;
+    int else_seen;
+} ConditionalFrame;
 
 static char *source;
 static size_t source_len, source_pos;
@@ -49,6 +67,12 @@ static char include_dirs[MAX_INCLUDE_DIRS][ECC_PATH_CAP];
 static int include_dir_count;
 static char included_files[MAX_INCLUDE_FILES][ECC_PATH_CAP];
 static int included_file_count;
+static Macro *macros;
+static int macro_count;
+static int macro_capacity;
+static ConditionalFrame conditional_stack[MAX_CONDITIONAL_DEPTH];
+static int conditional_depth;
+static int preprocessor_in_block_comment;
 static char typedef_names[MAX_VARS][TOKEN_TEXT];
 static int typedef_count;
 static char preprocess_error[256];
@@ -157,59 +181,529 @@ static unsigned int parse_integer_bits(const char *text, const char **end) {
     if (end) *end = digits ? p : text;
     return value;
 }
+static int macro_index(const char *name) {
+    int i;
+    for (i = 0; i < macro_count; ++i)
+        if (!strcmp(macros[i].name, name)) return i;
+    return -1;
+}
+static int macro_is_defined(const char *name) { return macro_index(name) >= 0; }
+static void release_macros(void) {
+    free(macros); macros = NULL; macro_count = 0; macro_capacity = 0;
+}
+static int define_macro(const char *name, const char *value, int function_like,
+                        const char *path, int line) {
+    int index = macro_index(name);
+    if (index < 0) {
+        if (macro_count >= MAX_MACROS) {
+            snprintf(preprocess_error, sizeof(preprocess_error),
+                "%s:%d: macro table full (limit %d)", path, line, MAX_MACROS);
+            return 0;
+        }
+        if (macro_count == macro_capacity) {
+            int new_capacity = macro_capacity ? macro_capacity * 2 : 32;
+            Macro *grown;
+            if (new_capacity > MAX_MACROS) new_capacity = MAX_MACROS;
+            grown = (Macro *)realloc(macros, (size_t)new_capacity * sizeof(Macro));
+            if (!grown) {
+                snprintf(preprocess_error, sizeof(preprocess_error),
+                    "%s:%d: out of memory growing macro table", path, line);
+                return 0;
+            }
+            macros = grown; macro_capacity = new_capacity;
+        }
+        index = macro_count++;
+        memset(&macros[index], 0, sizeof(macros[index]));
+    }
+    copy_text(macros[index].name, sizeof(macros[index].name), name);
+    copy_text(macros[index].value, sizeof(macros[index].value), value);
+    macros[index].function_like = function_like;
+    macros[index].expanding = 0;
+    return 1;
+}
+static void undefine_macro(const char *name) {
+    int index = macro_index(name);
+    if (index >= 0) {
+        macro_count--;
+        if (index != macro_count) macros[index] = macros[macro_count];
+    }
+}
+static int current_branch_active(void) {
+    return conditional_depth ? conditional_stack[conditional_depth - 1].active : 1;
+}
+static void preprocess_error_at(const char *path, int line, const char *message) {
+    snprintf(preprocess_error, sizeof(preprocess_error), "%s:%d: %s", path, line, message);
+}
+static int buffer_append_char(SourceBuffer *buffer, char c) {
+    return source_buffer_append(buffer, &c, 1);
+}
+static int append_spaces(const char **cursor, SourceBuffer *output) {
+    const char *p = *cursor;
+    while (*p == ' ' || *p == '\t' || *p == '\r') {
+        if (!buffer_append_char(output, *p++)) return 0;
+    }
+    *cursor = p;
+    return 1;
+}
+static int expand_macro_text(const char *text, SourceBuffer *output,
+                             int depth, int preserve_defined);
+static int expand_macro_text(const char *text, SourceBuffer *output,
+                             int depth, int preserve_defined) {
+    const char *p = text;
+    if (depth > MAX_MACRO_EXPANSION_DEPTH) return 0;
+    while (*p) {
+        if (preprocessor_in_block_comment) {
+            if (!buffer_append_char(output, *p)) return 0;
+            if (p[0] == '*' && p[1] == '/') {
+                if (!buffer_append_char(output, p[1])) return 0;
+                p += 2; preprocessor_in_block_comment = 0;
+            } else p++;
+            continue;
+        }
+        if (p[0] == '/' && p[1] == '*') {
+            if (!source_buffer_append(output, p, 2)) return 0;
+            p += 2; preprocessor_in_block_comment = 1; continue;
+        }
+        if (p[0] == '/' && p[1] == '/')
+            return source_buffer_append(output, p, strlen(p));
+        if (*p == '"' || *p == '\'') {
+            char quote = *p++;
+            if (!buffer_append_char(output, quote)) return 0;
+            while (*p) {
+                char c = *p++;
+                if (!buffer_append_char(output, c)) return 0;
+                if (c == '\\' && *p) {
+                    if (!buffer_append_char(output, *p++)) return 0;
+                } else if (c == quote) break;
+            }
+            continue;
+        }
+        if (ident_start((unsigned char)*p)) {
+            char name[MAX_MACRO_NAME]; size_t n = 0; int too_long = 0;
+            int index;
+            const char *start = p;
+            while (ident_part((unsigned char)*p)) {
+                if (n + 1 < sizeof(name)) name[n++] = *p;
+                else too_long = 1;
+                p++;
+            }
+            name[n] = 0;
+            if (too_long) {
+                if (!source_buffer_append(output, start, (size_t)(p - start))) return 0;
+                continue;
+            }
+            if (preserve_defined && !strcmp(name, "defined")) {
+                if (!source_buffer_append(output, start, (size_t)(p - start)) ||
+                    !append_spaces(&p, output)) return 0;
+                if (*p == '(') {
+                    if (!buffer_append_char(output, *p++ ) || !append_spaces(&p, output)) return 0;
+                    while (ident_part((unsigned char)*p))
+                        if (!buffer_append_char(output, *p++)) return 0;
+                    if (!append_spaces(&p, output)) return 0;
+                    if (*p == ')' && !buffer_append_char(output, *p++)) return 0;
+                } else {
+                    while (ident_part((unsigned char)*p))
+                        if (!buffer_append_char(output, *p++)) return 0;
+                }
+                continue;
+            }
+            index = macro_index(name);
+            if (index >= 0 && !macros[index].function_like && !macros[index].expanding) {
+                if (macros[index].value[0]) {
+                    macros[index].expanding = 1;
+                    if (!expand_macro_text(macros[index].value, output, depth + 1,
+                                           preserve_defined)) {
+                        macros[index].expanding = 0; return 0;
+                    }
+                    macros[index].expanding = 0;
+                }
+            } else if (!source_buffer_append(output, start, (size_t)(p - start))) return 0;
+            continue;
+        }
+        if (!buffer_append_char(output, *p++)) return 0;
+    }
+    return 1;
+}
+static int directive_clean_text(const char *text, char *clean, size_t capacity) {
+    size_t used = 0; char quote = 0;
+    while (*text) {
+        if (quote) {
+            char c = *text++;
+            if (used + 1 >= capacity) return 0;
+            clean[used++] = c;
+            if (c == '\\' && *text) {
+                if (used + 1 >= capacity) return 0;
+                clean[used++] = *text++;
+            } else if (c == quote) quote = 0;
+            continue;
+        }
+        if (*text == '"' || *text == '\'') {
+            quote = *text;
+            if (used + 1 >= capacity) return 0;
+            clean[used++] = *text++;
+        } else if (text[0] == '/' && text[1] == '/') break;
+        else if (text[0] == '/' && text[1] == '*') {
+            text += 2;
+            while (*text && !(text[0] == '*' && text[1] == '/')) text++;
+            if (*text) text += 2;
+            if (used + 1 >= capacity) return 0;
+            clean[used++] = ' ';
+        } else {
+            if (used + 1 >= capacity) return 0;
+            clean[used++] = *text++;
+        }
+    }
+    clean[used] = 0;
+    return 1;
+}
+static int find_directive(const char *line, const char **hash) {
+    const char *p = line;
+    int in_block = preprocessor_in_block_comment;
+    for (;;) {
+        if (in_block) {
+            while (*p && !(p[0] == '*' && p[1] == '/')) p++;
+            if (!*p) return 0;
+            p += 2; in_block = 0; continue;
+        }
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\f') p++;
+        if (p[0] == '/' && p[1] == '*') { p += 2; in_block = 1; continue; }
+        if (p[0] == '/' && p[1] == '/') return 0;
+        if (*p == '#') { *hash = p; return 1; }
+        return 0;
+    }
+}
+static void update_comment_state(const char *line) {
+    const char *p = line; char quote = 0;
+    while (*p) {
+        if (preprocessor_in_block_comment) {
+            if (p[0] == '*' && p[1] == '/') { p += 2; preprocessor_in_block_comment = 0; }
+            else p++;
+            continue;
+        }
+        if (quote) {
+            if (*p == '\\' && p[1]) p += 2;
+            else { if (*p == quote) quote = 0; p++; }
+            continue;
+        }
+        if (*p == '"' || *p == '\'') { quote = *p++; continue; }
+        if (p[0] == '/' && p[1] == '*') { p += 2; preprocessor_in_block_comment = 1; continue; }
+        if (p[0] == '/' && p[1] == '/') return;
+        p++;
+    }
+}
+
+typedef struct {
+    const char *cursor;
+    char text[MAX_MACRO_NAME];
+    int kind;
+    int number;
+    int bad;
+} PPExpression;
+enum { PP_END, PP_NUMBER, PP_IDENTIFIER, PP_OPERATOR };
+static void pp_expression_next(PPExpression *parser) {
+    const char *p = parser->cursor; size_t n = 0;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    parser->text[0] = 0; parser->number = 0;
+    if (!*p) { parser->kind = PP_END; parser->cursor = p; return; }
+    if (ident_start((unsigned char)*p)) {
+        int too_long = 0;
+        parser->kind = PP_IDENTIFIER;
+        while (ident_part((unsigned char)*p)) {
+            if (n + 1 < sizeof(parser->text)) parser->text[n++] = *p;
+            else too_long = 1;
+            p++;
+        }
+        parser->text[n] = 0; parser->cursor = p;
+        if (too_long) parser->bad = 1;
+        return;
+    }
+    if (*p >= '0' && *p <= '9') {
+        unsigned int value = 0; int base = 10, digits = 0, digit;
+        parser->kind = PP_NUMBER;
+        if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) { base = 16; p += 2; }
+        else if (p[0] == '0' && p[1] >= '0' && p[1] <= '7') { base = 8; p++; digits = 1; }
+        while ((digit = integer_digit((unsigned char)*p)) >= 0 && digit < base) {
+            value = value * (unsigned int)base + (unsigned int)digit;
+            p++; digits++;
+        }
+        if (!digits && base == 16) parser->bad = 1;
+        if (!digits && base == 10) { value = 0; digits = 1; }
+        while (*p == 'u' || *p == 'U' || *p == 'l' || *p == 'L') p++;
+        if (ident_part((unsigned char)*p)) parser->bad = 1;
+        parser->number = (int)value; parser->cursor = p; return;
+    }
+    if (*p == '\'') {
+        int value = 0; p++;
+        if (!*p || *p == '\'' || *p == '\n') parser->bad = 1;
+        else if (*p == '\\') {
+            p++;
+            switch (*p) {
+                case 'n': value = '\n'; break; case 'r': value = '\r'; break;
+                case 't': value = '\t'; break; case '0': value = 0; break;
+                case '\\': value = '\\'; break; case '\'': value = '\''; break;
+                default: value = (unsigned char)*p; break;
+            }
+            if (*p) p++;
+        } else value = (unsigned char)*p++;
+        if (*p != '\'') parser->bad = 1; else p++;
+        parser->kind = PP_NUMBER; parser->number = value; parser->cursor = p; return;
+    }
+    parser->kind = PP_OPERATOR;
+    if ((!strncmp(p, "&&", 2)) || (!strncmp(p, "||", 2)) ||
+        (!strncmp(p, "==", 2)) || (!strncmp(p, "!=", 2)) ||
+        (!strncmp(p, "<=", 2)) || (!strncmp(p, ">=", 2)) ||
+        (!strncmp(p, "<<", 2)) || (!strncmp(p, ">>", 2))) {
+        parser->text[0] = p[0]; parser->text[1] = p[1]; parser->text[2] = 0;
+        parser->cursor = p + 2; return;
+    }
+    parser->text[0] = *p; parser->text[1] = 0; parser->cursor = p + 1;
+}
+static int pp_operator_precedence(const char *op) {
+    if (!strcmp(op, "||")) return 1;
+    if (!strcmp(op, "&&")) return 2;
+    if (!strcmp(op, "|")) return 3;
+    if (!strcmp(op, "^")) return 4;
+    if (!strcmp(op, "&")) return 5;
+    if (!strcmp(op, "==") || !strcmp(op, "!=")) return 6;
+    if (!strcmp(op, "<") || !strcmp(op, "<=") || !strcmp(op, ">") || !strcmp(op, ">=")) return 7;
+    if (!strcmp(op, "<<") || !strcmp(op, ">>")) return 8;
+    if (!strcmp(op, "+") || !strcmp(op, "-")) return 9;
+    if (!strcmp(op, "*") || !strcmp(op, "/") || !strcmp(op, "%")) return 10;
+    return 0;
+}
+static int pp_expression_parse(PPExpression *parser, int minimum_precedence, int evaluate);
+static int pp_expression_unary(PPExpression *parser, int evaluate) {
+    char op[4]; int value;
+    if (parser->kind == PP_OPERATOR &&
+        (!strcmp(parser->text, "!") || !strcmp(parser->text, "~") ||
+         !strcmp(parser->text, "+") || !strcmp(parser->text, "-"))) {
+        copy_text(op, sizeof(op), parser->text); pp_expression_next(parser);
+        value = pp_expression_unary(parser, evaluate);
+        if (!evaluate) return 0;
+        if (!strcmp(op, "!")) return !value;
+        if (!strcmp(op, "~")) return ~value;
+        if (!strcmp(op, "-")) return -value;
+        return value;
+    }
+    if (parser->kind == PP_NUMBER) {
+        value = parser->number; pp_expression_next(parser); return evaluate ? value : 0;
+    }
+    if (parser->kind == PP_IDENTIFIER) {
+        char name[MAX_MACRO_NAME];
+        copy_text(name, sizeof(name), parser->text); pp_expression_next(parser);
+        if (!strcmp(name, "defined")) {
+            int paren = 0, result;
+            if (parser->kind == PP_OPERATOR && !strcmp(parser->text, "(")) {
+                paren = 1; pp_expression_next(parser);
+            }
+            if (parser->kind != PP_IDENTIFIER) { parser->bad = 1; return 0; }
+            result = macro_is_defined(parser->text); pp_expression_next(parser);
+            if (paren) {
+                if (parser->kind != PP_OPERATOR || strcmp(parser->text, ")")) parser->bad = 1;
+                else pp_expression_next(parser);
+            }
+            return evaluate ? result : 0;
+        }
+        /* Any remaining identifier is undefined and therefore zero in #if. */
+        return 0;
+    }
+    if (parser->kind == PP_OPERATOR && !strcmp(parser->text, "(")) {
+        pp_expression_next(parser);
+        value = pp_expression_parse(parser, 1, evaluate);
+        if (parser->kind != PP_OPERATOR || strcmp(parser->text, ")")) parser->bad = 1;
+        else pp_expression_next(parser);
+        return value;
+    }
+    parser->bad = 1;
+    return 0;
+}
+static int pp_apply_binary(const char *op, int left, int right,
+                           PPExpression *parser, int evaluate) {
+    if (!evaluate) return 0;
+    if (!strcmp(op, "||")) return left || right;
+    if (!strcmp(op, "&&")) return left && right;
+    if (!strcmp(op, "|")) return left | right;
+    if (!strcmp(op, "^")) return left ^ right;
+    if (!strcmp(op, "&")) return left & right;
+    if (!strcmp(op, "==")) return left == right;
+    if (!strcmp(op, "!=")) return left != right;
+    if (!strcmp(op, "<")) return left < right;
+    if (!strcmp(op, "<=")) return left <= right;
+    if (!strcmp(op, ">")) return left > right;
+    if (!strcmp(op, ">=")) return left >= right;
+    if (!strcmp(op, "+")) return (int)((unsigned int)left + (unsigned int)right);
+    if (!strcmp(op, "-")) return (int)((unsigned int)left - (unsigned int)right);
+    if (!strcmp(op, "*")) return (int)((unsigned int)left * (unsigned int)right);
+    if (!strcmp(op, "/") || !strcmp(op, "%")) {
+        if (!right) { parser->bad = 1; return 0; }
+        if (left == (-2147483647 - 1) && right == -1) return 0;
+        return !strcmp(op, "/") ? left / right : left % right;
+    }
+    if (!strcmp(op, "<<") || !strcmp(op, ">>")) {
+        if (right < 0 || right >= 32) { parser->bad = 1; return 0; }
+        if (!strcmp(op, "<<")) return (int)((unsigned int)left << (unsigned int)right);
+        return left >> (unsigned int)right;
+    }
+    parser->bad = 1;
+    return 0;
+}
+static int pp_expression_parse(PPExpression *parser, int minimum_precedence, int evaluate) {
+    int left = pp_expression_unary(parser, evaluate);
+    while (parser->kind == PP_OPERATOR) {
+        char op[4]; int precedence; int right; int evaluate_right;
+        precedence = pp_operator_precedence(parser->text);
+        if (!precedence || precedence < minimum_precedence) break;
+        copy_text(op, sizeof(op), parser->text); pp_expression_next(parser);
+        evaluate_right = evaluate;
+        if (!strcmp(op, "&&") && !left) evaluate_right = 0;
+        if (!strcmp(op, "||") && left) evaluate_right = 0;
+        right = pp_expression_parse(parser, precedence + 1, evaluate_right);
+        left = pp_apply_binary(op, left, right, parser, evaluate);
+    }
+    if (minimum_precedence == 1 && parser->kind == PP_OPERATOR && !strcmp(parser->text, "?")) {
+        int yes_value, no_value;
+        pp_expression_next(parser);
+        yes_value = pp_expression_parse(parser, 1, evaluate && left != 0);
+        if (parser->kind != PP_OPERATOR || strcmp(parser->text, ":")) parser->bad = 1;
+        else pp_expression_next(parser);
+        no_value = pp_expression_parse(parser, 1, evaluate && left == 0);
+        if (evaluate) left = left ? yes_value : no_value;
+    }
+    return left;
+}
+static int evaluate_condition(const char *expression, int *value,
+                              const char *path, int line) {
+    char clean[ECC_DIRECTIVE_LIMIT]; SourceBuffer expanded;
+    PPExpression parser; int result;
+    memset(&expanded, 0, sizeof(expanded));
+    if (!directive_clean_text(expression, clean, sizeof(clean))) {
+        preprocess_error_at(path, line, "conditional expression is too long"); return 0;
+    }
+    if (!expand_macro_text(clean, &expanded, 0, 1)) {
+        free(expanded.data); preprocess_error_at(path, line, "macro expansion limit exceeded in #if"); return 0;
+    }
+    memset(&parser, 0, sizeof(parser)); parser.cursor = expanded.data ? expanded.data : "";
+    pp_expression_next(&parser);
+    result = pp_expression_parse(&parser, 1, 1);
+    if (parser.kind != PP_END) parser.bad = 1;
+    free(expanded.data);
+    if (parser.bad) { preprocess_error_at(path, line, "invalid #if expression"); return 0; }
+    *value = result != 0; return 1;
+}
+static int parse_directive_identifier(const char **cursor, char *name,
+                                      size_t capacity) {
+    const char *p = skip_space(*cursor); size_t n = 0, total = 0;
+    if (!ident_start((unsigned char)*p)) return 0;
+    while (ident_part((unsigned char)*p)) {
+        if (n + 1 < capacity) name[n++] = *p;
+        p++; total++;
+    }
+    if (total + 1 > capacity) return 0;
+    name[n] = 0; *cursor = p; return 1;
+}
 static int process_directive(const char *line, const char *path,
-                             SourceBuffer *output, int depth) {
-    const char *p = skip_space(line);
+                             SourceBuffer *output, int depth, int line_number) {
+    const char *p = skip_space(line), *arg;
     char directive[32]; size_t d = 0;
-    if (*p != '#') return 0;
-    p = skip_space(p + 1);
+    int active = current_branch_active();
     while (ident_part((unsigned char)*p) && d + 1 < sizeof(directive)) directive[d++] = *p++;
-    directive[d] = 0; p = skip_space(p);
+    if (!d) { preprocess_error_at(path, line_number, "malformed preprocessor directive"); return -1; }
+    directive[d] = 0; arg = skip_space(p);
+    if (!strcmp(directive, "if") || !strcmp(directive, "ifdef") || !strcmp(directive, "ifndef")) {
+        int condition = 0;
+        if (conditional_depth >= MAX_CONDITIONAL_DEPTH) {
+            preprocess_error_at(path, line_number, "conditional nesting limit exceeded"); return -1;
+        }
+        if (active) {
+            if (!strcmp(directive, "if")) {
+                if (!evaluate_condition(arg, &condition, path, line_number)) return -1;
+            } else {
+                char name[MAX_MACRO_NAME];
+                if (!parse_directive_identifier(&arg, name, sizeof(name))) {
+                    preprocess_error_at(path, line_number, "expected macro name after #ifdef/#ifndef"); return -1;
+                }
+                condition = macro_is_defined(name);
+                if (!strcmp(directive, "ifndef")) condition = !condition;
+            }
+        }
+        conditional_stack[conditional_depth].parent_active = active;
+        conditional_stack[conditional_depth].branch_taken = active && condition;
+        conditional_stack[conditional_depth].active = active && condition;
+        conditional_stack[conditional_depth].else_seen = 0;
+        conditional_depth++; return 1;
+    }
+    if (!strcmp(directive, "elif")) {
+        int condition = 0; ConditionalFrame *frame;
+        if (!conditional_depth) { preprocess_error_at(path, line_number, "#elif without matching #if"); return -1; }
+        frame = &conditional_stack[conditional_depth - 1];
+        if (frame->else_seen) { preprocess_error_at(path, line_number, "#elif after #else"); return -1; }
+        if (frame->parent_active && !frame->branch_taken &&
+            !evaluate_condition(arg, &condition, path, line_number)) return -1;
+        frame->active = frame->parent_active && !frame->branch_taken && condition;
+        if (frame->active) frame->branch_taken = 1;
+        return 1;
+    }
+    if (!strcmp(directive, "else")) {
+        ConditionalFrame *frame;
+        if (!conditional_depth) { preprocess_error_at(path, line_number, "#else without matching #if"); return -1; }
+        frame = &conditional_stack[conditional_depth - 1];
+        if (frame->else_seen) { preprocess_error_at(path, line_number, "duplicate #else"); return -1; }
+        frame->else_seen = 1; frame->active = frame->parent_active && !frame->branch_taken;
+        frame->branch_taken = 1; return 1;
+    }
+    if (!strcmp(directive, "endif")) {
+        if (!conditional_depth) { preprocess_error_at(path, line_number, "#endif without matching #if"); return -1; }
+        conditional_depth--; return 1;
+    }
+    if (!active) return 1;
     if (!strcmp(directive, "include")) {
         char name[ECC_PATH_CAP], resolved[ECC_PATH_CAP]; size_t n = 0;
         int quoted; char delimiter;
-        if (*p != '"' && *p != '<') {
-            snprintf(preprocess_error, sizeof(preprocess_error), "%s: malformed #include", path); return -1;
-        }
-        quoted = *p == '"'; delimiter = quoted ? '"' : '>'; p++;
-        while (*p && *p != delimiter && n + 1 < sizeof(name)) name[n++] = *p++;
+        if (*arg != '"' && *arg != '<') { preprocess_error_at(path, line_number, "malformed #include"); return -1; }
+        quoted = *arg == '"'; delimiter = quoted ? '"' : '>'; arg++;
+        while (*arg && *arg != delimiter && n + 1 < sizeof(name)) name[n++] = *arg++;
         name[n] = 0;
-        if (*p != delimiter || !n) {
-            snprintf(preprocess_error, sizeof(preprocess_error), "%s: malformed or oversized #include", path); return -1;
-        }
+        if (*arg != delimiter || !n) { preprocess_error_at(path, line_number, "malformed or oversized #include"); return -1; }
         if (!find_include_path(path, name, quoted, resolved, sizeof(resolved))) {
-            snprintf(preprocess_error, sizeof(preprocess_error), "%s: cannot find include '%s' (use -I DIR)", path, name); return -1;
+            snprintf(preprocess_error, sizeof(preprocess_error), "%s:%d: cannot find include '%s' (use -I DIR)", path, line_number, name); return -1;
         }
         if (!preprocess_file(resolved, output, depth + 1)) return -1;
         return source_buffer_append(output, "\n", 1) ? 1 : -1;
     }
     if (!strcmp(directive, "define")) {
-        char name[TOKEN_TEXT]; size_t n = 0;
-        const char *literal_start, *literal_end, *end, *number;
-        int negative;
-        unsigned int value;
-        if (!ident_start((unsigned char)*p)) return 1;
-        while (ident_part((unsigned char)*p) && n + 1 < sizeof(name)) name[n++] = *p++;
-        name[n] = 0;
-        if (*p == '(') return 1; /* function-like macro */
-        p = skip_space(p);
-        if (!*p || *p == '\n' || *p == '\r') return 1;
-        literal_start = p; negative = *p == '-'; number = negative ? p + 1 : p;
-        value = parse_integer_bits(number, &literal_end);
-        if (literal_end == number) return 1;
-        end = literal_end;
-        while (*end == 'u' || *end == 'U' || *end == 'l' || *end == 'L') end++;
-        end = skip_space(end);
-        if (*end && *end != '\n' && *end != '\r' && strncmp(end, "//", 2)) return 1;
-        (void)value;
-        if (!source_buffer_append(output, "enum { ", 7) ||
-            !source_buffer_append(output, name, strlen(name)) ||
-            !source_buffer_append(output, " = ", 3) ||
-            !source_buffer_append(output, literal_start, (size_t)(literal_end - literal_start)) ||
-            !source_buffer_append(output, " };\n", 4)) return -1;
+        char name[MAX_MACRO_NAME], clean[ECC_DIRECTIVE_LIMIT];
+        int function_like;
+        if (!parse_directive_identifier(&arg, name, sizeof(name))) {
+            preprocess_error_at(path, line_number, "malformed #define"); return -1;
+        }
+        function_like = *arg == '('; /* C requires no whitespace before this parenthesis. */
+        if (function_like) {
+            if (!define_macro(name, "", 1, path, line_number)) return -1;
+            return 1;
+        }
+        if (!directive_clean_text(skip_space(arg), clean, sizeof(clean))) {
+            preprocess_error_at(path, line_number, "#define replacement is too long"); return -1;
+        }
+        if (strlen(clean) >= MAX_MACRO_VALUE) {
+            preprocess_error_at(path, line_number, "#define replacement exceeds macro limit"); return -1;
+        }
+        if (!define_macro(name, clean, 0, path, line_number)) return -1;
         return 1;
     }
-    /* Include guards and other directives are ignored; files are included once. */
+    if (!strcmp(directive, "undef")) {
+        char name[MAX_MACRO_NAME];
+        if (!parse_directive_identifier(&arg, name, sizeof(name))) {
+            preprocess_error_at(path, line_number, "malformed #undef"); return -1;
+        }
+        undefine_macro(name); return 1;
+    }
+    if (!strcmp(directive, "error")) {
+        char message[160];
+        copy_text(message, sizeof(message), skip_space(arg));
+        if (!message[0]) copy_text(message, sizeof(message), "#error directive");
+        snprintf(preprocess_error, sizeof(preprocess_error), "%s:%d: %s", path, line_number, message); return -1;
+    }
+    /* #pragma and compiler-specific annotations are intentionally ignored. */
     return 1;
 }
 static int preprocess_file(const char *path, SourceBuffer *output, int depth) {
@@ -217,14 +711,16 @@ static int preprocess_file(const char *path, SourceBuffer *output, int depth) {
     long file_size;
     char *contents;
     size_t read_size, offset = 0;
+    int line_number = 1, conditional_base = conditional_depth;
     if (depth > MAX_INCLUDE_DEPTH) {
         snprintf(preprocess_error, sizeof(preprocess_error), "%s: include nesting exceeds %d", path, MAX_INCLUDE_DEPTH); return 0;
     }
-    if (was_included(path)) return 1;
-    if (included_file_count >= MAX_INCLUDE_FILES) {
-        snprintf(preprocess_error, sizeof(preprocess_error), "too many included files (limit %d)", MAX_INCLUDE_FILES); return 0;
+    if (!was_included(path)) {
+        if (included_file_count >= MAX_INCLUDE_FILES) {
+            snprintf(preprocess_error, sizeof(preprocess_error), "too many included files (limit %d)", MAX_INCLUDE_FILES); return 0;
+        }
+        copy_text(included_files[included_file_count++], ECC_PATH_CAP, path);
     }
-    copy_text(included_files[included_file_count++], ECC_PATH_CAP, path);
     file = fopen(path, "rb");
     if (!file) { snprintf(preprocess_error, sizeof(preprocess_error), "cannot open '%s'", path); return 0; }
     if (fseek(file, 0, SEEK_END) != 0 || (file_size = ftell(file)) < 0 ||
@@ -238,24 +734,45 @@ static int preprocess_file(const char *path, SourceBuffer *output, int depth) {
     if (read_size != (size_t)file_size) { snprintf(preprocess_error, sizeof(preprocess_error), "failed reading '%s'", path); free(contents); return 0; }
     contents[read_size] = 0;
     while (offset < read_size) {
-        size_t line_start = offset, line_length;
-        int result;
+        size_t line_start = offset, line_length, content_length;
+        int has_newline, result = 0;
+        const char *hash = NULL;
+        char saved;
         while (offset < read_size && contents[offset] != '\n') offset++;
-        if (offset < read_size) offset++;
+        has_newline = offset < read_size;
+        if (has_newline) offset++;
         line_length = offset - line_start;
-        {
-            char saved = contents[offset ? offset - 1 : offset];
-            if (offset > line_start && saved == '\n') contents[offset - 1] = 0;
-            result = process_directive(contents + line_start, path, output, depth);
-            if (offset > line_start && saved == '\n') contents[offset - 1] = saved;
+        content_length = line_length - (has_newline ? 1 : 0);
+        if (content_length && contents[line_start + content_length - 1] == '\r') content_length--;
+        saved = contents[line_start + content_length]; contents[line_start + content_length] = 0;
+        if (find_directive(contents + line_start, &hash)) {
+            result = process_directive(hash + 1, path, output, depth, line_number);
+            update_comment_state(contents + line_start);
+            if (result < 0) { free(contents); return 0; }
+            if (has_newline && !buffer_append_char(output, '\n')) {
+                preprocess_error_at(path, line_number, "preprocessed source exceeds size limit"); free(contents); return 0;
+            }
+        } else if (current_branch_active()) {
+            if (!expand_macro_text(contents + line_start, output, 0, 0)) {
+                preprocess_error_at(path, line_number, "macro expansion limit or source size exceeded"); free(contents); return 0;
+            }
+            if (has_newline && !buffer_append_char(output, '\n')) {
+                preprocess_error_at(path, line_number, "preprocessed source exceeds size limit"); free(contents); return 0;
+            }
+        } else {
+            update_comment_state(contents + line_start);
+            if (has_newline && !buffer_append_char(output, '\n')) {
+                preprocess_error_at(path, line_number, "preprocessed source exceeds size limit"); free(contents); return 0;
+            }
         }
-        if (result < 0) { free(contents); return 0; }
-        if (!result && !source_buffer_append(output, contents + line_start, line_length)) {
-            snprintf(preprocess_error, sizeof(preprocess_error), "preprocessed source exceeds %u bytes", ECC_SOURCE_LIMIT);
-            free(contents); return 0;
-        }
+        contents[line_start + content_length] = saved;
+        line_number++;
     }
-    free(contents); return 1;
+    free(contents);
+    if (conditional_depth != conditional_base) {
+        preprocess_error_at(path, line_number, "unterminated conditional directive"); return 0;
+    }
+    return 1;
 }
 
 static Token lex_token(void) {
@@ -707,7 +1224,7 @@ static void top_level(void) {
         if (tok.kind != T_ID) { set_error("expected a top-level identifier"); break; }
         if (!strcmp(look.text, "(")) { function(); continue; }
         if (global_count >= MAX_VARS) { set_error("too many global variables"); break; }
-        if (find_constant(tok.text) >= 0) { set_error("global variable conflicts with an enum or numeric #define constant"); break; }
+        if (find_constant(tok.text) >= 0) { set_error("global variable conflicts with an enum constant"); break; }
         copy_text(globals[global_count].name, sizeof(globals[global_count].name), tok.text); advance();
         globals[global_count].initialized = 0; globals[global_count].value = 0;
         if (accept("=")) {
@@ -726,11 +1243,17 @@ static void top_level(void) {
 }
 static int read_file(const char *path) {
     SourceBuffer expanded;
+    release_macros();
+    included_file_count = 0;
+    conditional_depth = 0;
+    preprocessor_in_block_comment = 0;
+    preprocess_error[0] = 0;
     memset(&expanded, 0, sizeof(expanded));
     if (!preprocess_file(path, &expanded, 0)) {
         fprintf(stderr, "ecc: %s\n", preprocess_error[0] ? preprocess_error : "source preprocessing failed");
-        free(expanded.data); return 0;
+        free(expanded.data); release_macros(); return 0;
     }
+    release_macros();
     source = expanded.data; source_len = expanded.length; source_pos = 0; source_line = 1;
     return 1;
 }
@@ -790,7 +1313,7 @@ static char *build_complete_assembly(size_t *length) {
 static void usage(void) {
     fputs("Eclipse C Compiler (ECC) 0.1\n"
           "Usage: ecc [-I DIR]... [-target linux-i386|merlin-i386] -ffreestanding -o output.s input.c\n"
-          "Supports includes, numeric #define constants, enums, typedef names, and function prototypes.\n", stderr);
+          "Supports includes, object-like macros, #if/#ifdef/#ifndef/#elif/#else/#endif, enums, typedef names, and function prototypes.\n", stderr);
 }
 int main(int argc, char **argv) {
     const char *input = NULL, *output = NULL; int i; (void)out;
