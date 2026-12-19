@@ -14,6 +14,12 @@ typedef struct demoUI {
     char text_xml_action[1024];
     MerlinListBox *listbox_items;
     MerlinComboBox *combobox_theme;
+    NewButton button_notifications;
+    char text_notifications[1024];
+    NewButton button_sunset;
+    char text_sunset[1024];
+    NewButton button_classic;
+    char text_classic[1024];
 } demoUI;
 
 __attribute__((weak)) void on_name_click(void) { }
@@ -26,11 +32,20 @@ __attribute__((weak)) void on_items_click(void) { }
 __attribute__((weak)) void on_items_change(void) { }
 __attribute__((weak)) void on_theme_click(void) { }
 __attribute__((weak)) void on_theme_change(void) { }
+__attribute__((weak)) void on_notifications_click(void) { }
+__attribute__((weak)) void on_notifications_change(void) { }
+__attribute__((weak)) void on_sunset_click(void) { }
+__attribute__((weak)) void on_sunset_change(void) { }
+__attribute__((weak)) void on_classic_click(void) { }
+__attribute__((weak)) void on_classic_change(void) { }
 
 static const char *demo_ui_bound_value(const demoUI *ui, const char *id)
 {
     if (ui == 0 || !ui->initialized || id == 0) return 0;
     if (strcmp(id, "name") == 0) return TextFieldGetValue(ui->textfield_name);
+    if (strcmp(id, "notifications") == 0) return merlin_gui_button_is_checked(&ui->button_notifications) ? "true" : "false";
+    if (strcmp(id, "sunset") == 0) return merlin_gui_button_is_checked(&ui->button_sunset) ? "true" : "false";
+    if (strcmp(id, "classic") == 0) return merlin_gui_button_is_checked(&ui->button_classic) ? "true" : "false";
     return 0;
 }
 
@@ -88,6 +103,7 @@ static demoUI demo_ui_state;
 static int demo_xml_action_greet(void);
 static int demo_xml_action_show_greeting(void);
 static int demo_xml_action_update_greeting(void);
+static int demo_xml_action_update_preferences(void);
 static int demo_xml_action_init(void);
 
 static int demo_ui_init_internal(demoUI *ui)
@@ -108,6 +124,12 @@ static int demo_ui_init_internal(demoUI *ui)
     if (ui->listbox_items == 0 || UIAddListBox(ui->context, ui->listbox_items) < 0) goto fail;
     ui->combobox_theme = NewComboBox(310, 174, 200);
     if (ui->combobox_theme == 0 || UIAddComboBox(ui->context, ui->combobox_theme) < 0) goto fail;
+    if (demo_ui_copy_text(ui->text_notifications, sizeof(ui->text_notifications), "Enable notifications") < 0) goto fail;
+    if (merlin_gui_button_init(&ui->button_notifications, 310, 220, 290, 30, ui->text_notifications, 0) < 0 || merlin_gui_button_set_type(&ui->button_notifications, MERLIN_BUTTON_TYPE_CHECKBOX, 0) < 0 || merlin_gui_button_set_checked(&ui->button_notifications, 1) < 0 || UIAddButton(ui->context, &ui->button_notifications) < 0) goto fail;
+    if (demo_ui_copy_text(ui->text_sunset, sizeof(ui->text_sunset), "Sunset theme") < 0) goto fail;
+    if (merlin_gui_button_init(&ui->button_sunset, 310, 258, 290, 30, ui->text_sunset, 0) < 0 || merlin_gui_button_set_type(&ui->button_sunset, MERLIN_BUTTON_TYPE_RADIO, 1) < 0 || merlin_gui_button_set_checked(&ui->button_sunset, 1) < 0 || UIAddButton(ui->context, &ui->button_sunset) < 0) goto fail;
+    if (demo_ui_copy_text(ui->text_classic, sizeof(ui->text_classic), "Classic theme") < 0) goto fail;
+    if (merlin_gui_button_init(&ui->button_classic, 310, 294, 290, 30, ui->text_classic, 0) < 0 || merlin_gui_button_set_type(&ui->button_classic, MERLIN_BUTTON_TYPE_RADIO, 1) < 0 || merlin_gui_button_set_checked(&ui->button_classic, 0) < 0 || UIAddButton(ui->context, &ui->button_classic) < 0) goto fail;
     ui->initialized = 1;
     ui->defer_draw = 1;
     if (demo_xml_action_init() < 0) goto fail;
@@ -136,10 +158,29 @@ static int demo_ui_event_internal(demoUI *ui, const merlin_window_event *event)
     action = UIHandleEvent(ui->context, event, &activated);
     if (action == MERLIN_UI_EVENT_ACTIVATED) {
         if (activated == 0) on_name_click();
-        if (activated == 1) on_hello_click();
-        if (activated == 2 && demo_xml_action_greet() < 0) return -1;
+        if (activated == 1) {
+            on_hello_click();
+        }
+        if (activated == 2) {
+            if (demo_xml_action_greet() < 0) return -1;
+        }
         if (activated == 3) on_items_click();
         if (activated == 4) on_theme_click();
+        if (activated == 5) {
+            on_notifications_click();
+            on_notifications_change();
+            if (demo_xml_action_update_preferences() < 0) return -1;
+        }
+        if (activated == 6) {
+            on_sunset_click();
+            on_sunset_change();
+            if (demo_xml_action_update_preferences() < 0) return -1;
+        }
+        if (activated == 7) {
+            on_classic_click();
+            on_classic_change();
+            if (demo_xml_action_update_preferences() < 0) return -1;
+        }
     } else if (action == MERLIN_UI_EVENT_CHANGED) {
         if (UIGetFocus(ui->context) == 0) { on_name_change();
             if (demo_xml_action_update_greeting() < 0) return -1;
@@ -151,6 +192,12 @@ static int demo_ui_event_internal(demoUI *ui, const merlin_window_event *event)
         if (UIGetFocus(ui->context) == 3) { on_items_change();
         }
         if (UIGetFocus(ui->context) == 4) { on_theme_change();
+        }
+        if (UIGetFocus(ui->context) == 5) { on_notifications_change();
+        }
+        if (UIGetFocus(ui->context) == 6) { on_sunset_change();
+        }
+        if (UIGetFocus(ui->context) == 7) { on_classic_change();
         }
     }
     return action;
@@ -245,6 +292,78 @@ int demo_ui_select_theme(int index)
     return demo_ui_state.defer_draw ? 0 : demo_ui_draw_internal(&demo_ui_state);
 }
 
+int demo_ui_set_notifications(const char *text)
+{
+    demoUI *ui = &demo_ui_state;
+    if (!ui->initialized || text == 0) return -1;
+    if (demo_ui_copy_text(ui->text_notifications, sizeof(ui->text_notifications), text) < 0) return -1;
+    ui->button_notifications.label = ui->text_notifications;
+    return ui->defer_draw ? 0 : demo_ui_draw_internal(ui);
+}
+
+int demo_ui_get_notifications_checked(void)
+{
+    return demo_ui_state.initialized ? merlin_gui_button_is_checked(&demo_ui_state.button_notifications) : 0;
+}
+
+int demo_ui_set_notifications_checked(int checked)
+{
+    demoUI *ui = &demo_ui_state;
+    if (!ui->initialized) return -1;
+    if (merlin_gui_button_set_checked(&ui->button_notifications, checked) < 0) return -1;
+    return ui->defer_draw ? 0 : demo_ui_draw_internal(ui);
+}
+
+int demo_ui_set_sunset(const char *text)
+{
+    demoUI *ui = &demo_ui_state;
+    if (!ui->initialized || text == 0) return -1;
+    if (demo_ui_copy_text(ui->text_sunset, sizeof(ui->text_sunset), text) < 0) return -1;
+    ui->button_sunset.label = ui->text_sunset;
+    return ui->defer_draw ? 0 : demo_ui_draw_internal(ui);
+}
+
+int demo_ui_get_sunset_checked(void)
+{
+    return demo_ui_state.initialized ? merlin_gui_button_is_checked(&demo_ui_state.button_sunset) : 0;
+}
+
+int demo_ui_set_sunset_checked(int checked)
+{
+    demoUI *ui = &demo_ui_state;
+    if (!ui->initialized) return -1;
+    if (checked) {
+        if (merlin_gui_button_set_checked(&ui->button_classic, 0) < 0) return -1;
+        if (merlin_gui_button_set_checked(&ui->button_sunset, 1) < 0) return -1;
+    } else if (merlin_gui_button_set_checked(&ui->button_sunset, 0) < 0) return -1;
+    return ui->defer_draw ? 0 : demo_ui_draw_internal(ui);
+}
+
+int demo_ui_set_classic(const char *text)
+{
+    demoUI *ui = &demo_ui_state;
+    if (!ui->initialized || text == 0) return -1;
+    if (demo_ui_copy_text(ui->text_classic, sizeof(ui->text_classic), text) < 0) return -1;
+    ui->button_classic.label = ui->text_classic;
+    return ui->defer_draw ? 0 : demo_ui_draw_internal(ui);
+}
+
+int demo_ui_get_classic_checked(void)
+{
+    return demo_ui_state.initialized ? merlin_gui_button_is_checked(&demo_ui_state.button_classic) : 0;
+}
+
+int demo_ui_set_classic_checked(int checked)
+{
+    demoUI *ui = &demo_ui_state;
+    if (!ui->initialized) return -1;
+    if (checked) {
+        if (merlin_gui_button_set_checked(&ui->button_sunset, 0) < 0) return -1;
+        if (merlin_gui_button_set_checked(&ui->button_classic, 1) < 0) return -1;
+    } else if (merlin_gui_button_set_checked(&ui->button_classic, 0) < 0) return -1;
+    return ui->defer_draw ? 0 : demo_ui_draw_internal(ui);
+}
+
 static int demo_xml_action_greet(void)
 {
     if (demo_xml_action_show_greeting() < 0) return -1;
@@ -262,6 +381,14 @@ static int demo_xml_action_update_greeting(void)
         char xml_text_2[1024];
         if (demo_ui_format_text(xml_text_2, sizeof(xml_text_2), "Hello, ${name}!", &demo_ui_state) < 0) return -1;
     if (demo_ui_set_status(xml_text_2) < 0) return -1;
+    return 0;
+}
+
+static int demo_xml_action_update_preferences(void)
+{
+        char xml_text_3[1024];
+        if (demo_ui_format_text(xml_text_3, sizeof(xml_text_3), "Notify: ${notifications}; Sunset: ${sunset}; Classic: ${classic}", &demo_ui_state) < 0) return -1;
+    if (demo_ui_set_status(xml_text_3) < 0) return -1;
     return 0;
 }
 

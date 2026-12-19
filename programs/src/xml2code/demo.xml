@@ -8,6 +8,9 @@
   <Button id="xml_action" x="446" y="116" width="150" height="34" text="XML action" onclick="greet" />
   <ListBox id="items" x="24" y="174" width="250" height="174" />
   <ComboBox id="theme" x="310" y="174" width="200" />
+  <CheckBox id="notifications" x="310" y="220" width="290" height="30" text="Enable notifications" checked="true" onchange="update_preferences" />
+  <RadioButton id="sunset" x="310" y="258" width="290" height="30" text="Sunset theme" group="appearance" checked="true" onchange="update_preferences" />
+  <RadioButton id="classic" x="310" y="294" width="290" height="30" text="Classic theme" group="appearance" onchange="update_preferences" />
   <function func-name="greet" parameters="">
     <call func-name="show_greeting"></call>
   </function>
@@ -16,6 +19,9 @@
   </function>
   <function func-name="update_greeting" parameters="">
     <set-text id="status" value="Hello, ${name}!" />
+  </function>
+  <function func-name="update_preferences" parameters="">
+    <set-text id="status" value="Notify: ${notifications}; Sunset: ${sunset}; Classic: ${classic}" />
   </function>
   <function func-name="init" parameters="">
     <add-item id="items" text="Merlin native" value="1" />

@@ -26,7 +26,8 @@
 #define PATH_CAP 4096
 
 typedef enum WidgetKind {
-    W_RECT, W_LABEL, W_BUTTON, W_TEXT_FIELD, W_LIST_BOX, W_COMBO_BOX
+    W_RECT, W_LABEL, W_BUTTON, W_CHECKBOX, W_RADIO_BUTTON,
+    W_TEXT_FIELD, W_LIST_BOX, W_COMBO_BOX
 } WidgetKind;
 
 typedef struct Widget {
@@ -34,8 +35,9 @@ typedef struct Widget {
     char id[ID_CAP];
     char onclick[ID_CAP];
     char onchange[ID_CAP];
+    char group[ID_CAP];
     char text[VALUE_CAP];
-    int x, y, width, height, max;
+    int x, y, width, height, max, group_id, checked;
     unsigned int color;
     int control_index;
 } Widget;
@@ -372,6 +374,17 @@ static int parse_integer(Parser *p, const Tag *tag, const char *name,
     *out = (int)value; return 1;
 }
 
+static int parse_boolean(Parser *p, const Tag *tag, const char *name,
+    int fallback, int *out)
+{
+    const char *value = attribute(tag, name);
+    if (value == NULL) { *out = fallback; return 1; }
+    if (!strcmp(value, "true")) { *out = 1; return 1; }
+    if (!strcmp(value, "false")) { *out = 0; return 1; }
+    fail(p, "attribute '%s' must be 'true' or 'false'", name);
+    return 0;
+}
+
 static int parse_color(Parser *p, const Tag *tag, const char *name,
     int required, unsigned int fallback, unsigned int *out)
 {
@@ -431,23 +444,44 @@ static int layout_has_id(const Layout *layout, const char *id)
     return 0;
 }
 
+static int button_widget_kind(WidgetKind kind)
+{
+    return kind == W_BUTTON || kind == W_CHECKBOX || kind == W_RADIO_BUTTON;
+}
+
+static int radio_group_id(const Layout *layout, const char *name)
+{
+    int i, next_id = 1;
+    for (i = 0; i < layout->count; i++) {
+        const Widget *widget = &layout->widgets[i];
+        if (widget->kind != W_RADIO_BUTTON) { continue; }
+        if (!strcmp(widget->group, name)) { return widget->group_id; }
+        if (widget->group_id >= next_id) { next_id = widget->group_id + 1; }
+    }
+    return next_id;
+}
+
 static int add_widget(Parser *p, Layout *layout, WidgetKind kind,
     const Tag *tag)
 {
     static const char *const rect_attrs[] = { "x", "y", "width", "height", "color" };
     static const char *const label_attrs[] = { "id", "x", "y", "color", "text" };
     static const char *const button_attrs[] = { "id", "x", "y", "width", "height", "text", "onclick" };
+    static const char *const checkbox_attrs[] = { "id", "x", "y", "width", "height", "text", "checked", "onclick", "onchange" };
+    static const char *const radio_attrs[] = { "id", "x", "y", "width", "height", "text", "checked", "group", "onclick", "onchange" };
     static const char *const field_attrs[] = { "id", "x", "y", "width", "height", "text", "max", "onchange" };
     static const char *const list_attrs[] = { "id", "x", "y", "width", "height" };
     static const char *const combo_attrs[] = { "id", "x", "y", "width" };
     const char *const *allowed = NULL; size_t allowed_count = 0;
-    const char *id = NULL, *text = NULL, *onclick = NULL, *onchange = NULL;
+    const char *id = NULL, *text = NULL, *onclick = NULL, *onchange = NULL, *group = NULL;
     Widget *w;
     if (layout->count >= MAX_WIDGETS) { fail(p, "layout exceeds %d nodes", MAX_WIDGETS); return 0; }
     switch (kind) {
     case W_RECT: allowed = rect_attrs; allowed_count = sizeof(rect_attrs)/sizeof(rect_attrs[0]); break;
     case W_LABEL: allowed = label_attrs; allowed_count = sizeof(label_attrs)/sizeof(label_attrs[0]); break;
     case W_BUTTON: allowed = button_attrs; allowed_count = sizeof(button_attrs)/sizeof(button_attrs[0]); break;
+    case W_CHECKBOX: allowed = checkbox_attrs; allowed_count = sizeof(checkbox_attrs)/sizeof(checkbox_attrs[0]); break;
+    case W_RADIO_BUTTON: allowed = radio_attrs; allowed_count = sizeof(radio_attrs)/sizeof(radio_attrs[0]); break;
     case W_TEXT_FIELD: allowed = field_attrs; allowed_count = sizeof(field_attrs)/sizeof(field_attrs[0]); break;
     case W_LIST_BOX: allowed = list_attrs; allowed_count = sizeof(list_attrs)/sizeof(list_attrs[0]); break;
     case W_COMBO_BOX: allowed = combo_attrs; allowed_count = sizeof(combo_attrs)/sizeof(combo_attrs[0]); break;
@@ -462,7 +496,7 @@ static int add_widget(Parser *p, Layout *layout, WidgetKind kind,
         if (layout_has_id(layout, id)) { fail(p, "duplicate widget id '%s'", id); return 0; }
         strcpy(w->id, id);
     }
-    if (kind == W_BUTTON) {
+    if (button_widget_kind(kind)) {
         onclick = attribute(tag, "onclick");
         if (onclick != NULL) {
             if (!c_identifier(onclick)) {
@@ -476,7 +510,7 @@ static int add_widget(Parser *p, Layout *layout, WidgetKind kind,
             strcpy(w->onclick, onclick);
         }
     }
-    if (kind == W_TEXT_FIELD) {
+    if (kind == W_TEXT_FIELD || kind == W_CHECKBOX || kind == W_RADIO_BUTTON) {
         onchange = attribute(tag, "onchange");
         if (onchange != NULL) {
             if (!c_identifier(onchange)) {
@@ -490,11 +524,23 @@ static int add_widget(Parser *p, Layout *layout, WidgetKind kind,
             strcpy(w->onchange, onchange);
         }
     }
-    if (kind == W_RECT || kind == W_BUTTON || kind == W_TEXT_FIELD ||
+    if (kind == W_RADIO_BUTTON) {
+        group = required_attr(p, tag, "group");
+        if (group == NULL) { return 0; }
+        if (!c_identifier(group) || strlen(group) >= sizeof(w->group)) {
+            fail(p, "RadioButton group must be a short, non-keyword identifier");
+            return 0;
+        }
+        strcpy(w->group, group);
+        w->group_id = radio_group_id(layout, group);
+    }
+    if ((kind == W_CHECKBOX || kind == W_RADIO_BUTTON) &&
+        !parse_boolean(p, tag, "checked", 0, &w->checked)) { return 0; }
+    if (kind == W_RECT || button_widget_kind(kind) || kind == W_TEXT_FIELD ||
         kind == W_LIST_BOX || kind == W_COMBO_BOX) {
         if (!parse_integer(p, tag, "width", 0, 1, 1, 1024, &w->width)) { return 0; }
     }
-    if (kind == W_RECT || kind == W_BUTTON || kind == W_TEXT_FIELD || kind == W_LIST_BOX) {
+    if (kind == W_RECT || button_widget_kind(kind) || kind == W_TEXT_FIELD || kind == W_LIST_BOX) {
         if (!parse_integer(p, tag, "height", 0, 1, 1, 768, &w->height)) { return 0; }
     }
     if (!parse_integer(p, tag, "x", 0, 1, 0, 1024, &w->x) ||
@@ -503,7 +549,7 @@ static int add_widget(Parser *p, Layout *layout, WidgetKind kind,
     if (kind == W_RECT || kind == W_LABEL) {
         if (!parse_color(p, tag, "color", 1, 0, &w->color)) { return 0; }
     }
-    if (kind == W_LABEL || kind == W_BUTTON || kind == W_TEXT_FIELD) {
+    if (kind == W_LABEL || button_widget_kind(kind) || kind == W_TEXT_FIELD) {
         text = attribute(tag, "text");
         if (kind != W_TEXT_FIELD && text == NULL) { fail(p, "<%s> requires attribute 'text'", tag->name); return 0; }
         if (text == NULL) { text = ""; }
@@ -521,12 +567,21 @@ static int add_widget(Parser *p, Layout *layout, WidgetKind kind,
     }
     if (kind == W_COMBO_BOX && w->width < 40) { fail(p, "ComboBox '%s' must be at least 40 pixels wide", w->id); return 0; }
     if (kind == W_BUTTON && (w->width < 8 || w->height < 8)) { fail(p, "Button '%s' must be at least 8x8", w->id); return 0; }
+    if (kind == W_CHECKBOX || kind == W_RADIO_BUTTON) {
+        size_t label_length = strlen(w->text);
+        if (w->height < 20 || w->width < 30 || label_length > 256 ||
+            label_length > (size_t)(w->width - 30) / 8u) {
+            fail(p, "%s '%s' must be at least 30x20 and wide enough for its label",
+                kind == W_CHECKBOX ? "CheckBox" : "RadioButton", w->id);
+            return 0;
+        }
+    }
     if (w->x > layout->width || w->y > layout->height ||
-        ((kind == W_RECT || kind == W_BUTTON || kind == W_TEXT_FIELD || kind == W_LIST_BOX || kind == W_COMBO_BOX) &&
+        ((kind == W_RECT || button_widget_kind(kind) || kind == W_TEXT_FIELD || kind == W_LIST_BOX || kind == W_COMBO_BOX) &&
          (w->width > layout->width - w->x || w->height > layout->height - w->y))) {
         fail(p, "widget '%s' lies outside the Window bounds", kind == W_RECT ? "Rect" : w->id); return 0;
     }
-    if (kind == W_BUTTON || kind == W_TEXT_FIELD || kind == W_LIST_BOX || kind == W_COMBO_BOX) {
+    if (button_widget_kind(kind) || kind == W_TEXT_FIELD || kind == W_LIST_BOX || kind == W_COMBO_BOX) {
         if (layout->controls >= MAX_CONTROLS) { fail(p, "layout exceeds Merlin's %d-control limit", MAX_CONTROLS); return 0; }
         w->control_index = layout->controls++;
     }
@@ -590,8 +645,10 @@ static int validate_value_bindings(Parser *p, const Layout *layout,
             return 0;
         }
         index = find_widget_index(layout, id);
-        if (index < 0 || layout->widgets[index].kind != W_TEXT_FIELD) {
-            fail(p, "MXML value binding '%s' must reference a TextField", id);
+        if (index < 0 || (layout->widgets[index].kind != W_TEXT_FIELD &&
+            layout->widgets[index].kind != W_CHECKBOX &&
+            layout->widgets[index].kind != W_RADIO_BUTTON)) {
+            fail(p, "MXML value binding '%s' must reference a TextField, CheckBox, or RadioButton", id);
             return 0;
         }
         cursor = end + 1;
@@ -836,18 +893,26 @@ static int validate_function_calls(Parser *p, const Layout *layout, int index,
 
 static int validate_actions(Parser *p, Layout *layout)
 {
-    int i; unsigned char state[MAX_FUNCTIONS] = { 0 };
+    int i, j; unsigned char state[MAX_FUNCTIONS] = { 0 };
     for (i = 0; i < layout->count; i++) {
         Widget *widget = &layout->widgets[i];
         if (widget->onclick[0] && find_function_index(layout, widget->onclick) < 0) {
-            fail(p, "Button '%s' onclick references unknown function '%s'",
-                widget->id, widget->onclick);
+            fail(p, "widget '%s' onclick references unknown function '%s'", widget->id, widget->onclick);
             return 0;
         }
         if (widget->onchange[0] && find_function_index(layout, widget->onchange) < 0) {
-            fail(p, "TextField '%s' onchange references unknown function '%s'",
-                widget->id, widget->onchange);
+            fail(p, "widget '%s' onchange references unknown function '%s'", widget->id, widget->onchange);
             return 0;
+        }
+        if (widget->kind == W_RADIO_BUTTON && widget->checked) {
+            for (j = 0; j < i; j++) {
+                const Widget *other = &layout->widgets[j];
+                if (other->kind == W_RADIO_BUTTON && other->checked &&
+                    other->group_id == widget->group_id) {
+                    fail(p, "radio group '%s' has more than one initially checked option", widget->group);
+                    return 0;
+                }
+            }
         }
     }
     for (i = 0; i < layout->action_count; i++) {
@@ -869,7 +934,7 @@ static int validate_actions(Parser *p, Layout *layout)
             }
             widget = &layout->widgets[action->reference_index];
             if (action->kind == ACTION_SET_TEXT) {
-                if (widget->kind != W_LABEL && widget->kind != W_BUTTON &&
+                if (widget->kind != W_LABEL && !button_widget_kind(widget->kind) &&
                     widget->kind != W_TEXT_FIELD) {
                     fail(p, "<set-text> target '%s' is not a text-capable widget", action->target_id);
                     return 0;
@@ -957,6 +1022,8 @@ static int parse_layout(Parser *p, Layout *layout)
         if (!strcmp(tag.name, "Rect")) { if (!add_widget(p, layout, W_RECT, &tag)) return 0; }
         else if (!strcmp(tag.name, "Label")) { if (!add_widget(p, layout, W_LABEL, &tag)) return 0; }
         else if (!strcmp(tag.name, "Button")) { if (!add_widget(p, layout, W_BUTTON, &tag)) return 0; }
+        else if (!strcmp(tag.name, "CheckBox")) { if (!add_widget(p, layout, W_CHECKBOX, &tag)) return 0; }
+        else if (!strcmp(tag.name, "RadioButton")) { if (!add_widget(p, layout, W_RADIO_BUTTON, &tag)) return 0; }
         else if (!strcmp(tag.name, "TextField")) { if (!add_widget(p, layout, W_TEXT_FIELD, &tag)) return 0; }
         else if (!strcmp(tag.name, "ListBox")) { if (!add_widget(p, layout, W_LIST_BOX, &tag)) return 0; }
         else if (!strcmp(tag.name, "ComboBox")) { if (!add_widget(p, layout, W_COMBO_BOX, &tag)) return 0; }
@@ -1025,12 +1092,12 @@ static int make_prefix(const char *stem, char *out, size_t cap)
 
 static int is_text_or_button(const Widget *w)
 {
-    return w->kind == W_LABEL || w->kind == W_BUTTON;
+    return w->kind == W_LABEL || button_widget_kind(w->kind);
 }
 
 static int is_control(const Widget *w)
 {
-    return w->kind == W_BUTTON || w->kind == W_TEXT_FIELD ||
+    return button_widget_kind(w->kind) || w->kind == W_TEXT_FIELD ||
         w->kind == W_LIST_BOX || w->kind == W_COMBO_BOX;
 }
 
@@ -1040,7 +1107,7 @@ static void emit_struct(FILE *out, const Layout *layout, const char *prefix)
     fprintf(out, "typedef struct %sUI {\n    MerlinUIContext *context;\n    int initialized;\n    int defer_draw;\n", prefix);
     for (i = 0; i < layout->count; i++) {
         const Widget *w = &layout->widgets[i];
-        if (w->kind == W_BUTTON) fprintf(out, "    NewButton button_%s;\n    char text_%s[%d];\n", w->id, w->id, TEXT_CAP);
+        if (button_widget_kind(w->kind)) fprintf(out, "    NewButton button_%s;\n    char text_%s[%d];\n", w->id, w->id, TEXT_CAP);
         else if (w->kind == W_LABEL) fprintf(out, "    char text_%s[%d];\n", w->id, TEXT_CAP);
         else if (w->kind == W_TEXT_FIELD) fprintf(out, "    MerlinTextField *textfield_%s;\n", w->id);
         else if (w->kind == W_LIST_BOX) fprintf(out, "    MerlinListBox *listbox_%s;\n", w->id);
@@ -1078,6 +1145,10 @@ static void emit_header(FILE *out, const Layout *layout, const char *prefix,
                 fprintf(out, "int %s_ui_set_%s(%sUI *ui, const char *text);\n", prefix, w->id, prefix);
             if (w->kind == W_TEXT_FIELD)
                 fprintf(out, "const char *%s_ui_get_%s(const %sUI *ui);\n", prefix, w->id, prefix);
+            if (w->kind == W_CHECKBOX || w->kind == W_RADIO_BUTTON) {
+                fprintf(out, "int %s_ui_get_%s_checked(const %sUI *ui);\n", prefix, w->id, prefix);
+                fprintf(out, "int %s_ui_set_%s_checked(%sUI *ui, int checked);\n", prefix, w->id, prefix);
+            }
             if (w->kind == W_LIST_BOX || w->kind == W_COMBO_BOX) {
                 fprintf(out, "int %s_ui_add_%s(%sUI *ui, const char *label, int value);\n", prefix, w->id, prefix);
                 fprintf(out, "int %s_ui_select_%s(%sUI *ui, int index);\n", prefix, w->id, prefix);
@@ -1092,6 +1163,10 @@ static void emit_header(FILE *out, const Layout *layout, const char *prefix,
                 fprintf(out, "int %s_ui_set_%s(const char *text);\n", prefix, w->id);
             if (w->kind == W_TEXT_FIELD)
                 fprintf(out, "const char *%s_ui_get_%s(void);\n", prefix, w->id);
+            if (w->kind == W_CHECKBOX || w->kind == W_RADIO_BUTTON) {
+                fprintf(out, "int %s_ui_get_%s_checked(void);\n", prefix, w->id);
+                fprintf(out, "int %s_ui_set_%s_checked(int checked);\n", prefix, w->id);
+            }
             if (w->kind == W_LIST_BOX || w->kind == W_COMBO_BOX) {
                 fprintf(out, "int %s_ui_add_%s(const char *label, int value);\n", prefix, w->id);
                 fprintf(out, "int %s_ui_select_%s(int index);\n", prefix, w->id);
@@ -1126,6 +1201,9 @@ static void emit_value_binding_helpers(FILE *out, const Layout *layout,
         if (w->kind == W_TEXT_FIELD) {
             fputs("    if (strcmp(id, ", out); c_string(out, w->id);
             fprintf(out, ") == 0) return TextFieldGetValue(ui->textfield_%s);\n", w->id);
+        } else if (w->kind == W_CHECKBOX || w->kind == W_RADIO_BUTTON) {
+            fputs("    if (strcmp(id, ", out); c_string(out, w->id);
+            fprintf(out, ") == 0) return merlin_gui_button_is_checked(&ui->button_%s) ? \"true\" : \"false\";\n", w->id);
         }
     }
     fputs("    return 0;\n}\n\n", out);
@@ -1168,13 +1246,19 @@ static void emit_init(FILE *out, const Layout *layout, const char *prefix,
     fprintf(out, "static int %s_ui_init_internal(%sUI *ui)\n{\n    if (ui == 0) return -1;\n    memset(ui, 0, sizeof(*ui));\n    ui->context = NewUIContext();\n    if (ui->context == 0) return -1;\n", prefix, prefix);
     for (i = 0; i < layout->count; i++) {
         const Widget *w = &layout->widgets[i];
-        if (w->kind == W_LABEL || w->kind == W_BUTTON) {
+        if (w->kind == W_LABEL || button_widget_kind(w->kind)) {
             fprintf(out, "    if (%s_ui_copy_text(ui->text_%s, sizeof(ui->text_%s), ", prefix, w->id, w->id);
             c_string(out, w->text); fputs(") < 0) goto fail;\n", out);
         }
         if (w->kind == W_BUTTON) {
             fprintf(out, "    if (merlin_gui_button_init(&ui->button_%s, %d, %d, %d, %d, ui->text_%s, 0) < 0 || UIAddButton(ui->context, &ui->button_%s) < 0) goto fail;\n",
                 w->id, w->x, w->y, w->width, w->height, w->id, w->id);
+        } else if (w->kind == W_CHECKBOX || w->kind == W_RADIO_BUTTON) {
+            fprintf(out, "    if (merlin_gui_button_init(&ui->button_%s, %d, %d, %d, %d, ui->text_%s, 0) < 0 || merlin_gui_button_set_type(&ui->button_%s, %s, %d) < 0 || merlin_gui_button_set_checked(&ui->button_%s, %d) < 0 || UIAddButton(ui->context, &ui->button_%s) < 0) goto fail;\n",
+                w->id, w->x, w->y, w->width, w->height, w->id, w->id,
+                w->kind == W_CHECKBOX ? "MERLIN_BUTTON_TYPE_CHECKBOX" : "MERLIN_BUTTON_TYPE_RADIO",
+                w->kind == W_RADIO_BUTTON ? w->group_id : 0,
+                w->id, w->checked, w->id);
         } else if (w->kind == W_TEXT_FIELD) {
             fprintf(out, "    ui->textfield_%s = NewTextField(%d, %d, %d, %d, ", w->id, w->x, w->y, w->width, w->height);
             c_string(out, w->text); fprintf(out, ", %d);\n    if (ui->textfield_%s == 0 || UIAddTextField(ui->context, ui->textfield_%s) < 0) goto fail;\n", w->max, w->id, w->id);
@@ -1227,9 +1311,22 @@ static void emit_draw(FILE *out, const Layout *layout, const char *prefix,
     fputs("    if (action == MERLIN_UI_EVENT_ACTIVATED) {\n", out);
     for (i = 0; i < layout->count; i++) {
         const Widget *w = &layout->widgets[i];
-        if (w->kind == W_BUTTON && w->onclick[0]) {
-            fprintf(out, "        if (activated == %d && %s_xml_action_%s() < 0) return -1;\n",
-                w->control_index, prefix, w->onclick);
+        if (button_widget_kind(w->kind)) {
+            fprintf(out, "        if (activated == %d) {\n", w->control_index);
+            if (w->onclick[0]) {
+                fprintf(out, "            if (%s_xml_action_%s() < 0) return -1;\n",
+                    prefix, w->onclick);
+            } else {
+                fprintf(out, "            on_%s_click();\n", w->id);
+            }
+            if (w->kind == W_CHECKBOX || w->kind == W_RADIO_BUTTON) {
+                fprintf(out, "            on_%s_change();\n", w->id);
+                if (w->onchange[0]) {
+                    fprintf(out, "            if (%s_xml_action_%s() < 0) return -1;\n",
+                        prefix, w->onchange);
+                }
+            }
+            fputs("        }\n", out);
         } else if (is_control(w)) {
             fprintf(out, "        if (activated == %d) on_%s_click();\n",
                 w->control_index, w->id);
@@ -1340,6 +1437,43 @@ static void emit_destroy(FILE *out, const Layout *layout, const char *prefix)
     fputs("    UIDestroy(ui->context);\n    memset(ui, 0, sizeof(*ui));\n}\n\n", out);
 }
 
+static void emit_checkable_functions(FILE *out, const Layout *layout,
+    const Widget *widget, const char *prefix, int split)
+{
+    int i;
+    if (split) {
+        fprintf(out, "int %s_ui_get_%s_checked(const %sUI *ui)\n{\n    return ui == 0 || !ui->initialized ? 0 : merlin_gui_button_is_checked(&ui->button_%s);\n}\n\n",
+            prefix, widget->id, prefix, widget->id);
+        fprintf(out, "int %s_ui_set_%s_checked(%sUI *ui, int checked)\n{\n    if (ui == 0 || !ui->initialized) return -1;\n",
+            prefix, widget->id, prefix);
+    } else {
+        fprintf(out, "int %s_ui_get_%s_checked(void)\n{\n    return %s_ui_state.initialized ? merlin_gui_button_is_checked(&%s_ui_state.button_%s) : 0;\n}\n\n",
+            prefix, widget->id, prefix, prefix, widget->id);
+        fprintf(out, "int %s_ui_set_%s_checked(int checked)\n{\n    %sUI *ui = &%s_ui_state;\n    if (!ui->initialized) return -1;\n",
+            prefix, widget->id, prefix, prefix);
+    }
+    if (widget->kind == W_RADIO_BUTTON) {
+        fputs("    if (checked) {\n", out);
+        for (i = 0; i < layout->count; i++) {
+            const Widget *other = &layout->widgets[i];
+            if (other->kind == W_RADIO_BUTTON && other->group_id == widget->group_id &&
+                strcmp(other->id, widget->id)) {
+                fprintf(out, "        if (merlin_gui_button_set_checked(&ui->button_%s, 0) < 0) return -1;\n", other->id);
+            }
+        }
+        fprintf(out, "        if (merlin_gui_button_set_checked(&ui->button_%s, 1) < 0) return -1;\n    } else if (merlin_gui_button_set_checked(&ui->button_%s, 0) < 0) return -1;\n",
+            widget->id, widget->id);
+    } else {
+        fprintf(out, "    if (merlin_gui_button_set_checked(&ui->button_%s, checked) < 0) return -1;\n",
+            widget->id);
+    }
+    if (split) {
+        fputs("    return 0;\n}\n\n", out);
+    } else {
+        fprintf(out, "    return ui->defer_draw ? 0 : %s_ui_draw_internal(ui);\n}\n\n", prefix);
+    }
+}
+
 static void emit_public_widget_functions(FILE *out, const Layout *layout,
     const char *prefix, enum OutputMode mode)
 {
@@ -1350,7 +1484,7 @@ static void emit_public_widget_functions(FILE *out, const Layout *layout,
             fprintf(out, "int %s_ui_set_%s(%s%sUI *ui, const char *text)\n{\n    if (ui == 0 || !ui->initialized || text == 0) return -1;\n", prefix, w->id, split ? "" : "", split ? prefix : "");
             if (!split) { /* no-op: the conditional signature below is emitted separately */ }
             fprintf(out, "    if (%s_ui_copy_text(ui->text_%s, sizeof(ui->text_%s), text) < 0) return -1;\n", prefix, w->id, w->id);
-            if (w->kind == W_BUTTON) fprintf(out, "    ui->button_%s.label = ui->text_%s;\n", w->id, w->id);
+            if (button_widget_kind(w->kind)) fprintf(out, "    ui->button_%s.label = ui->text_%s;\n", w->id, w->id);
             fputs("    return 0;\n}\n\n", out);
         } else if (w->kind == W_TEXT_FIELD) {
             fprintf(out, "int %s_ui_set_%s(%s%sUI *ui, const char *text)\n{\n    if (ui == 0 || !ui->initialized) return -1;\n    return TextFieldSetValue(ui->textfield_%s, text);\n}\n\n",
@@ -1368,6 +1502,9 @@ static void emit_public_widget_functions(FILE *out, const Layout *layout,
             fprintf(out, "int %s_ui_select_%s(%s%sUI *ui, int index)\n{\n    return ui == 0 || !ui->initialized ? -1 : ComboBoxSetSelected(ui->combobox_%s, index);\n}\n\n",
                 prefix, w->id, split ? "" : "", split ? prefix : "", w->id);
         }
+        if (w->kind == W_CHECKBOX || w->kind == W_RADIO_BUTTON) {
+            emit_checkable_functions(out, layout, w, prefix, split);
+        }
     }
 }
 
@@ -1380,7 +1517,7 @@ static void emit_public_widget_functions_full(FILE *out, const Layout *layout,
         if (is_text_or_button(w)) {
             fprintf(out, "int %s_ui_set_%s(const char *text)\n{\n    %sUI *ui = &%s_ui_state;\n    if (!ui->initialized || text == 0) return -1;\n", prefix, w->id, prefix, prefix);
             fprintf(out, "    if (%s_ui_copy_text(ui->text_%s, sizeof(ui->text_%s), text) < 0) return -1;\n", prefix, w->id, w->id);
-            if (w->kind == W_BUTTON) fprintf(out, "    ui->button_%s.label = ui->text_%s;\n", w->id, w->id);
+            if (button_widget_kind(w->kind)) fprintf(out, "    ui->button_%s.label = ui->text_%s;\n", w->id, w->id);
             fprintf(out, "    return ui->defer_draw ? 0 : %s_ui_draw_internal(ui);\n}\n\n", prefix);
         } else if (w->kind == W_TEXT_FIELD) {
             fprintf(out, "int %s_ui_set_%s(const char *text)\n{\n    %sUI *ui = &%s_ui_state;\n    if (!ui->initialized) return -1;\n    if (TextFieldSetValue(ui->textfield_%s, text) < 0) return -1;\n    return ui->defer_draw ? 0 : %s_ui_draw_internal(ui);\n}\n\n",
@@ -1397,6 +1534,9 @@ static void emit_public_widget_functions_full(FILE *out, const Layout *layout,
                 prefix, w->id, prefix, prefix, w->id, prefix, prefix, prefix);
             fprintf(out, "int %s_ui_select_%s(int index)\n{\n    if (!%s_ui_state.initialized) return -1;\n    if (ComboBoxSetSelected(%s_ui_state.combobox_%s, index) < 0) return -1;\n    return %s_ui_state.defer_draw ? 0 : %s_ui_draw_internal(&%s_ui_state);\n}\n\n",
                 prefix, w->id, prefix, prefix, w->id, prefix, prefix, prefix);
+        }
+        if (w->kind == W_CHECKBOX || w->kind == W_RADIO_BUTTON) {
+            emit_checkable_functions(out, layout, w, prefix, 0);
         }
     }
 }

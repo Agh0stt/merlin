@@ -43,15 +43,21 @@ the input path without its `.xml`, `.mxml`, or `.mxui` extension is the stem.
 The generator validates XML structure, attributes, C-safe unique widget IDs,
 colors, integer ranges, layout bounds, text-field limits, and the Merlin SDK's
 control/window limits. Supported widgets are `Window`, `Rect`, `Label`,
-`Button`, `TextField`, `ListBox`, and `ComboBox`. `bg` defaults to `0xC0C0C0`;
-`TextField` text defaults to empty and `max` defaults to 80 bytes. Lists and
-combo boxes start empty; generated `add_*` functions populate them.
+`Button`, `CheckBox`, `RadioButton`, `TextField`, `ListBox`, and `ComboBox`.
+`bg` defaults to `0xC0C0C0`; `TextField` text defaults to empty and `max`
+defaults to 80 bytes. Lists and combo boxes start empty; generated `add_*`
+functions populate them.
 
 Callbacks are weak no-op defaults. Interactive IDs receive `on_ID_click()`
 and `on_ID_change()` hooks. A `TextField` may also set `onchange="function"`
 to run an XML action function whenever its value changes; the regular weak
-`on_ID_change()` callback still runs. Generated setters support labels, buttons,
-and text fields; list/combo bindings expose `add_*` and `select_*` functions.
+`on_ID_change()` callback still runs. Checkboxes and radio buttons support
+`onclick`, `onchange`, and `checked="true|false"` (default false). Radio buttons
+require a `group` identifier; selecting one automatically clears its peers in
+the same group. Generated checkable bindings expose `*_get_ID_checked()` and
+`*_set_ID_checked()` state accessors. Generated text setters support labels,
+buttons, checkboxes, radio buttons, and text fields; list/combo bindings expose
+`add_*` and `select_*` functions.
 
 ## XML actions
 
@@ -105,11 +111,13 @@ weak `on_ID_click()` callback, so existing apps keep their behavior.
 
 ## TextField value binding
 
-Use `${field_id}` in an XML action's `value` or `text` attribute to insert the
-current value of a `TextField`. Binding names are checked while generating C,
-and generated code reads the native control directly, so there is no runtime
-XML or template parser. Bindings work in all three output modes and in actions
-triggered by either `onload`, `onclick`, or `onchange`:
+Use `${widget_id}` in an XML action's `value` or `text` attribute to insert a
+current control value. `TextField` bindings insert the current text;
+`CheckBox` and `RadioButton` bindings insert `true` or `false`. Binding names
+are checked while generating C, and generated code reads the native control
+directly, so there is no runtime XML or template parser. Bindings work in all
+three output modes and in actions triggered by `onload`, `onclick`, or
+`onchange`:
 
 ```xml
 <Label id="status" x="20" y="70" color="0x202020" text="Enter your name." />
@@ -122,7 +130,12 @@ triggered by either `onload`, `onclick`, or `onchange`:
 ```
 
 The example updates the label as the user types. Bindings may reference any
-`TextField` in the same window. Generated formatting checks its destination
-capacity, and the normal widget setter enforces that widget's own size limit.
-For `add-item`, the generated label buffer also enforces the SDK's 63-byte
-item-label limit.
+TextField, checkbox, or radio button in the same window. Generated formatting
+checks its destination capacity, and the normal widget setter enforces that
+widget's own size limit. For `add-item`, the generated label buffer also
+enforces the SDK's 63-byte item-label limit.
+
+Checkbox and radio values are also available to C through generated checked
+state accessors. The split-mode names include the UI pointer, for example
+`demo_ui_get_notifications_checked(&ui)`; default/direct modes use
+`demo_ui_get_notifications_checked()`.

@@ -15,6 +15,15 @@ int demo_ui_add_items(const char *label, int value);
 int demo_ui_select_items(int index);
 int demo_ui_add_theme(const char *label, int value);
 int demo_ui_select_theme(int index);
+int demo_ui_set_notifications(const char *text);
+int demo_ui_get_notifications_checked(void);
+int demo_ui_set_notifications_checked(int checked);
+int demo_ui_set_sunset(const char *text);
+int demo_ui_get_sunset_checked(void);
+int demo_ui_set_sunset_checked(int checked);
+int demo_ui_set_classic(const char *text);
+int demo_ui_get_classic_checked(void);
+int demo_ui_set_classic_checked(int checked);
 void on_name_click(void);
 void on_name_change(void);
 void on_hello_click(void);
@@ -25,5 +34,11 @@ void on_items_click(void);
 void on_items_change(void);
 void on_theme_click(void);
 void on_theme_change(void);
+void on_notifications_click(void);
+void on_notifications_change(void);
+void on_sunset_click(void);
+void on_sunset_change(void);
+void on_classic_click(void);
+void on_classic_change(void);
 
 #endif
