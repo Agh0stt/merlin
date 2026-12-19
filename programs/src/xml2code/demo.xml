@@ -2,8 +2,8 @@
 <Window title="XML2Code Demo" width="640" height="420" bg="0xF2F4F8" onload="init">
   <Rect x="0" y="0" width="640" height="52" color="0x26344A" />
   <Label id="heading" x="22" y="16" color="0xFFFFFF" text="Merlin XML UI" />
-  <Label id="status" x="24" y="76" color="0x303030" text="Generated at build time; no XML parser at runtime." />
-  <TextField id="name" x="24" y="116" width="240" height="30" text="Merlin" max="64" />
+  <Label id="status" x="24" y="76" color="0x303030" text="Type in the field to see MXML value binding." />
+  <TextField id="name" x="24" y="116" width="240" height="30" text="Merlin" max="64" onchange="update_greeting" />
   <Button id="hello" x="280" y="116" width="150" height="34" text="Say hello" />
   <Button id="xml_action" x="446" y="116" width="150" height="34" text="XML action" onclick="greet" />
   <ListBox id="items" x="24" y="174" width="250" height="174" />
@@ -13,6 +13,9 @@
   </function>
   <function func-name="show_greeting" parameters="">
     <set-text id="status" value="Hello from an XML action!" />
+  </function>
+  <function func-name="update_greeting" parameters="">
+    <set-text id="status" value="Hello, ${name}!" />
   </function>
   <function func-name="init" parameters="">
     <add-item id="items" text="Merlin native" value="1" />

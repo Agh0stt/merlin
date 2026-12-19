@@ -27,6 +27,47 @@ __attribute__((weak)) void on_items_change(void) { }
 __attribute__((weak)) void on_theme_click(void) { }
 __attribute__((weak)) void on_theme_change(void) { }
 
+static const char *demo_ui_bound_value(const demoUI *ui, const char *id)
+{
+    if (ui == 0 || !ui->initialized || id == 0) return 0;
+    if (strcmp(id, "name") == 0) return TextFieldGetValue(ui->textfield_name);
+    return 0;
+}
+
+static int demo_ui_format_text(char *dst, unsigned int capacity, const char *format, const demoUI *ui)
+{
+    const char *p = format;
+    unsigned int used = 0;
+    if (dst == 0 || capacity == 0 || format == 0 || ui == 0) return -1;
+    while (*p) {
+        if (p[0] == '$' && p[1] == '{') {
+            char id[64];
+            unsigned int id_length = 0;
+            const char *value;
+            unsigned int value_length;
+            p += 2;
+            while (*p && *p != '}') {
+                if (id_length + 1 >= sizeof(id)) return -1;
+                id[id_length++] = *p++;
+            }
+            if (*p != '}' || id_length == 0) return -1;
+            id[id_length] = '\0';
+            p++;
+            value = demo_ui_bound_value(ui, id);
+            if (value == 0) return -1;
+            value_length = strlen(value);
+            if (value_length >= capacity - used) return -1;
+            memcpy(dst + used, value, value_length);
+            used += value_length;
+        } else {
+            if (used >= capacity - 1) return -1;
+            dst[used++] = *p++;
+        }
+    }
+    dst[used] = '\0';
+    return 0;
+}
+
 static int demo_ui_copy_text(char *dst, unsigned int capacity, const char *src)
 {
     unsigned int n;
@@ -46,6 +87,7 @@ static demoUI demo_ui_state;
 
 static int demo_xml_action_greet(void);
 static int demo_xml_action_show_greeting(void);
+static int demo_xml_action_update_greeting(void);
 static int demo_xml_action_init(void);
 
 static int demo_ui_init_internal(demoUI *ui)
@@ -55,7 +97,7 @@ static int demo_ui_init_internal(demoUI *ui)
     ui->context = NewUIContext();
     if (ui->context == 0) return -1;
     if (demo_ui_copy_text(ui->text_heading, sizeof(ui->text_heading), "Merlin XML UI") < 0) goto fail;
-    if (demo_ui_copy_text(ui->text_status, sizeof(ui->text_status), "Generated at build time; no XML parser at runtime.") < 0) goto fail;
+    if (demo_ui_copy_text(ui->text_status, sizeof(ui->text_status), "Type in the field to see MXML value binding.") < 0) goto fail;
     ui->textfield_name = NewTextField(24, 116, 240, 30, "Merlin", 64);
     if (ui->textfield_name == 0 || UIAddTextField(ui->context, ui->textfield_name) < 0) goto fail;
     if (demo_ui_copy_text(ui->text_hello, sizeof(ui->text_hello), "Say hello") < 0) goto fail;
@@ -99,11 +141,17 @@ static int demo_ui_event_internal(demoUI *ui, const merlin_window_event *event)
         if (activated == 3) on_items_click();
         if (activated == 4) on_theme_click();
     } else if (action == MERLIN_UI_EVENT_CHANGED) {
-        if (UIGetFocus(ui->context) == 0) on_name_change();
-        if (UIGetFocus(ui->context) == 1) on_hello_change();
-        if (UIGetFocus(ui->context) == 2) on_xml_action_change();
-        if (UIGetFocus(ui->context) == 3) on_items_change();
-        if (UIGetFocus(ui->context) == 4) on_theme_change();
+        if (UIGetFocus(ui->context) == 0) { on_name_change();
+            if (demo_xml_action_update_greeting() < 0) return -1;
+        }
+        if (UIGetFocus(ui->context) == 1) { on_hello_change();
+        }
+        if (UIGetFocus(ui->context) == 2) { on_xml_action_change();
+        }
+        if (UIGetFocus(ui->context) == 3) { on_items_change();
+        }
+        if (UIGetFocus(ui->context) == 4) { on_theme_change();
+        }
     }
     return action;
 }
@@ -206,6 +254,14 @@ static int demo_xml_action_greet(void)
 static int demo_xml_action_show_greeting(void)
 {
     if (demo_ui_set_status("Hello from an XML action!") < 0) return -1;
+    return 0;
+}
+
+static int demo_xml_action_update_greeting(void)
+{
+        char xml_text_2[1024];
+        if (demo_ui_format_text(xml_text_2, sizeof(xml_text_2), "Hello, ${name}!", &demo_ui_state) < 0) return -1;
+    if (demo_ui_set_status(xml_text_2) < 0) return -1;
     return 0;
 }
 

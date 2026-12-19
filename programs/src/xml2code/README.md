@@ -48,14 +48,17 @@ control/window limits. Supported widgets are `Window`, `Rect`, `Label`,
 combo boxes start empty; generated `add_*` functions populate them.
 
 Callbacks are weak no-op defaults. Interactive IDs receive `on_ID_click()`
-and `on_ID_change()` hooks. Generated setters support labels, buttons, and
-text fields; list/combo bindings expose `add_*` and `select_*` functions.
+and `on_ID_change()` hooks. A `TextField` may also set `onchange="function"`
+to run an XML action function whenever its value changes; the regular weak
+`on_ID_change()` callback still runs. Generated setters support labels, buttons,
+and text fields; list/combo bindings expose `add_*` and `select_*` functions.
 
 ## XML actions
 
 Buttons may use `onclick` to connect a click directly to a named XML function.
-Functions currently take no arguments; keep the required `parameters` value
-empty. Function bodies contain XML actions instead of embedded C:
+XML action functions currently take no arguments; keep the required
+`parameters` value empty. Function bodies contain XML actions instead of
+embedded C:
 
 ```xml
 <Button id="hello" x="20" y="20" width="140" height="32"
@@ -99,3 +102,27 @@ action failure aborts UI initialization; a failed action during an event makes
 the generated runner close with an error (split-mode callers receive the
 error from `*_ui_handle_event`). A button without `onclick` keeps using its
 weak `on_ID_click()` callback, so existing apps keep their behavior.
+
+## TextField value binding
+
+Use `${field_id}` in an XML action's `value` or `text` attribute to insert the
+current value of a `TextField`. Binding names are checked while generating C,
+and generated code reads the native control directly, so there is no runtime
+XML or template parser. Bindings work in all three output modes and in actions
+triggered by either `onload`, `onclick`, or `onchange`:
+
+```xml
+<Label id="status" x="20" y="70" color="0x202020" text="Enter your name." />
+<TextField id="name" x="20" y="100" width="220" height="30"
+           text="Merlin" onchange="update_greeting" />
+
+<function func-name="update_greeting" parameters="">
+  <set-text id="status" value="Hello, ${name}!" />
+</function>
+```
+
+The example updates the label as the user types. Bindings may reference any
+`TextField` in the same window. Generated formatting checks its destination
+capacity, and the normal widget setter enforces that widget's own size limit.
+For `add-item`, the generated label buffer also enforces the SDK's 63-byte
+item-label limit.
