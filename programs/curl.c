@@ -3,6 +3,20 @@
 
 #define CURL_BODY_CAPACITY 1048576u
 
+static int curl_url_is_https(const char *url)
+{
+    static const char scheme[] = "https://";
+    unsigned int i;
+    if (url == 0) { return 0; }
+    for (i = 0; i < sizeof(scheme) - 1; i++) {
+        char c = url[i];
+        if (c == '\0') { return 0; }
+        if (c >= 'A' && c <= 'Z') { c = (char)(c + ('a' - 'A')); }
+        if (c != scheme[i]) { return 0; }
+    }
+    return 1;
+}
+
 static int write_stdout(const unsigned char *bytes, unsigned int length)
 {
     unsigned int offset = 0;
@@ -71,9 +85,20 @@ int main(int argc, char **argv)
     if (url == 0) { puts("curl: missing URL"); return 2; }
     body = (unsigned char *)malloc(CURL_BODY_CAPACITY);
     if (body == 0) { puts("curl: out of memory"); return 1; }
-    length = merlin_http_get(url, body, CURL_BODY_CAPACITY, &status);
+    length = curl_url_is_https(url) ?
+        merlin_https_get(url, body, CURL_BODY_CAPACITY, &status) :
+        merlin_http_get(url, body, CURL_BODY_CAPACITY, &status);
     if (length < 0) {
-        printf("curl: HTTP request failed (error %d)\n", length);
+        int tls_error = curl_url_is_https(url) ?
+            merlin_tls_last_error_code() : 0;
+        if (tls_error != 0) {
+            printf("curl: %s (Mbed TLS %d: %s)\n",
+                merlin_http_error_string(length), tls_error,
+                merlin_tls_last_error_message());
+        } else {
+            printf("curl: %s (error %d)\n",
+                merlin_http_error_string(length), length);
+        }
         free(body);
         return 1;
     }

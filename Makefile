@@ -15,6 +15,10 @@ AR         = ar
 CFLAGS     = -m32 -march=i386 -ffreestanding -fno-pic -fno-pie -fno-stack-protector -fno-builtin -fno-asynchronous-unwind-tables -fno-unwind-tables -mpreferred-stack-boundary=2 -mincoming-stack-boundary=2 -O0 -Wall -Wextra
 DISK_IMAGE ?= merlinos.img
 DISK_SECTORS ?= 131072
+MBEDTLS_BUILD_DIR = build/mbedtls-i386-cmake-v420
+MBEDTLS_LINK_ROOT = /tmp/merlin-mbedtls-$(shell printf '%s' "$(CURDIR)" | sha256sum | cut -c1-12)
+TLS_CPPFLAGS = -Iprograms -Iprograms/src/mbedtls -Ithird_party/mbedtls/include -Ithird_party/mbedtls/tf-psa-crypto/include -Ithird_party/mbedtls/tf-psa-crypto/drivers/builtin/include -DMBEDTLS_CONFIG_FILE=\"merlin_config.h\" -DTF_PSA_CRYPTO_CONFIG_FILE=\"merlin_crypto_config.h\"
+LIBGCC32 = $(shell $(CC) -m32 -print-libgcc-file-name)
 
 .PHONY: all all-iso build iso run run-direct run-headless smoke clean falconc disk resize-disk install-all-apps install-hello install-hello-c install-fd-demo install-hello-dl install-hello-auto replace-hello-auto install-hello-falcon replace-hello-falcon install-libhello install-libc replace-libc install-test-programs install-gui-demo install-desktop-apps install-system-apps install-appmanager install-wizard-demo programs/objects programs/libraries
 
@@ -23,7 +27,7 @@ QEMU_NET = -netdev user,id=net0 -device rtl8139,netdev=net0
 ALL_BUILD_TARGETS = kestrel.elf programs/hello.xf programs/hello_c.xf programs/ecc.xf programs/ecc_gui.xf programs/fd_demo.xf programs/hello_dl.xf programs/hello_auto.xf programs/hello_falcon.xf programs/libhello.dl programs/libc.dl programs/spin.xf programs/counter.xf programs/nullderef.xf programs/badop.xf programs/stress.xf programs/execprobe.xf programs/gui_demo.xf programs/fileman.xf programs/notepad.xf programs/processes.xf programs/imageview.xf programs/calculator.xf programs/network.xf programs/sysinfo.xf programs/settings.xf programs/trash.xf programs/appmanager.xf programs/installer_demo.xins programs/libraries
 ALL_BUILD_TARGETS += tools/xml2code
 ALL_BUILD_TARGETS += programs/xml2code_demo.xf
-ALL_BUILD_TARGETS += programs/pakman.xf programs/curl.xf
+ALL_BUILD_TARGETS += programs/pget.xf programs/curl.xf
 
 build: $(ALL_BUILD_TARGETS)
 
@@ -291,7 +295,7 @@ programs/installer_demo.xins: programs/installer_demo.elf tools/mkxf.py
 programs/libmerlin.lib: programs/libc.obj programs/cstd.obj programs/stdio.obj programs/scanf.obj programs/dialogs.obj programs/controls.obj programs/http.obj
 	$(AR) rcs programs/libmerlin.lib programs/libc.obj programs/cstd.obj programs/stdio.obj programs/scanf.obj programs/dialogs.obj programs/controls.obj programs/http.obj
 
-programs/runtime.ar: programs/crt0.obj programs/argv_crt0.obj programs/crtbegin.obj programs/crtend.obj programs/hello_c.obj programs/ecc_main.obj programs/ecc_xfpack.obj programs/fd_demo.obj programs/gui_demo.obj programs/appmanager.obj programs/wizard.obj programs/installer_demo.obj programs/fileman.obj programs/notepad.obj programs/processes.obj programs/imageview.obj programs/calculator.obj programs/network.obj programs/sysinfo.obj programs/settings.obj programs/trash.obj programs/trash_api.obj programs/lodepng.obj programs/hello_dl.obj programs/hello_auto.obj programs/import_stubs.obj programs/libc.obj programs/cstd.obj programs/stdio.obj programs/scanf.obj programs/dialogs.obj programs/controls.obj programs/http.obj programs/pakman_app.obj programs/pakman_sha256.obj programs/curl_app.obj programs/dynhello.obj programs/spin.obj programs/counter.obj programs/nullderef.obj programs/badop.obj programs/stress.obj programs/execprobe.obj
+programs/runtime.ar: programs/crt0.obj programs/argv_crt0.obj programs/crtbegin.obj programs/crtend.obj programs/hello_c.obj programs/ecc_main.obj programs/ecc_xfpack.obj programs/fd_demo.obj programs/gui_demo.obj programs/appmanager.obj programs/wizard.obj programs/installer_demo.obj programs/fileman.obj programs/notepad.obj programs/processes.obj programs/imageview.obj programs/calculator.obj programs/network.obj programs/sysinfo.obj programs/settings.obj programs/trash.obj programs/trash_api.obj programs/lodepng.obj programs/hello_dl.obj programs/hello_auto.obj programs/import_stubs.obj programs/libc.obj programs/cstd.obj programs/stdio.obj programs/scanf.obj programs/dialogs.obj programs/controls.obj programs/http.obj programs/pget_app.obj programs/pget_sha256.obj programs/curl_app.obj programs/dynhello.obj programs/spin.obj programs/counter.obj programs/nullderef.obj programs/badop.obj programs/stress.obj programs/execprobe.obj
 	$(AR) rcs programs/runtime.ar $^
 
 programs/libraries: programs/libmerlin.lib programs/runtime.ar programs/wizard.lib
@@ -332,38 +336,48 @@ programs/libhello.elf: programs/dynhello.obj programs/dynhello.ld
 programs/libhello.dl: programs/libhello.elf tools/mkdl.py
 	python3 tools/mkdl.py programs/libhello.elf programs/libhello.dl --export merlin_dynamic_hello
 
-programs/libc.elf: programs/libc.obj programs/cstd.obj programs/stdio.obj programs/scanf.obj programs/dialogs.obj programs/controls.obj programs/http.obj programs/libc.ld
-	$(LD) -T programs/libc.ld programs/libc.obj programs/cstd.obj programs/stdio.obj programs/scanf.obj programs/dialogs.obj programs/controls.obj programs/http.obj -o programs/libc.elf
+programs/libc.elf: programs/libc.obj programs/cstd.obj programs/stdio.obj programs/scanf.obj programs/dialogs.obj programs/controls.obj programs/http.obj programs/https.obj $(MBEDTLS_BUILD_DIR)/merlin-built.stamp programs/libc.ld Makefile
+	$(LD) -T programs/libc.ld programs/libc.obj programs/cstd.obj programs/stdio.obj programs/scanf.obj programs/dialogs.obj programs/controls.obj programs/http.obj programs/https.obj --start-group $$(find "$(MBEDTLS_BUILD_DIR)" -type f -name "*.a" -print) --end-group $(LIBGCC32) -o programs/libc.elf
 
-programs/http.obj: programs/http.c programs/merlin.h
+programs/http.obj: programs/http.c programs/http_internal.h programs/merlin.h
 	$(CC) $(CFLAGS) -I programs -c $< -o $@
+
+$(MBEDTLS_BUILD_DIR)/merlin-built.stamp: third_party/mbedtls/CMakeLists.txt programs/src/mbedtls/merlin_config.h programs/src/mbedtls/merlin_crypto_config.h programs/src/mbedtls/merlin-i386.cmake
+	mkdir -p $(MBEDTLS_BUILD_DIR)
+	ln -sfn "$(CURDIR)" "$(MBEDTLS_LINK_ROOT)"
+	cmake -G "Unix Makefiles" -S "$(MBEDTLS_LINK_ROOT)/third_party/mbedtls" -B "$(MBEDTLS_LINK_ROOT)/$(MBEDTLS_BUILD_DIR)" -DCMAKE_MAKE_PROGRAM=/usr/bin/make -DCMAKE_TOOLCHAIN_FILE="$(MBEDTLS_LINK_ROOT)/programs/src/mbedtls/merlin-i386.cmake" -DCMAKE_BUILD_TYPE=MinSizeRel -DMBEDTLS_FATAL_WARNINGS=OFF -DTF_PSA_CRYPTO_FATAL_WARNINGS=OFF -DENABLE_TESTING=OFF -DENABLE_PROGRAMS=OFF -DUSE_STATIC_MBEDTLS_LIBRARY=ON -DUSE_SHARED_MBEDTLS_LIBRARY=OFF -DMBEDTLS_CONFIG_FILE="$(MBEDTLS_LINK_ROOT)/programs/src/mbedtls/merlin_config.h" -DTF_PSA_CRYPTO_CONFIG_FILE="$(MBEDTLS_LINK_ROOT)/programs/src/mbedtls/merlin_crypto_config.h"
+	cmake --build "$(MBEDTLS_LINK_ROOT)/$(MBEDTLS_BUILD_DIR)" --target mbedtls --parallel 2
+	touch $@
+
+programs/https.obj: programs/src/mbedtls/https.c programs/http_internal.h programs/merlin.h programs/src/mbedtls/merlin_config.h programs/src/mbedtls/merlin_crypto_config.h $(MBEDTLS_BUILD_DIR)/merlin-built.stamp
+	$(CC) $(CFLAGS) -Os -ffunction-sections -fdata-sections $(TLS_CPPFLAGS) -c $< -o $@
 
 programs/argv_crt0.obj: programs/argv_crt0.s
 	$(AS) $< -o $@
 
-programs/pakman_app.obj: programs/src/pakman/pakman.c programs/merlin.h programs/src/pakman/sha256.h
-	$(CC) $(CFLAGS) -I programs -I programs/src/pakman -c $< -o $@
+programs/pget_app.obj: programs/src/pget/pget.c programs/merlin.h programs/src/pget/sha256.h
+	$(CC) $(CFLAGS) -I programs -I programs/src/pget -c $< -o $@
 
-programs/pakman_sha256.obj: programs/src/pakman/sha256.c programs/src/pakman/sha256.h
-	$(CC) $(CFLAGS) -I programs/src/pakman -c $< -o $@
+programs/pget_sha256.obj: programs/src/pget/sha256.c programs/src/pget/sha256.h
+	$(CC) $(CFLAGS) -I programs/src/pget -c $< -o $@
 
-programs/pakman.elf: programs/argv_crt0.obj programs/crtbegin.obj programs/pakman_app.obj programs/pakman_sha256.obj programs/libmerlin.lib programs/crtend.obj programs/hello.ld
-	$(LD) -T programs/hello.ld programs/argv_crt0.obj programs/crtbegin.obj programs/pakman_app.obj programs/pakman_sha256.obj programs/libmerlin.lib programs/crtend.obj -o $@
+programs/pget.elf: programs/argv_crt0.obj programs/crtbegin.obj programs/pget_app.obj programs/pget_sha256.obj programs/https.obj programs/libmerlin.lib programs/crtend.obj programs/hello.ld
+	$(LD) --gc-sections -T programs/hello.ld programs/argv_crt0.obj programs/crtbegin.obj programs/pget_app.obj programs/pget_sha256.obj programs/https.obj programs/libmerlin.lib --start-group $$(find "$(MBEDTLS_BUILD_DIR)" -type f -name "*.a" -print) --end-group $(LIBGCC32) programs/crtend.obj -o $@
 
-programs/pakman.xf: programs/pakman.elf tools/mkxf.py
-	python3 tools/mkxf.py programs/pakman.elf programs/pakman.xf
+programs/pget.xf: programs/pget.elf tools/mkxf.py
+	python3 tools/mkxf.py programs/pget.elf programs/pget.xf
 
 programs/curl_app.obj: programs/curl.c programs/merlin.h
 	$(CC) $(CFLAGS) -I programs -c $< -o $@
 
-programs/curl.elf: programs/argv_crt0.obj programs/crtbegin.obj programs/curl_app.obj programs/libmerlin.lib programs/crtend.obj programs/hello.ld
-	$(LD) -T programs/hello.ld programs/argv_crt0.obj programs/crtbegin.obj programs/curl_app.obj programs/libmerlin.lib programs/crtend.obj -o $@
+programs/curl.elf: programs/argv_crt0.obj programs/crtbegin.obj programs/curl_app.obj programs/https.obj programs/libmerlin.lib programs/crtend.obj programs/hello.ld
+	$(LD) --gc-sections -T programs/hello.ld programs/argv_crt0.obj programs/crtbegin.obj programs/curl_app.obj programs/https.obj programs/libmerlin.lib --start-group $$(find "$(MBEDTLS_BUILD_DIR)" -type f -name "*.a" -print) --end-group $(LIBGCC32) programs/crtend.obj -o $@
 
 programs/curl.xf: programs/curl.elf tools/mkxf.py
 	python3 tools/mkxf.py programs/curl.elf programs/curl.xf
 
 programs/libc.dl: programs/libc.elf tools/mkdl.py Makefile
-	python3 tools/mkdl.py programs/libc.elf programs/libc.dl --export printf --export puts --export putchar --export getchar --export vprintf --export vscanf --export scanf --export fscanf --export vfscanf --export sscanf --export vsscanf --export fprintf --export vfprintf --export sprintf --export snprintf --export vsprintf --export vsnprintf --export fopen --export freopen --export fclose --export fflush --export fread --export fwrite --export fseek --export ftell --export rewind --export fgetpos --export fsetpos --export fgetc --export fputc --export fgets --export fputs --export ungetc --export feof --export ferror --export clearerr --export fileno --export setvbuf --export setbuf --export perror --export remove --export rename --export malloc --export calloc --export free --export realloc --export atoi --export atol --export atoll --export strtol --export strtoul --export strtoll --export strtoull --export atof --export strtod --export abs --export labs --export llabs --export div --export ldiv --export lldiv --export rand --export srand --export qsort --export bsearch --export exit --export _Exit --export abort --export __errno_location --export stdin --export stdout --export stderr --export isalnum --export isalpha --export isblank --export iscntrl --export isdigit --export isgraph --export islower --export isprint --export ispunct --export isspace --export isupper --export isxdigit --export tolower --export toupper --export strncmp --export strnlen --export strcat --export strncat --export strchr --export strrchr --export strstr --export strspn --export strcspn --export strpbrk --export strtok --export strtok_r --export strerror --export memchr --export memcpy --export memmove --export memset --export memcmp --export strlen --export strcmp --export strcpy --export strncpy --export merlin_gui_get_info --export merlin_gui_fill_rect --export merlin_gui_draw_line --export merlin_gui_draw_text --export merlin_gui_button_init --export merlin_gui_button_set_type --export merlin_gui_button_set_enabled --export merlin_gui_button_set_clickable --export merlin_gui_button_set_held --export merlin_gui_button_set_checked --export merlin_gui_button_is_checked --export merlin_gui_button_set_state --export merlin_gui_button_get_state --export merlin_gui_button_group_select --export merlin_gui_new_button --export merlin_gui_button_event --export merlin_gui_draw_pixels --export merlin_gui_present --export merlin_gui_reset_desktop --export merlin_window_open --export merlin_window_poll_event --export merlin_window_wait_event --export merlin_window_close --export merlin_yield --export merlin_sleep_ms --export merlin_fs_list --export merlin_fs_read --export merlin_fs_write --export merlin_fs_mkdir --export merlin_fs_remove --export merlin_fs_copy --export merlin_fs_move --export merlin_fs_type --export merlin_fd_open --export merlin_fd_close --export merlin_fd_read --export merlin_fd_write --export merlin_fd_seek --export merlin_fd_stat --export merlin_process_info --export merlin_process_kill --export merlin_spawn --export merlin_desktop_add_icon --export merlin_desktop_set_wallpaper --export merlin_desktop_set_theme --export merlin_uptime_seconds --export merlin_network_info_get --export merlin_network_dhcp --export merlin_network_ping --export merlin_clock_get --export NewDialog --export MakeDialog --export DialogSetTitle --export DialogSetContent --export DialogSetPosition --export DialogSetSize --export DialogAddButton --export DialogSetButtonLabel --export DialogSetButtonEnabled --export DialogSetDefaultButton --export DialogSetCancelButton --export DialogDraw --export DialogRun --export DialogDestroy --export NewPopup --export MakePopup --export PopupSetPosition --export PopupSetWidth --export PopupAddItem --export PopupAddSeparator --export PopupSetItemEnabled --export PopupDraw --export PopupRun --export PopupDestroy --export NewTextField --export TextFieldSetValue --export TextFieldGetValue --export TextFieldSetReadOnly --export TextFieldSetEnabled --export TextFieldSetBounds --export TextFieldDraw --export TextFieldDestroy --export NewListBox --export ListBoxAddItem --export ListBoxSetItemEnabled --export ListBoxSetSelected --export ListBoxGetSelectedIndex --export ListBoxGetSelectedValue --export ListBoxSetEnabled --export ListBoxSetBounds --export ListBoxScroll --export ListBoxDraw --export ListBoxDestroy --export NewComboBox --export ComboBoxAddItem --export ComboBoxSetItemEnabled --export ComboBoxSetSelected --export ComboBoxGetSelectedIndex --export ComboBoxGetSelectedValue --export ComboBoxSetEnabled --export ComboBoxSetBounds --export ComboBoxDraw --export ComboBoxDestroy --export NewUIContext --export UIAddButton --export UIAddTextField --export UIAddListBox --export UIAddComboBox --export UISetFocus --export UIGetFocus --export UIHandleEvent --export UIDraw --export UIDestroy --export merlin_spawn_waitable --export merlin_waitpid --export merlin_network_tcp_exchange --export merlin_http_get
+	python3 tools/mkdl.py programs/libc.elf programs/libc.dl --export printf --export puts --export putchar --export getchar --export vprintf --export vscanf --export scanf --export fscanf --export vfscanf --export sscanf --export vsscanf --export fprintf --export vfprintf --export sprintf --export snprintf --export vsprintf --export vsnprintf --export fopen --export freopen --export fclose --export fflush --export fread --export fwrite --export fseek --export ftell --export rewind --export fgetpos --export fsetpos --export fgetc --export fputc --export fgets --export fputs --export ungetc --export feof --export ferror --export clearerr --export fileno --export setvbuf --export setbuf --export perror --export remove --export rename --export malloc --export calloc --export free --export realloc --export atoi --export atol --export atoll --export strtol --export strtoul --export strtoll --export strtoull --export atof --export strtod --export abs --export labs --export llabs --export div --export ldiv --export lldiv --export rand --export srand --export qsort --export bsearch --export exit --export _Exit --export abort --export __errno_location --export stdin --export stdout --export stderr --export isalnum --export isalpha --export isblank --export iscntrl --export isdigit --export isgraph --export islower --export isprint --export ispunct --export isspace --export isupper --export isxdigit --export tolower --export toupper --export strncmp --export strnlen --export strcat --export strncat --export strchr --export strrchr --export strstr --export strspn --export strcspn --export strpbrk --export strtok --export strtok_r --export strerror --export memchr --export memcpy --export memmove --export memset --export memcmp --export strlen --export strcmp --export strcpy --export strncpy --export merlin_gui_get_info --export merlin_gui_fill_rect --export merlin_gui_draw_line --export merlin_gui_draw_text --export merlin_gui_button_init --export merlin_gui_button_set_type --export merlin_gui_button_set_enabled --export merlin_gui_button_set_clickable --export merlin_gui_button_set_held --export merlin_gui_button_set_checked --export merlin_gui_button_is_checked --export merlin_gui_button_set_state --export merlin_gui_button_get_state --export merlin_gui_button_group_select --export merlin_gui_new_button --export merlin_gui_button_event --export merlin_gui_draw_pixels --export merlin_gui_present --export merlin_gui_reset_desktop --export merlin_window_open --export merlin_window_poll_event --export merlin_window_wait_event --export merlin_window_close --export merlin_yield --export merlin_sleep_ms --export merlin_fs_list --export merlin_fs_read --export merlin_fs_write --export merlin_fs_mkdir --export merlin_fs_remove --export merlin_fs_copy --export merlin_fs_move --export merlin_fs_type --export merlin_fd_open --export merlin_fd_close --export merlin_fd_read --export merlin_fd_write --export merlin_fd_seek --export merlin_fd_stat --export merlin_process_info --export merlin_process_kill --export merlin_spawn --export merlin_desktop_add_icon --export merlin_desktop_set_wallpaper --export merlin_desktop_set_theme --export merlin_uptime_seconds --export merlin_network_info_get --export merlin_network_dhcp --export merlin_network_ping --export merlin_clock_get --export NewDialog --export MakeDialog --export DialogSetTitle --export DialogSetContent --export DialogSetPosition --export DialogSetSize --export DialogAddButton --export DialogSetButtonLabel --export DialogSetButtonEnabled --export DialogSetDefaultButton --export DialogSetCancelButton --export DialogDraw --export DialogRun --export DialogDestroy --export NewPopup --export MakePopup --export PopupSetPosition --export PopupSetWidth --export PopupAddItem --export PopupAddSeparator --export PopupSetItemEnabled --export PopupDraw --export PopupRun --export PopupDestroy --export NewTextField --export TextFieldSetValue --export TextFieldGetValue --export TextFieldSetReadOnly --export TextFieldSetEnabled --export TextFieldSetBounds --export TextFieldDraw --export TextFieldDestroy --export NewListBox --export ListBoxAddItem --export ListBoxSetItemEnabled --export ListBoxSetSelected --export ListBoxGetSelectedIndex --export ListBoxGetSelectedValue --export ListBoxSetEnabled --export ListBoxSetBounds --export ListBoxScroll --export ListBoxDraw --export ListBoxDestroy --export NewComboBox --export ComboBoxAddItem --export ComboBoxSetItemEnabled --export ComboBoxSetSelected --export ComboBoxGetSelectedIndex --export ComboBoxGetSelectedValue --export ComboBoxSetEnabled --export ComboBoxSetBounds --export ComboBoxDraw --export ComboBoxDestroy --export NewUIContext --export UIAddButton --export UIAddTextField --export UIAddListBox --export UIAddComboBox --export UISetFocus --export UIGetFocus --export UIHandleEvent --export UIDraw --export UIDestroy --export merlin_spawn_waitable --export merlin_waitpid --export merlin_network_tcp_exchange --export merlin_network_tcp_connect --export merlin_network_tcp_send --export merlin_network_tcp_receive --export merlin_network_tcp_close --export merlin_http_get --export merlin_https_get --export merlin_http_error_string --export merlin_tls_last_error_code --export merlin_tls_last_error_message
 
 programs/hello_auto.elf: programs/crt0.obj programs/crtbegin.obj programs/crtend.obj programs/hello_auto.obj programs/import_stubs.obj programs/hello.ld
 	$(LD) -T programs/hello.ld programs/crt0.obj programs/crtbegin.obj programs/hello_auto.obj programs/import_stubs.obj programs/crtend.obj -o programs/hello_auto.elf
@@ -437,7 +451,7 @@ install-test-programs: programs/hello.xf programs/hello_dl.xf programs/test-prog
 	python3 tools/mfsput.py --replace --name /lib/libhello.dl "$(DISK_IMAGE)" programs/libhello.dl
 
 INSTALL_XF = hello hello_c ecc ecc_gui fd_demo hello_dl hello_auto hello_falcon spin counter nullderef badop stress execprobe gui_demo fileman notepad processes imageview calculator network sysinfo settings trash appmanager
-INSTALL_XF += xml2code_demo pakman curl
+INSTALL_XF += xml2code_demo pget curl
 INSTALL_XINS = installer_demo
 INSTALL_RUNTIME_LIBS = libc libhello
 INSTALL_LINK_SUPPORT = crt0.obj crtbegin.obj crtend.obj import_stubs.obj
@@ -445,6 +459,10 @@ INSTALL_LINK_SCRIPTS = hello.ld dynhello.ld libc.ld
 
 install-all-apps: build
 	python3 tools/mfsformat.py --sectors "$(DISK_SECTORS)" "$(DISK_IMAGE)"
+	python3 tools/mfsrename.py /bin/pakman.xf /bin/pget.xf "$(DISK_IMAGE)"
+	python3 tools/mfsrename.py /etc/pakman.conf /etc/pget.conf "$(DISK_IMAGE)"
+	python3 tools/mfsrename.py /home/pakman.db /home/pget.db "$(DISK_IMAGE)"
+	python3 tools/mfsrename.py /home/pakman.xins /home/pget.xins "$(DISK_IMAGE)"
 	@set -eu; \
 	for app in $(INSTALL_XF); do \
 		python3 tools/mfsput.py --replace --name "/bin/$$app.xf" "$(DISK_IMAGE)" "programs/$$app.xf"; \
@@ -458,8 +476,9 @@ install-all-apps: build
 	python3 tools/mfsput.py --replace --name /lib/libmerlin.lib "$(DISK_IMAGE)" programs/libmerlin.lib; \
 	python3 tools/mfsput.py --replace --name /lib/wizard.lib "$(DISK_IMAGE)" programs/wizard.lib; \
 	python3 tools/mfsput.py --replace --name /lib/runtime.ar "$(DISK_IMAGE)" programs/runtime.ar; \
-	python3 tools/mfsput-if-missing.py --name /etc/pakman.conf "$(DISK_IMAGE)" programs/src/pakman/pakman.conf; \
-	python3 tools/mfsput-if-missing.py --name /etc/installed.cfg "$(DISK_IMAGE)" programs/src/pakman/installed.cfg; \
+	python3 tools/mfsput.py --replace --name /etc/cacert.pem "$(DISK_IMAGE)" programs/src/mbedtls/cacert.pem; \
+	python3 tools/mfsput-if-missing.py --name /etc/pget.conf "$(DISK_IMAGE)" programs/src/pget/pget.conf; \
+	python3 tools/mfsput-if-missing.py --name /etc/installed.cfg "$(DISK_IMAGE)" programs/src/pget/installed.cfg; \
 	python3 tools/mfsput.py --replace --name /home/hello.c "$(DISK_IMAGE)" programs/src/ecc/hello.c; \
 	python3 tools/mfsput.py --replace --name /home/ecc_gui.c "$(DISK_IMAGE)" programs/src/ecc/gui.c; \
 	for support in $(INSTALL_LINK_SUPPORT); do \
@@ -635,13 +654,13 @@ resize-disk:
 	python3 tools/mfsresize.py "$(DISK_IMAGE)" --sectors "$(DISK_SECTORS)" --in-place
 
 run: iso disk
-	qemu-system-i386 -display sdl $(QEMU_NET) -cdrom merlinos.iso -drive file=$(DISK_IMAGE),format=raw,if=ide,index=0 -boot order=d
+	qemu-system-i386 -cpu max -display sdl $(QEMU_NET) -cdrom merlinos.iso -drive file=$(DISK_IMAGE),format=raw,if=ide,index=0 -boot order=d
 
 run-direct: kestrel.elf disk
-	qemu-system-i386 -display sdl $(QEMU_NET) -kernel kestrel.elf -drive file=$(DISK_IMAGE),format=raw,if=ide,index=0
+	qemu-system-i386 -cpu max -display sdl $(QEMU_NET) -kernel kestrel.elf -drive file=$(DISK_IMAGE),format=raw,if=ide,index=0
 
 run-headless: iso disk
-	qemu-system-i386 -display none -serial stdio -monitor none -no-reboot $(QEMU_NET) -cdrom merlinos.iso -drive file=$(DISK_IMAGE),format=raw,if=ide,index=0 -boot order=d
+	qemu-system-i386 -cpu max -display none -serial stdio -monitor none -no-reboot $(QEMU_NET) -cdrom merlinos.iso -drive file=$(DISK_IMAGE),format=raw,if=ide,index=0 -boot order=d
 
 smoke:
 	bash tools/smoke.sh

@@ -386,10 +386,48 @@ int merlin_network_ping(const char *ipv4, merlin_ping_result *result);
 int merlin_network_tcp_exchange(const char *host, unsigned int port,
     const void *request, unsigned int request_length,
     void *response, unsigned int response_capacity);
+/* A single persistent TCP stream is available at a time system-wide. The
+   returned handle is currently 1; close it on every success/error path.
+   send accepts up to 480 bytes per call; receive accepts up to 16 KiB and
+   returns 0 on peer close or a negative value on timeout/error. */
+int merlin_network_tcp_connect(const char *host, unsigned int port);
+int merlin_network_tcp_send(int handle, const void *data, unsigned int length);
+int merlin_network_tcp_receive(int handle, void *data, unsigned int capacity,
+    unsigned int timeout_ms);
+int merlin_network_tcp_close(int handle);
 /* HTTP/1.0 and HTTP/1.1 GET client for plain http:// URLs. Returns body bytes,
    or a negative error; status_code receives the HTTP response status. */
 int merlin_http_get(const char *url, void *body, unsigned int body_capacity,
     int *status_code);
+/* HTTPS GET with certificate-chain and hostname verification using the
+   system CA bundle at /etc/cacert.pem. Negative values use the
+   MERLIN_HTTPS_ERROR_* codes below. */
+int merlin_https_get(const char *url, void *body, unsigned int body_capacity,
+    int *status_code);
+/* Detail from the most recent TLS operation; useful with an HTTPS error code. */
+int merlin_tls_last_error_code(void);
+const char *merlin_tls_last_error_message(void);
+/* Converts HTTP/HTTPS negative results into a short diagnostic string. */
+const char *merlin_http_error_string(int result);
+
+enum {
+    MERLIN_HTTPS_ERROR_INVALID_ARGUMENT = -20,
+    MERLIN_HTTPS_ERROR_CRYPTO_INIT = -21,
+    MERLIN_HTTPS_ERROR_CA_BUNDLE = -22,
+    MERLIN_HTTPS_ERROR_TLS_CONFIG = -23,
+    MERLIN_HTTPS_ERROR_TLS_SETUP = -24,
+    MERLIN_HTTPS_ERROR_HOSTNAME = -25,
+    MERLIN_HTTPS_ERROR_NETWORK = -26,
+    MERLIN_HTTPS_ERROR_DNS = -27,
+    MERLIN_HTTPS_ERROR_ARP = -28,
+    MERLIN_HTTPS_ERROR_TCP_CONNECT = -29,
+    MERLIN_HTTPS_ERROR_HANDSHAKE = -30,
+    MERLIN_HTTPS_ERROR_CERTIFICATE = -31,
+    MERLIN_HTTPS_ERROR_TLS_WRITE = -32,
+    MERLIN_HTTPS_ERROR_TLS_READ = -33,
+    MERLIN_HTTPS_ERROR_EMPTY_RESPONSE = -34,
+    MERLIN_HTTPS_ERROR_CA_PARSE = -35
+};
 /* RTC time split into a day count and seconds within that day. */
 int merlin_clock_get(merlin_clock_time *time);
 /* Spawn returns the child's PID; optional argument becomes argv[1]. */

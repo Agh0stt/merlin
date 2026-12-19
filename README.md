@@ -590,3 +590,28 @@ at most 4096 bytes.
 Persistence covers normal OS reboots and normal QEMU shutdown. It cannot protect
 against deleting the image, host storage failure, or powering off the host while
 a write is still in progress.
+
+## HTTPS networking
+
+The C SDK includes `merlin_https_get()` through `/lib/libc.dl`; `curl` and
+PGet also links the HTTPS client directly. The client uses vendored Mbed TLS
+4.2.0, TLS 1.2, and the CA bundle installed as `/etc/cacert.pem`. It verifies
+the certificate chain and hostname. A machine without a working x86 RDRAND
+instruction fails closed instead of using weak TLS randomness. QEMU run targets
+enable the `max` CPU model for this feature. HTTPS errors retain their failing
+stage (DNS, TCP, TLS negotiation, or certificate verification), and
+`merlin_http_error_string()` turns those return codes into readable messages.
+After a TLS-specific error, `merlin_tls_last_error_code()` and
+`merlin_tls_last_error_message()` expose Mbed TLS's underlying detail.
+
+```sh
+curl https://example.com
+pget repo https://packages.example.com
+pget update
+```
+
+The current HTTP client supports IPv4 and one system-wide TCP connection at a
+time. It performs GET requests and does not follow redirects. Replace
+`programs/src/mbedtls/cacert.pem` with an updated CA bundle and run `make all`
+to install it in the next disk image. See
+`programs/src/mbedtls/README.md` for the port profile and licensing details.

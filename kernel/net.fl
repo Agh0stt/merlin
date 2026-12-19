@@ -64,6 +64,8 @@ g_net_tcp_last_activity: int = 0
 g_net_tcp_overflow: bool = false
 g_net_tcp_request_acked: bool = false
 g_net_tcp_next_port: int = 49152
+g_net_tcp_stream_owner: int = 0
+g_net_tcp_stream_buffer: int = 0
 
 func net_read_be16(ptr: int) -> int {
     return (__peekb(ptr) << 8) | __peekb(ptr + 1)
@@ -888,6 +890,152 @@ func net_tcp_exchange(host: int, port: int, request: int, request_length: int,
     return received
 }
 
+# Persistent single-connection TCP stream used by TLS clients. The older
+# one-shot exchange above remains available and keeps its original behavior.
+func net_tcp_stream_release() -> void {
+    g_net_tcp_active = false
+    g_net_tcp_state = 0
+    g_net_tcp_stream_owner = 0
+    g_net_tcp_rx_buffer = 0
+    g_net_tcp_rx_capacity = 0
+    g_net_tcp_rx_length = 0
+    g_net_tcp_overflow = false
+    g_net_tcp_request_acked = false
+    if (g_net_tcp_stream_buffer != 0) { kfree(g_net_tcp_stream_buffer) }
+    g_net_tcp_stream_buffer = 0
+}
+
+func net_tcp_stream_connect(host: int, port: int, owner: int) -> int {
+    if (not g_net_ready or g_net_ip == 0 or host == 0 or owner <= 0 or
+        port < 1 or port > 65535 or g_net_tcp_active) { return -1 }
+    remote_ip: int = net_parse_ipv4(host)
+    if (remote_ip == 0) { remote_ip = net_dns_lookup(host) }
+    if (remote_ip == 0) { return -2 }
+    next_hop: int = net_next_hop(remote_ip)
+    if (next_hop == 0 or not net_resolve_arp(next_hop)) { return -3 }
+    g_net_tcp_stream_buffer = kmalloc(65536)
+    if (g_net_tcp_stream_buffer == 0) { return -1 }
+    g_net_tcp_active = true
+    g_net_tcp_state = 1
+    g_net_tcp_stream_owner = owner
+    g_net_tcp_remote_ip = remote_ip
+    g_net_tcp_remote_port = port
+    g_net_tcp_next_port = 49152 + ((g_net_tcp_next_port - 49152 + 1) & 0x3FFF)
+    g_net_tcp_local_port = g_net_tcp_next_port
+    g_net_tcp_local_seq = interrupt_ticks() ^ g_net_ip ^ remote_ip ^ g_net_tcp_local_port
+    g_net_tcp_remote_seq = 0
+    g_net_tcp_rx_buffer = g_net_tcp_stream_buffer
+    g_net_tcp_rx_capacity = 65536
+    g_net_tcp_rx_length = 0
+    g_net_tcp_overflow = false
+    g_net_tcp_request_acked = false
+    g_net_tcp_last_activity = interrupt_ticks()
+    __sti()
+
+    initial_seq: int = g_net_tcp_local_seq
+    attempt: int = 0
+    while (attempt < 4 and g_net_tcp_state == 1) {
+        g_net_tcp_local_seq = initial_seq
+        if (not net_tcp_send(2, 0, 0)) {
+            net_tcp_stream_release()
+            return -4
+        }
+        g_net_tcp_local_seq = initial_seq + 1
+        start_ticks: int = interrupt_ticks()
+        while ((interrupt_ticks() - start_ticks) < 150 and g_net_tcp_state == 1) {
+            net_handle_frame()
+        }
+        attempt += 1
+    }
+    if (g_net_tcp_state != 2) {
+        net_tcp_stream_release()
+        return -4
+    }
+    return 1
+}
+
+func net_tcp_stream_send(owner: int, data: int, length: int) -> int {
+    if (not g_net_tcp_active or g_net_tcp_stream_owner != owner or
+        g_net_tcp_state != 2 or data == 0 or length < 1 or length > 480) { return -1 }
+    start: int = 0
+    while (start < length) {
+        amount: int = length - start
+        if (amount > 480) { amount = 480 }
+        sequence: int = g_net_tcp_local_seq
+        g_net_tcp_request_acked = false
+        if (not net_tcp_send(24, data + start, amount)) { return -2 }
+        g_net_tcp_local_seq += amount
+        g_net_tcp_last_activity = interrupt_ticks()
+        retries: int = 0
+        retry_tick: int = interrupt_ticks()
+        begin_tick: int = interrupt_ticks()
+        while (g_net_tcp_state == 2 and not g_net_tcp_request_acked and
+            (interrupt_ticks() - begin_tick) < 500) {
+            net_handle_frame()
+            now: int = interrupt_ticks()
+            if (not g_net_tcp_request_acked and retries < 3 and
+                (now - retry_tick) >= 100) {
+                next_sequence: int = g_net_tcp_local_seq
+                g_net_tcp_local_seq = sequence
+                net_tcp_send(24, data + start, amount)
+                g_net_tcp_local_seq = next_sequence
+                retry_tick = now
+                retries += 1
+            }
+        }
+        if (g_net_tcp_state != 2 or not g_net_tcp_request_acked) { return -2 }
+        start += amount
+    }
+    return length
+}
+
+func net_tcp_stream_receive(owner: int, data: int, capacity: int,
+    timeout_ms: int) -> int {
+    if (not g_net_tcp_active or g_net_tcp_stream_owner != owner or
+        data == 0 or capacity < 1 or capacity > 16384 or
+        timeout_ms < 0 or timeout_ms > 30000) { return -1 }
+    timeout_ticks: int = timeout_ms / 10
+    if (timeout_ticks < 1) { timeout_ticks = 1 }
+    start_tick: int = interrupt_ticks()
+    while (g_net_tcp_rx_length == 0 and g_net_tcp_state == 2 and
+        not g_net_tcp_overflow and (interrupt_ticks() - start_tick) < timeout_ticks) {
+        net_handle_frame()
+    }
+    if (g_net_tcp_overflow) { return -2 }
+    if (g_net_tcp_rx_length == 0) {
+        if (g_net_tcp_state == 3) { return 0 }
+        return -3
+    }
+    count: int = g_net_tcp_rx_length
+    if (count > capacity) { count = capacity }
+    net_copy_bytes(data, g_net_tcp_rx_buffer, count)
+    remain: int = g_net_tcp_rx_length - count
+    i: int = 0
+    while (i < remain) {
+        __pokeb(g_net_tcp_rx_buffer + i, __peekb(g_net_tcp_rx_buffer + count + i))
+        i += 1
+    }
+    g_net_tcp_rx_length = remain
+    net_tcp_send(16, 0, 0)
+    return count
+}
+
+func net_tcp_stream_close(owner: int) -> int {
+    if (not g_net_tcp_active or g_net_tcp_stream_owner != owner) { return -1 }
+    if (g_net_tcp_state == 2 or g_net_tcp_state == 3) {
+        net_tcp_send(17, 0, 0)
+        g_net_tcp_local_seq += 1
+    }
+    net_tcp_stream_release()
+    return 0
+}
+
+func net_tcp_stream_abort_owner(owner: int) -> void {
+    if (g_net_tcp_active and g_net_tcp_stream_owner == owner) {
+        net_tcp_stream_release()
+    }
+}
+
 func net_copy_info(values: int) -> bool {
     if (values == 0) { return false }
     __poke(values, 0)
@@ -948,6 +1096,8 @@ func net_init() -> bool {
     g_net_tcp_overflow = false
     g_net_tcp_request_acked = false
     g_net_tcp_next_port = 49151
+    g_net_tcp_stream_owner = 0
+    g_net_tcp_stream_buffer = 0
     device: int = pci_find_device(0x10EC, 0x8139)
     if (device < 0) { return false }
     bus: int = device / 256

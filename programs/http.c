@@ -1,6 +1,13 @@
 #include "merlin.h"
+#include "http_internal.h"
 
 #define MERLIN_HTTP_RAW_LIMIT 1048576u
+
+/* Kept weak so plain-HTTP programs and libc.dl do not acquire an Mbed TLS
+   dependency. HTTPS-enabled applications link the implementation in https.c. */
+extern int merlin_https_exchange(const char *host, unsigned int port,
+    const void *request, unsigned int request_length,
+    void *response, unsigned int response_capacity) __attribute__((weak));
 
 static int http_lower(int c)
 {
@@ -139,8 +146,79 @@ static int http_decode_chunked(const unsigned char *source,
     }
 }
 
-int merlin_http_get(const char *url, void *body, unsigned int body_capacity,
-    int *status_code)
+int merlin_http_parse_response(const unsigned char *raw, unsigned int received,
+    void *body, unsigned int body_capacity, int *status_code)
+{
+    unsigned int value_start;
+    unsigned int value_length;
+    unsigned int content_length = 0;
+    unsigned int body_length;
+    int has_content_length = 0;
+    int is_chunked = 0;
+    int header_end;
+    int status;
+    if (raw == 0 || received < 12 || body == 0 || body_capacity == 0 ||
+        status_code == 0) { return -1; }
+    header_end = http_find_header_end(raw, received);
+    if (header_end < 0 || !http_equal_ci((const char *)raw, "HTTP/1.", 7) ||
+        raw[7] < '0' || raw[7] > '1' || raw[8] != ' ' ||
+        raw[9] < '0' || raw[9] > '9' || raw[10] < '0' || raw[10] > '9' ||
+        raw[11] < '0' || raw[11] > '9') { return -3; }
+    status = (raw[9] - '0') * 100 + (raw[10] - '0') * 10 + raw[11] - '0';
+    *status_code = status;
+    if (http_header_value(raw, (unsigned int)header_end, "Content-Length",
+        &value_start, &value_length)) {
+        if (!http_parse_decimal(raw + value_start, value_length, &content_length)) {
+            return -3;
+        }
+        has_content_length = 1;
+    }
+    if (http_header_value(raw, (unsigned int)header_end, "Transfer-Encoding",
+        &value_start, &value_length) &&
+        http_equal_ci((const char *)raw + value_start, "chunked", value_length)) {
+        is_chunked = 1;
+    }
+    body_length = received - (unsigned int)header_end;
+    if (is_chunked) {
+        return http_decode_chunked(raw + header_end, body_length,
+            (unsigned char *)body, body_capacity);
+    }
+    if (has_content_length && content_length > body_length) { return -4; }
+    if (has_content_length) { body_length = content_length; }
+    if (body_length > body_capacity) { return -4; }
+    memcpy(body, raw + header_end, body_length);
+    return (int)body_length;
+}
+
+const char *merlin_http_error_string(int result)
+{
+    switch (result) {
+    case -1: return "invalid request arguments or URL";
+    case -2: return "HTTP transport failed or ran out of memory";
+    case -3: return "malformed HTTP response";
+    case -4: return "HTTP body exceeded the supplied buffer";
+    case MERLIN_HTTPS_ERROR_INVALID_ARGUMENT: return "invalid HTTPS request arguments";
+    case MERLIN_HTTPS_ERROR_CRYPTO_INIT: return "TLS cryptography could not initialize (check CPU random support)";
+    case MERLIN_HTTPS_ERROR_CA_BUNDLE: return "could not read /etc/cacert.pem (missing, too large, or filesystem error)";
+    case MERLIN_HTTPS_ERROR_TLS_CONFIG: return "TLS client configuration failed";
+    case MERLIN_HTTPS_ERROR_TLS_SETUP: return "TLS session setup failed";
+    case MERLIN_HTTPS_ERROR_HOSTNAME: return "TLS hostname setup failed";
+    case MERLIN_HTTPS_ERROR_NETWORK: return "network is not ready or TCP resources are busy";
+    case MERLIN_HTTPS_ERROR_DNS: return "DNS lookup failed";
+    case MERLIN_HTTPS_ERROR_ARP: return "could not resolve the network gateway";
+    case MERLIN_HTTPS_ERROR_TCP_CONNECT: return "TCP connection timed out or was refused";
+    case MERLIN_HTTPS_ERROR_HANDSHAKE: return "TLS handshake failed (peer, cipher, or transport error)";
+    case MERLIN_HTTPS_ERROR_CERTIFICATE: return "server certificate verification failed (check system time and CA bundle)";
+    case MERLIN_HTTPS_ERROR_TLS_WRITE: return "failed while sending the HTTPS request";
+    case MERLIN_HTTPS_ERROR_TLS_READ: return "failed while reading the HTTPS response";
+    case MERLIN_HTTPS_ERROR_EMPTY_RESPONSE: return "server closed without an HTTP response";
+    case MERLIN_HTTPS_ERROR_CA_PARSE: return "CA bundle contains no certificates supported by this TLS build";
+    default: return "unknown HTTP/HTTPS error";
+    }
+}
+
+static int http_get_transport(const char *url, void *body,
+    unsigned int body_capacity, int *status_code, int use_tls)
 {
     char host[254];
     char authority[262];
@@ -153,24 +231,18 @@ int merlin_http_get(const char *url, void *body, unsigned int body_capacity,
     unsigned int authority_length = 0;
     unsigned int path_length = 0;
     unsigned int request_length = 0;
-    unsigned int port = 80;
+    unsigned int port = use_tls ? 443u : 80u;
     unsigned int raw_capacity;
-    unsigned int header_value_start;
-    unsigned int header_value_length;
-    unsigned int content_length = 0;
-    int has_content_length = 0;
-    int is_chunked = 0;
     int received;
-    int header_end;
-    unsigned int body_length;
+    int parsed;
     unsigned int i;
-    int status;
     if (url == 0 || body == 0 || body_capacity == 0 || status_code == 0 ||
         body_capacity > MERLIN_HTTP_RAW_LIMIT) { return -1; }
     url_length = strlen(url);
-    if (url_length < 8 || url_length > 700 ||
-        !http_equal_ci(url, "http://", 7)) { return -1; }
-    pos = 7;
+    if (url_length < (use_tls ? 9u : 8u) || url_length > 700 ||
+        !http_equal_ci(url, use_tls ? "https://" : "http://",
+            use_tls ? 8u : 7u)) { return -1; }
+    pos = use_tls ? 8u : 7u;
     while (pos < url_length && url[pos] != '/' && url[pos] != '?' &&
         url[pos] != '#' && url[pos] != ':') {
         if ((unsigned char)url[pos] <= 32 || (unsigned char)url[pos] >= 127 ||
@@ -228,43 +300,34 @@ int merlin_http_get(const char *url, void *body, unsigned int body_capacity,
     }
     raw = (unsigned char *)malloc(raw_capacity);
     if (raw == 0) { return -2; }
-    received = merlin_network_tcp_exchange(host, port, request, request_length,
-        raw, raw_capacity);
-    if (received <= 0) { free(raw); return -2; }
-    header_end = http_find_header_end(raw, (unsigned int)received);
-    if (header_end < 0 || (unsigned int)received < 12 ||
-        !http_equal_ci((const char *)raw, "HTTP/1.", 7) || raw[7] < '0' ||
-        raw[7] > '1' || raw[8] != ' ' || raw[9] < '0' || raw[9] > '9' ||
-        raw[10] < '0' || raw[10] > '9' || raw[11] < '0' || raw[11] > '9') {
+    if (use_tls) {
+        if (merlin_https_exchange == 0) { free(raw); return -5; }
+        received = merlin_https_exchange(host, port, request, request_length,
+            raw, raw_capacity);
+    } else {
+        received = merlin_network_tcp_exchange(host, port, request, request_length,
+            raw, raw_capacity);
+    }
+    if (received <= 0) {
         free(raw);
-        return -3;
+        /* Preserve the HTTPS stage code; collapsing it to the plain HTTP
+           transport error hid DNS, TLS, and certificate failures from apps. */
+        return use_tls ? received : -2;
     }
-    status = (raw[9] - '0') * 100 + (raw[10] - '0') * 10 + raw[11] - '0';
-    *status_code = status;
-    if (http_header_value(raw, (unsigned int)header_end, "Content-Length",
-        &header_value_start, &header_value_length)) {
-        if (!http_parse_decimal(raw + header_value_start, header_value_length,
-            &content_length)) { free(raw); return -3; }
-        has_content_length = 1;
-    }
-    if (http_header_value(raw, (unsigned int)header_end, "Transfer-Encoding",
-        &header_value_start, &header_value_length) &&
-        http_equal_ci((const char *)raw + header_value_start, "chunked",
-            header_value_length)) { is_chunked = 1; }
-    body_length = (unsigned int)received - (unsigned int)header_end;
-    if (is_chunked) {
-        int decoded = http_decode_chunked(raw + header_end, body_length,
-            (unsigned char *)body, body_capacity);
-        free(raw);
-        return decoded;
-    }
-    if (has_content_length && content_length > body_length) {
-        free(raw);
-        return -4;
-    }
-    if (has_content_length) { body_length = content_length; }
-    if (body_length > body_capacity) { free(raw); return -4; }
-    memcpy(body, raw + header_end, body_length);
+    parsed = merlin_http_parse_response(raw, (unsigned int)received,
+        body, body_capacity, status_code);
     free(raw);
-    return (int)body_length;
+    return parsed;
+}
+
+int merlin_http_get(const char *url, void *body, unsigned int body_capacity,
+    int *status_code)
+{
+    return http_get_transport(url, body, body_capacity, status_code, 0);
+}
+
+int merlin_https_get(const char *url, void *body, unsigned int body_capacity,
+    int *status_code)
+{
+    return http_get_transport(url, body, body_capacity, status_code, 1);
 }

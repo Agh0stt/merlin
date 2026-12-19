@@ -1426,6 +1426,86 @@ func syscall_network_tcp_exchange(user_request: int) -> int {
     return result
 }
 
+# TCP stream operations for TLS and other clients that must keep a connection
+# open across multiple reads and writes. Request words are:
+# size, operation, host, host_length, port, buffer, length, timeout_ms.
+func syscall_network_tcp_stream(user_request: int) -> int {
+    const REQUEST_BYTES: int = 32
+    const OP_CONNECT: int = 1
+    const OP_SEND: int = 2
+    const OP_RECEIVE: int = 3
+    const OP_CLOSE: int = 4
+    const MAX_HOST_BYTES: int = 253
+    const MAX_IO_BYTES: int = 16384
+    if (not syscall_user_range_valid(user_request, REQUEST_BYTES, false)) { return -1 }
+    request: int = kmalloc(REQUEST_BYTES)
+    if (request == 0) { return -1 }
+    if (not syscall_copy_from_user(request, user_request, REQUEST_BYTES) or
+        __peek(request) != REQUEST_BYTES) {
+        kfree(request)
+        return -1
+    }
+    operation: int = __peek(request + 4)
+    host_ptr: int = __peek(request + 8)
+    host_length: int = __peek(request + 12)
+    port: int = __peek(request + 16)
+    buffer_ptr: int = __peek(request + 20)
+    buffer_length: int = __peek(request + 24)
+    timeout_ms: int = __peek(request + 28)
+    owner: int = task_current_pid()
+    result: int = -1
+
+    if (operation == OP_CONNECT) {
+        if (host_length < 1 or host_length > MAX_HOST_BYTES or port < 1 or
+            port > 65535 or not syscall_user_range_valid(host_ptr, host_length, false)) {
+            kfree(request)
+            return -1
+        }
+        host: int = kmalloc(host_length + 1)
+        if (host == 0) {
+            kfree(request)
+            return -1
+        }
+        if (syscall_copy_from_user(host, host_ptr, host_length)) {
+            __pokeb(host + host_length, 0)
+            result = net_tcp_stream_connect(host, port, owner)
+        }
+        kfree(host)
+    } elif (operation == OP_SEND) {
+        if (buffer_length < 1 or buffer_length > 480 or
+            not syscall_user_range_valid(buffer_ptr, buffer_length, false)) {
+            kfree(request)
+            return -1
+        }
+        data: int = kmalloc(buffer_length)
+        if (data != 0) {
+            if (syscall_copy_from_user(data, buffer_ptr, buffer_length)) {
+                result = net_tcp_stream_send(owner, data, buffer_length)
+            }
+            kfree(data)
+        }
+    } elif (operation == OP_RECEIVE) {
+        if (buffer_length < 1 or buffer_length > MAX_IO_BYTES or
+            timeout_ms < 0 or timeout_ms > 30000 or
+            not syscall_user_range_valid(buffer_ptr, buffer_length, true)) {
+            kfree(request)
+            return -1
+        }
+        data: int = kmalloc(buffer_length)
+        if (data != 0) {
+            result = net_tcp_stream_receive(owner, data, buffer_length, timeout_ms)
+            if (result > 0 and not syscall_copy_to_user(buffer_ptr, data, result)) {
+                result = -1
+            }
+            kfree(data)
+        }
+    } elif (operation == OP_CLOSE) {
+        result = net_tcp_stream_close(owner)
+    }
+    kfree(request)
+    return result
+}
+
 # GUI request layout is shared with programs/merlin.h. Copy the full record to
 # kernel memory first; text payloads are separately range-checked and copied.
 func syscall_gui_request(user_request: int) -> int {
@@ -1641,8 +1721,11 @@ func syscall_dispatch(num: int, arg1: int, arg2: int, arg3: int, arg4: int, fram
     const SYS_FD_OPEN_CSTR: int = 50
     # C SDK TCP exchange entry point. Existing syscall numbers are unchanged.
     const SYS_NET_TCP_EXCHANGE: int = 51
+    # Persistent TCP streams are used by TLS and leave all earlier IDs intact.
+    const SYS_NET_TCP_STREAM: int = 52
 
     if (num == SYS_EXIT) {
+        net_tcp_stream_abort_owner(task_current_pid())
         task_exit_current(arg1 & 255)
         return 0
     }
@@ -1765,6 +1848,7 @@ func syscall_dispatch(num: int, arg1: int, arg2: int, arg3: int, arg4: int, fram
         result = task_sleep_ms(arg1)
     } elif (num == SYS_KILL) {
         result = task_kill(arg1)
+        if (result == 0) { net_tcp_stream_abort_owner(arg1) }
     } elif (num == SYS_PROCESS_INFO) {
         result = syscall_process_info(arg1, arg2)
     } elif (num == SYS_BRK) {
@@ -1783,6 +1867,8 @@ func syscall_dispatch(num: int, arg1: int, arg2: int, arg3: int, arg4: int, fram
         result = syscall_network_ping(arg1, arg2, arg3)
     } elif (num == SYS_NET_TCP_EXCHANGE) {
         result = syscall_network_tcp_exchange(arg1)
+    } elif (num == SYS_NET_TCP_STREAM) {
+        result = syscall_network_tcp_stream(arg1)
     } elif (num == SYS_CLOCK_INFO) {
         result = syscall_clock_info(arg1)
     } elif (num == SYS_GUI) {

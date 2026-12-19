@@ -1276,6 +1276,60 @@ int merlin_network_tcp_exchange(const char *host, unsigned int port,
     return merlin_syscall4(51, (int)&call, 0, 0, 0);
 }
 
+static int merlin_network_tcp_stream_call(int operation, const char *host,
+    unsigned int port, void *buffer, unsigned int length,
+    unsigned int timeout_ms)
+{
+    struct merlin_tcp_stream_request {
+        unsigned int struct_size;
+        unsigned int operation;
+        const char *host;
+        unsigned int host_length;
+        unsigned int port;
+        void *buffer;
+        unsigned int length;
+        unsigned int timeout_ms;
+    } call;
+    call.struct_size = sizeof(call);
+    call.operation = (unsigned int)operation;
+    call.host = host;
+    call.host_length = host != 0 ? (unsigned int)strlen(host) : 0u;
+    call.port = port;
+    call.buffer = buffer;
+    call.length = length;
+    call.timeout_ms = timeout_ms;
+    return merlin_syscall4(52, (int)&call, 0, 0, 0);
+}
+
+int merlin_network_tcp_connect(const char *host, unsigned int port)
+{
+    unsigned int length;
+    if (host == 0 || port == 0 || port > 65535u) { return -1; }
+    length = (unsigned int)strlen(host);
+    if (length == 0 || length > 253u) { return -1; }
+    return merlin_network_tcp_stream_call(1, host, port, 0, 0, 0);
+}
+
+int merlin_network_tcp_send(int handle, const void *data, unsigned int length)
+{
+    if (handle != 1 || data == 0 || length == 0 || length > 480u) { return -1; }
+    return merlin_network_tcp_stream_call(2, 0, 0, (void *)data, length, 0);
+}
+
+int merlin_network_tcp_receive(int handle, void *data, unsigned int capacity,
+    unsigned int timeout_ms)
+{
+    if (handle != 1 || data == 0 || capacity == 0 || capacity > 16384u ||
+        timeout_ms > 30000u) { return -1; }
+    return merlin_network_tcp_stream_call(3, 0, 0, data, capacity, timeout_ms);
+}
+
+int merlin_network_tcp_close(int handle)
+{
+    if (handle != 1) { return -1; }
+    return merlin_network_tcp_stream_call(4, 0, 0, 0, 0, 0);
+}
+
 int merlin_clock_get(merlin_clock_time *time)
 {
     if (time == 0) { return -1; }

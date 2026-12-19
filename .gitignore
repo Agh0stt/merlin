@@ -6,3 +6,7 @@ merlinos.iso
 *.img
 iso/
 falcon/falconc
+/build/mbedtls-i386-cmake/
+/build/mbedtls-i386/
+/build/mbedtls-i386-cmake-v420/
+/programs/https.obj
