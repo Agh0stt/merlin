@@ -16,8 +16,11 @@ parameter substitution, nested calls, balanced parenthesized arguments, commas
 inside strings, variadic `...`/`__VA_ARGS__`, stringification with `#`, and
 token pasting with `##`. Stringification collapses comments and whitespace and
 escapes quotes and backslashes; token pasting must produce exactly one valid
-preprocessing token. Macro invocations must fit on one source line. `#pragma`
-is ignored; `#error` stops compilation when its branch is active.
+preprocessing token. Backslash-newline continuations are spliced before
+preprocessing, so macro definitions and invocations can span physical lines
+when explicitly continued. Uncontinued function-like macro calls remain
+line-bounded. `#pragma` is ignored; `#error` stops compilation when its branch
+is active.
 
 The supported SDK header subset includes function prototypes (including
 variadic prototypes), pointer parameters using declared `typedef` names, and

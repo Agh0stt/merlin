@@ -334,7 +334,7 @@ static int macro_invocation_arguments(const char **cursor, char **arguments,
         }
         p++;
     }
-    set_macro_expansion_error("unterminated function-like macro call (calls must fit on one source line)");
+    set_macro_expansion_error("unterminated function-like macro call (continued calls require backslash-newline)");
     return -1;
 }
 static void free_macro_arguments(char **arguments, int count) {
@@ -1180,11 +1180,41 @@ static int process_directive(const char *line, const char *path,
     /* #pragma and compiler-specific annotations are intentionally ignored. */
     return 1;
 }
+static int preprocess_logical_line(const char *line, int has_newline,
+                                   const char *path, SourceBuffer *output,
+                                   int depth, int line_number) {
+    int result = 0;
+    const char *hash = NULL;
+    if (find_directive(line, &hash)) {
+        result = process_directive(hash + 1, path, output, depth, line_number);
+        update_comment_state(line);
+        if (result < 0) return 0;
+    } else if (current_branch_active()) {
+        macro_expansion_error[0] = 0;
+        if (!expand_macro_text(line, output, 0, 0)) {
+            preprocess_error_at(path, line_number,
+                macro_expansion_error[0] ? macro_expansion_error :
+                "macro expansion or source size limit exceeded");
+            macro_expansion_error[0] = 0;
+            return 0;
+        }
+    } else {
+        update_comment_state(line);
+    }
+    if (has_newline && !buffer_append_char(output, '\n')) {
+        preprocess_error_at(path, line_number, "preprocessed source exceeds size limit");
+        return 0;
+    }
+    return 1;
+}
+
 static int preprocess_file(const char *path, SourceBuffer *output, int depth) {
     FILE *file;
     long file_size;
     char *contents;
     size_t read_size, offset = 0;
+    SourceBuffer logical_line = {0};
+    int logical_line_number = 1, logical_pending = 0;
     int line_number = 1, conditional_base = conditional_depth;
     if (depth > MAX_INCLUDE_DEPTH) {
         snprintf(preprocess_error, sizeof(preprocess_error), "%s: include nesting exceeds %d", path, MAX_INCLUDE_DEPTH); return 0;
@@ -1208,42 +1238,41 @@ static int preprocess_file(const char *path, SourceBuffer *output, int depth) {
     if (read_size != (size_t)file_size) { snprintf(preprocess_error, sizeof(preprocess_error), "failed reading '%s'", path); free(contents); return 0; }
     contents[read_size] = 0;
     while (offset < read_size) {
-        size_t line_start = offset, line_length, content_length;
-        int has_newline, result = 0;
-        const char *hash = NULL;
-        char saved;
+        size_t line_start = offset, content_length;
+        int has_newline, spliced;
         while (offset < read_size && contents[offset] != '\n') offset++;
         has_newline = offset < read_size;
         if (has_newline) offset++;
-        line_length = offset - line_start;
-        content_length = line_length - (has_newline ? 1 : 0);
+        content_length = (has_newline ? offset - line_start - 1 : offset - line_start);
         if (content_length && contents[line_start + content_length - 1] == '\r') content_length--;
-        saved = contents[line_start + content_length]; contents[line_start + content_length] = 0;
-        if (find_directive(contents + line_start, &hash)) {
-            result = process_directive(hash + 1, path, output, depth, line_number);
-            update_comment_state(contents + line_start);
-            if (result < 0) { free(contents); return 0; }
-            if (has_newline && !buffer_append_char(output, '\n')) {
-                preprocess_error_at(path, line_number, "preprocessed source exceeds size limit"); free(contents); return 0;
-            }
-        } else if (current_branch_active()) {
-            macro_expansion_error[0] = 0;
-            if (!expand_macro_text(contents + line_start, output, 0, 0)) {
-                preprocess_error_at(path, line_number, macro_expansion_error[0] ? macro_expansion_error : "macro expansion or source size limit exceeded");
-                macro_expansion_error[0] = 0; free(contents); return 0;
-            }
-            if (has_newline && !buffer_append_char(output, '\n')) {
-                preprocess_error_at(path, line_number, "preprocessed source exceeds size limit"); free(contents); return 0;
-            }
-        } else {
-            update_comment_state(contents + line_start);
-            if (has_newline && !buffer_append_char(output, '\n')) {
-                preprocess_error_at(path, line_number, "preprocessed source exceeds size limit"); free(contents); return 0;
-            }
+        spliced = has_newline && content_length &&
+                  contents[line_start + content_length - 1] == '\\';
+        if (spliced) content_length--;
+        if (!logical_pending) logical_line_number = line_number;
+        logical_pending = 1;
+        if (!source_buffer_append(&logical_line, contents + line_start, content_length)) {
+            preprocess_error_at(path, logical_line_number, "continued source line exceeds size limit");
+            free(logical_line.data); free(contents); return 0;
         }
-        contents[line_start + content_length] = saved;
+        if (!spliced) {
+            if (!preprocess_logical_line(logical_line.data ? logical_line.data : "",
+                                         has_newline, path, output, depth,
+                                         logical_line_number)) {
+                free(logical_line.data); free(contents); return 0;
+            }
+            logical_line.length = 0;
+            if (logical_line.data) logical_line.data[0] = 0;
+            logical_pending = 0;
+        }
         line_number++;
     }
+    /* A splice at EOF leaves a final logical line without a terminating newline. */
+    if (logical_pending && !preprocess_logical_line(
+            logical_line.data ? logical_line.data : "", 0, path, output,
+            depth, logical_line_number)) {
+        free(logical_line.data); free(contents); return 0;
+    }
+    free(logical_line.data);
     free(contents);
     if (conditional_depth != conditional_base) {
         preprocess_error_at(path, line_number, "unterminated conditional directive"); return 0;
