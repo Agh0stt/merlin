@@ -17,6 +17,7 @@
 #define MAX_MACROS 512
 #define MAX_MACRO_NAME 128
 #define MAX_MACRO_VALUE 1024
+#define MAX_MACRO_PARAMS 32
 #define MAX_MACRO_EXPANSION_DEPTH 32
 #define MAX_CONDITIONAL_DEPTH 64
 #define ECC_DIRECTIVE_LIMIT 8192
@@ -35,6 +36,9 @@ typedef struct {
     char value[MAX_MACRO_VALUE];
     int function_like;
     int expanding;
+    int parameter_count;
+    int variadic;
+    char parameters[MAX_MACRO_PARAMS][MAX_MACRO_NAME];
 } Macro;
 typedef struct {
     int parent_active;
@@ -76,6 +80,7 @@ static int preprocessor_in_block_comment;
 static char typedef_names[MAX_VARS][TOKEN_TEXT];
 static int typedef_count;
 static char preprocess_error[256];
+static char macro_expansion_error[160];
 
 static int ch_at(size_t p) { return p < source_len ? (unsigned char)source[p] : 0; }
 static int ident_start(int c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; }
@@ -191,9 +196,8 @@ static int macro_is_defined(const char *name) { return macro_index(name) >= 0; }
 static void release_macros(void) {
     free(macros); macros = NULL; macro_count = 0; macro_capacity = 0;
 }
-static int define_macro(const char *name, const char *value, int function_like,
-                        const char *path, int line) {
-    int index = macro_index(name);
+static int define_macro(const Macro *definition, const char *path, int line) {
+    int index = macro_index(definition->name);
     if (index < 0) {
         if (macro_count >= MAX_MACROS) {
             snprintf(preprocess_error, sizeof(preprocess_error),
@@ -215,9 +219,7 @@ static int define_macro(const char *name, const char *value, int function_like,
         index = macro_count++;
         memset(&macros[index], 0, sizeof(macros[index]));
     }
-    copy_text(macros[index].name, sizeof(macros[index].name), name);
-    copy_text(macros[index].value, sizeof(macros[index].value), value);
-    macros[index].function_like = function_like;
+    macros[index] = *definition;
     macros[index].expanding = 0;
     return 1;
 }
@@ -247,10 +249,199 @@ static int append_spaces(const char **cursor, SourceBuffer *output) {
 }
 static int expand_macro_text(const char *text, SourceBuffer *output,
                              int depth, int preserve_defined);
+static void set_macro_expansion_error(const char *message) {
+    if (!macro_expansion_error[0])
+        copy_text(macro_expansion_error, sizeof(macro_expansion_error), message);
+}
+static int macro_parameter_index(const Macro *macro, const char *name) {
+    int i;
+    for (i = 0; i < macro->parameter_count; ++i)
+        if (!strcmp(macro->parameters[i], name)) return i;
+    return -1;
+}
+static int macro_store_argument(char **arguments, int *count,
+                                const char *start, size_t length) {
+    char *copy;
+    if (*count >= MAX_ARGS) {
+        set_macro_expansion_error("function-like macro has too many arguments"); return 0;
+    }
+    if (length > ECC_SOURCE_LIMIT) {
+        set_macro_expansion_error("function-like macro argument is too large"); return 0;
+    }
+    copy = (char *)malloc(length + 1);
+    if (!copy) { set_macro_expansion_error("out of memory reading macro arguments"); return 0; }
+    memcpy(copy, start, length); copy[length] = 0;
+    arguments[(*count)++] = copy;
+    return 1;
+}
+static int macro_invocation_arguments(const char **cursor, char **arguments,
+                                      int *argument_count) {
+    const char *p = *cursor, *argument_start;
+    int nesting = 0, count = 0; char quote = 0;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\f') p++;
+    while (p[0] == '/' && p[1] == '*') {
+        p += 2;
+        while (*p && !(p[0] == '*' && p[1] == '/')) p++;
+        if (!*p) return 0;
+        p += 2;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\f') p++;
+    }
+    if (*p != '(') return 0;
+    p++; argument_start = p;
+    while (*p) {
+        if (quote) {
+            if (*p == '\\' && p[1]) p += 2;
+            else { if (*p == quote) quote = 0; p++; }
+            continue;
+        }
+        if (p[0] == '/' && p[1] == '*') {
+            p += 2;
+            while (*p && !(p[0] == '*' && p[1] == '/')) p++;
+            if (!*p) break;
+            p += 2; continue;
+        }
+        if (p[0] == '/' && p[1] == '/') {
+            set_macro_expansion_error("function-like macro call is missing a closing ')' before end of line");
+            return -1;
+        }
+        if (*p == '"' || *p == '\'') { quote = *p++; continue; }
+        if (*p == '(') { nesting++; p++; continue; }
+        if (*p == ')') {
+            if (nesting) { nesting--; p++; continue; }
+            if (count || p != argument_start) {
+                if (!macro_store_argument(arguments, &count, argument_start,
+                                          (size_t)(p - argument_start))) return -1;
+            }
+            *cursor = p + 1; *argument_count = count; return 1;
+        }
+        if (*p == ',' && !nesting) {
+            if (!macro_store_argument(arguments, &count, argument_start,
+                                      (size_t)(p - argument_start))) return -1;
+            argument_start = ++p; continue;
+        }
+        p++;
+    }
+    set_macro_expansion_error("unterminated function-like macro call (calls must fit on one source line)");
+    return -1;
+}
+static void free_macro_arguments(char **arguments, int count) {
+    int i;
+    for (i = 0; i < count; ++i) { free(arguments[i]); arguments[i] = NULL; }
+}
+static int substitute_macro_parameters(const Macro *macro, char **arguments,
+                                       const char *variadic_arguments,
+                                       SourceBuffer *replacement) {
+    const char *p = macro->value;
+    while (*p) {
+        if (*p == '"' || *p == '\'') {
+            char quote = *p++;
+            if (!buffer_append_char(replacement, quote)) return 0;
+            while (*p) {
+                char c = *p++;
+                if (!buffer_append_char(replacement, c)) return 0;
+                if (c == '\\' && *p) {
+                    if (!buffer_append_char(replacement, *p++)) return 0;
+                } else if (c == quote) break;
+            }
+        } else if (ident_start((unsigned char)*p)) {
+            char name[MAX_MACRO_NAME]; size_t n = 0; int too_long = 0, index;
+            const char *start = p;
+            while (ident_part((unsigned char)*p)) {
+                if (n + 1 < sizeof(name)) name[n++] = *p;
+                else too_long = 1;
+                p++;
+            }
+            name[n] = 0;
+            index = too_long ? -1 : macro_parameter_index(macro, name);
+            if (index >= 0) {
+                if (!source_buffer_append(replacement, arguments[index], strlen(arguments[index]))) return 0;
+            } else if (!too_long && macro->variadic && !strcmp(name, "__VA_ARGS__")) {
+                if (!source_buffer_append(replacement, variadic_arguments, strlen(variadic_arguments))) return 0;
+            } else if (!source_buffer_append(replacement, start, (size_t)(p - start))) return 0;
+        } else if (!buffer_append_char(replacement, *p++)) return 0;
+    }
+    return 1;
+}
+static int expand_function_macro(int index, const char **cursor,
+                                 SourceBuffer *output, int depth,
+                                 int preserve_defined) {
+    char *raw_arguments[MAX_ARGS] = {0};
+    char *expanded_arguments[MAX_ARGS] = {0};
+    char *variadic_arguments = NULL;
+    int argument_count = 0, expanded_count = 0, supplied_count, parsed, i;
+    const char *after_call = *cursor;
+    Macro *macro = &macros[index];
+    SourceBuffer replacement, joined;
+    memset(&replacement, 0, sizeof(replacement)); memset(&joined, 0, sizeof(joined));
+    parsed = macro_invocation_arguments(&after_call, raw_arguments, &argument_count);
+    if (!parsed) return 0;
+    if (parsed < 0) goto fail;
+    if (argument_count == 1 && macro->parameter_count == 0 && !macro->variadic) {
+        const char *q = raw_arguments[0];
+        while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\f') q++;
+        if (!*q) { free(raw_arguments[0]); raw_arguments[0] = NULL; argument_count = 0; }
+    }
+    if (!argument_count && macro->parameter_count) {
+        raw_arguments[0] = (char *)malloc(1);
+        if (!raw_arguments[0]) { set_macro_expansion_error("out of memory reading macro arguments"); goto fail; }
+        raw_arguments[0][0] = 0; argument_count = 1;
+    }
+    if ((!macro->variadic && argument_count != macro->parameter_count) ||
+        (macro->variadic && argument_count < macro->parameter_count)) {
+        set_macro_expansion_error("function-like macro argument count does not match its definition"); goto fail;
+    }
+    for (i = 0; i < argument_count; ++i) {
+        SourceBuffer expanded;
+        memset(&expanded, 0, sizeof(expanded));
+        if (!expand_macro_text(raw_arguments[i], &expanded, depth + 1, preserve_defined)) {
+            free(expanded.data); goto fail;
+        }
+        free(raw_arguments[i]); raw_arguments[i] = NULL;
+        expanded_arguments[i] = expanded.data;
+        if (!expanded_arguments[i]) {
+            expanded_arguments[i] = (char *)malloc(1);
+            if (!expanded_arguments[i]) { set_macro_expansion_error("out of memory expanding macro arguments"); goto fail; }
+            expanded_arguments[i][0] = 0;
+        }
+        expanded_count++;
+    }
+    supplied_count = argument_count;
+    if (macro->variadic) {
+        for (i = macro->parameter_count; i < supplied_count; ++i) {
+            if (i > macro->parameter_count && !buffer_append_char(&joined, ',')) goto fail;
+            if (!source_buffer_append(&joined, expanded_arguments[i], strlen(expanded_arguments[i]))) goto fail;
+        }
+        variadic_arguments = joined.data;
+    }
+    if (!substitute_macro_parameters(macro, expanded_arguments,
+                                     variadic_arguments ? variadic_arguments : "",
+                                     &replacement)) goto fail;
+    macro->expanding = 1;
+    if (replacement.length &&
+        (!buffer_append_char(output, ' ') ||
+         !expand_macro_text(replacement.data, output, depth + 1, preserve_defined) ||
+         !buffer_append_char(output, ' '))) {
+        macro->expanding = 0; goto fail;
+    }
+    macro->expanding = 0;
+    *cursor = after_call;
+    free_macro_arguments(raw_arguments, argument_count);
+    free_macro_arguments(expanded_arguments, expanded_count);
+    free(joined.data); free(replacement.data);
+    return 1;
+fail:
+    macro->expanding = 0;
+    free_macro_arguments(raw_arguments, MAX_ARGS);
+    free_macro_arguments(expanded_arguments, expanded_count);
+    free(joined.data); free(replacement.data);
+    return -1;
+}
 static int expand_macro_text(const char *text, SourceBuffer *output,
                              int depth, int preserve_defined) {
     const char *p = text;
-    if (depth > MAX_MACRO_EXPANSION_DEPTH) return 0;
+    if (depth > MAX_MACRO_EXPANSION_DEPTH) {
+        set_macro_expansion_error("macro expansion depth limit exceeded"); return 0;
+    }
     while (*p) {
         if (preprocessor_in_block_comment) {
             if (!buffer_append_char(output, *p)) return 0;
@@ -308,11 +499,20 @@ static int expand_macro_text(const char *text, SourceBuffer *output,
                 continue;
             }
             index = macro_index(name);
-            if (index >= 0 && !macros[index].function_like && !macros[index].expanding) {
+            if (index >= 0 && macros[index].function_like && !macros[index].expanding) {
+                const char *call_cursor = p;
+                int expanded = expand_function_macro(index, &call_cursor, output,
+                                                     depth, preserve_defined);
+                if (expanded < 0) return 0;
+                if (expanded > 0) { p = call_cursor; continue; }
+                if (!source_buffer_append(output, start, (size_t)(p - start))) return 0;
+            } else if (index >= 0 && !macros[index].function_like && !macros[index].expanding) {
                 if (macros[index].value[0]) {
                     macros[index].expanding = 1;
-                    if (!expand_macro_text(macros[index].value, output, depth + 1,
-                                           preserve_defined)) {
+                    if (!buffer_append_char(output, ' ') ||
+                        !expand_macro_text(macros[index].value, output, depth + 1,
+                                           preserve_defined) ||
+                        !buffer_append_char(output, ' ')) {
                         macros[index].expanding = 0; return 0;
                     }
                     macros[index].expanding = 0;
@@ -579,8 +779,11 @@ static int evaluate_condition(const char *expression, int *value,
     if (!directive_clean_text(expression, clean, sizeof(clean))) {
         preprocess_error_at(path, line, "conditional expression is too long"); return 0;
     }
+    macro_expansion_error[0] = 0;
     if (!expand_macro_text(clean, &expanded, 0, 1)) {
-        free(expanded.data); preprocess_error_at(path, line, "macro expansion limit exceeded in #if"); return 0;
+        free(expanded.data);
+        preprocess_error_at(path, line, macro_expansion_error[0] ? macro_expansion_error : "macro expansion failed in #if");
+        macro_expansion_error[0] = 0; return 0;
     }
     memset(&parser, 0, sizeof(parser)); parser.cursor = expanded.data ? expanded.data : "";
     pp_expression_next(&parser);
@@ -600,6 +803,29 @@ static int parse_directive_identifier(const char **cursor, char *name,
     }
     if (total + 1 > capacity) return 0;
     name[n] = 0; *cursor = p; return 1;
+}
+static int parse_macro_parameters(const char **cursor, Macro *definition) {
+    const char *p = *cursor;
+    if (*p != '(') return 0;
+    p++; p = skip_space(p);
+    if (*p == ')') { *cursor = p + 1; return 1; }
+    for (;;) {
+        char name[MAX_MACRO_NAME];
+        if (p[0] == '.' && p[1] == '.' && p[2] == '.') {
+            definition->variadic = 1; p += 3; p = skip_space(p);
+            if (*p != ')') return 0;
+            *cursor = p + 1; return 1;
+        }
+        if (!parse_directive_identifier(&p, name, sizeof(name)) ||
+            definition->parameter_count >= MAX_MACRO_PARAMS) return 0;
+        if (macro_parameter_index(definition, name) >= 0) return 0;
+        copy_text(definition->parameters[definition->parameter_count++],
+                  sizeof(definition->parameters[0]), name);
+        p = skip_space(p);
+        if (*p == ')') { *cursor = p + 1; return 1; }
+        if (*p != ',') return 0;
+        p++; p = skip_space(p);
+    }
 }
 static int process_directive(const char *line, const char *path,
                              SourceBuffer *output, int depth, int line_number) {
@@ -671,15 +897,14 @@ static int process_directive(const char *line, const char *path,
         return source_buffer_append(output, "\n", 1) ? 1 : -1;
     }
     if (!strcmp(directive, "define")) {
-        char name[MAX_MACRO_NAME], clean[ECC_DIRECTIVE_LIMIT];
-        int function_like;
-        if (!parse_directive_identifier(&arg, name, sizeof(name))) {
+        Macro definition; char clean[ECC_DIRECTIVE_LIMIT];
+        memset(&definition, 0, sizeof(definition));
+        if (!parse_directive_identifier(&arg, definition.name, sizeof(definition.name))) {
             preprocess_error_at(path, line_number, "malformed #define"); return -1;
         }
-        function_like = *arg == '('; /* C requires no whitespace before this parenthesis. */
-        if (function_like) {
-            if (!define_macro(name, "", 1, path, line_number)) return -1;
-            return 1;
+        definition.function_like = *arg == '('; /* C requires no whitespace before this parenthesis. */
+        if (definition.function_like && !parse_macro_parameters(&arg, &definition)) {
+            preprocess_error_at(path, line_number, "malformed or unsupported function-like macro parameter list"); return -1;
         }
         if (!directive_clean_text(skip_space(arg), clean, sizeof(clean))) {
             preprocess_error_at(path, line_number, "#define replacement is too long"); return -1;
@@ -687,7 +912,8 @@ static int process_directive(const char *line, const char *path,
         if (strlen(clean) >= MAX_MACRO_VALUE) {
             preprocess_error_at(path, line_number, "#define replacement exceeds macro limit"); return -1;
         }
-        if (!define_macro(name, clean, 0, path, line_number)) return -1;
+        copy_text(definition.value, sizeof(definition.value), clean);
+        if (!define_macro(&definition, path, line_number)) return -1;
         return 1;
     }
     if (!strcmp(directive, "undef")) {
@@ -753,8 +979,10 @@ static int preprocess_file(const char *path, SourceBuffer *output, int depth) {
                 preprocess_error_at(path, line_number, "preprocessed source exceeds size limit"); free(contents); return 0;
             }
         } else if (current_branch_active()) {
+            macro_expansion_error[0] = 0;
             if (!expand_macro_text(contents + line_start, output, 0, 0)) {
-                preprocess_error_at(path, line_number, "macro expansion limit or source size exceeded"); free(contents); return 0;
+                preprocess_error_at(path, line_number, macro_expansion_error[0] ? macro_expansion_error : "macro expansion or source size limit exceeded");
+                macro_expansion_error[0] = 0; free(contents); return 0;
             }
             if (has_newline && !buffer_append_char(output, '\n')) {
                 preprocess_error_at(path, line_number, "preprocessed source exceeds size limit"); free(contents); return 0;
@@ -1248,6 +1476,7 @@ static int read_file(const char *path) {
     conditional_depth = 0;
     preprocessor_in_block_comment = 0;
     preprocess_error[0] = 0;
+    macro_expansion_error[0] = 0;
     memset(&expanded, 0, sizeof(expanded));
     if (!preprocess_file(path, &expanded, 0)) {
         fprintf(stderr, "ecc: %s\n", preprocess_error[0] ? preprocess_error : "source preprocessing failed");
@@ -1313,7 +1542,7 @@ static char *build_complete_assembly(size_t *length) {
 static void usage(void) {
     fputs("Eclipse C Compiler (ECC) 0.1\n"
           "Usage: ecc [-I DIR]... [-target linux-i386|merlin-i386] -ffreestanding -o output.s input.c\n"
-          "Supports includes, object-like macros, #if/#ifdef/#ifndef/#elif/#else/#endif, enums, typedef names, and function prototypes.\n", stderr);
+          "Supports includes, object/function macros, conditionals, enums, typedef names, and function prototypes.\n", stderr);
 }
 int main(int argc, char **argv) {
     const char *input = NULL, *output = NULL; int i; (void)out;

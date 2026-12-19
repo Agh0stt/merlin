@@ -11,16 +11,18 @@ The preprocessor supports object-like `#define` and `#undef`, nested `#if`,
 `defined NAME`. Conditional expressions support integer constants, expanded
 object-like macros, parentheses, unary `+`, `-`, `!`, and `~`, arithmetic,
 shifts, comparisons, bitwise operators, logical operators, and `?:`. Undefined
-identifiers in `#if` expressions evaluate to zero. Function-like macros are
-recognized as defined, but their invocations are not expanded. `#pragma` is
-ignored; `#error` stops compilation when its branch is active.
+identifiers in `#if` expressions evaluate to zero. Function-like macros support
+parameter substitution, nested calls, balanced parenthesized arguments, commas
+inside strings, and variadic `...`/`__VA_ARGS__`. Macro invocations must fit on
+one source line. `#pragma` is ignored; `#error` stops compilation when its
+branch is active.
 
 The supported SDK header subset includes function prototypes (including
 variadic prototypes), pointer parameters using declared `typedef` names, and
 integer enum constants. Struct typedef bodies are skipped so their pointer
 types can appear in prototypes; ECC does not yet support struct field access or
-struct-valued locals. Function-like macro expansion and token pasting/stringify
-operators are not supported.
+struct-valued locals. Macro stringification and token-pasting operators (`#`
+and `##`) are not supported.
 
 ```c
 #include "merlin.h"
