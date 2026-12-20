@@ -44,6 +44,16 @@ The generator validates XML structure, attributes, C-safe unique widget IDs,
 colors, integer ranges, layout bounds, text-field limits, and the Merlin SDK's
 control/window limits. Supported widgets are `Window`, `Rect`, `Label`,
 `Button`, `CheckBox`, `RadioButton`, `TextField`, `ListBox`, and `ComboBox`.
+`VBox` and `HBox` can contain widgets and nested layout containers. Direct
+children omit `x` and `y`; the container assigns their positions. Containers
+require `x`, `y`, `width`, and `height`, and accept optional `spacing` and
+`padding` values (both default to zero). Child sizes remain explicit unless a
+dimension is `fill`: a `VBox` distributes `height="fill"` space and stretches
+`width="fill"` across its inner width; an `HBox` does the matching operation
+for width and height. Multiple main-axis fill children share remaining space
+equally, including any indivisible pixels. Fixed-size children that do not fit
+are rejected during generation. Nested containers can also use `fill` for the
+dimension controlled by their parent.
 `bg` defaults to `0xC0C0C0`; `TextField` text defaults to empty and `max`
 defaults to 80 bytes. Lists and combo boxes start empty; generated `add_*`
 functions populate them.
@@ -128,6 +138,28 @@ three output modes and in actions triggered by `onload`, `onclick`, or
   <set-text id="status" value="Hello, ${name}!" />
 </function>
 ```
+
+Use containers to keep related controls together and let them share available
+space without hand-calculating every child coordinate:
+
+```xml
+<HBox x="20" y="100" width="520" height="36" spacing="8" padding="2">
+  <TextField id="name" width="220" height="30" text="Merlin" />
+  <Button id="save" width="fill" height="32" text="Save" />
+  <Button id="cancel" width="fill" height="32" text="Cancel" />
+</HBox>
+
+<VBox x="20" y="150" width="520" height="104" spacing="8" padding="4">
+  <Label id="section_title" width="fill" height="20"
+         color="0x202020" text="Preferences" />
+  <CheckBox id="updates" width="fill" height="28"
+            text="Check for updates" />
+</VBox>
+```
+
+The generator resolves container geometry at build time. Generated C keeps the
+resulting static widget coordinates, so applications do not need a layout
+engine or XML parser at runtime.
 
 The example updates the label as the user types. Bindings may reference any
 TextField, checkbox, or radio button in the same window. Generated formatting

@@ -117,9 +117,9 @@ static int demo_ui_init_internal(demoUI *ui)
     ui->textfield_name = NewTextField(24, 116, 240, 30, "Merlin", 64);
     if (ui->textfield_name == 0 || UIAddTextField(ui->context, ui->textfield_name) < 0) goto fail;
     if (demo_ui_copy_text(ui->text_hello, sizeof(ui->text_hello), "Say hello") < 0) goto fail;
-    if (merlin_gui_button_init(&ui->button_hello, 280, 116, 150, 34, ui->text_hello, 0) < 0 || UIAddButton(ui->context, &ui->button_hello) < 0) goto fail;
+    if (merlin_gui_button_init(&ui->button_hello, 272, 116, 158, 34, ui->text_hello, 0) < 0 || UIAddButton(ui->context, &ui->button_hello) < 0) goto fail;
     if (demo_ui_copy_text(ui->text_xml_action, sizeof(ui->text_xml_action), "XML action") < 0) goto fail;
-    if (merlin_gui_button_init(&ui->button_xml_action, 446, 116, 150, 34, ui->text_xml_action, 0) < 0 || UIAddButton(ui->context, &ui->button_xml_action) < 0) goto fail;
+    if (merlin_gui_button_init(&ui->button_xml_action, 438, 116, 158, 34, ui->text_xml_action, 0) < 0 || UIAddButton(ui->context, &ui->button_xml_action) < 0) goto fail;
     ui->listbox_items = NewListBox(24, 174, 250, 174);
     if (ui->listbox_items == 0 || UIAddListBox(ui->context, ui->listbox_items) < 0) goto fail;
     ui->combobox_theme = NewComboBox(310, 174, 200);

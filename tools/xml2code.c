@@ -15,6 +15,9 @@
 
 #define XML_LIMIT (1024u * 1024u)
 #define MAX_WIDGETS 128
+#define MAX_CONTAINERS 64
+#define MAX_LAYOUT_NODES (MAX_WIDGETS + MAX_CONTAINERS)
+#define MAX_LAYOUT_DEPTH 32
 #define MAX_CONTROLS 32
 #define MAX_FUNCTIONS 32
 #define MAX_ACTIONS 128
@@ -40,7 +43,20 @@ typedef struct Widget {
     int x, y, width, height, max, group_id, checked;
     unsigned int color;
     int control_index;
+    int node_index;
 } Widget;
+
+typedef enum LayoutNodeKind {
+    NODE_WIDGET, NODE_VBOX, NODE_HBOX
+} LayoutNodeKind;
+
+typedef struct LayoutNode {
+    LayoutNodeKind kind;
+    int parent, first_child, last_child, next_sibling;
+    int widget_index;
+    int x, y, width, height, spacing, padding;
+    int fill_width, fill_height;
+} LayoutNode;
 
 typedef enum ActionKind {
     ACTION_CALL, ACTION_SET_TEXT, ACTION_ADD_ITEM, ACTION_SELECT_ITEM
@@ -67,7 +83,10 @@ typedef struct Layout {
     int width, height;
     unsigned int bg;
     Widget widgets[MAX_WIDGETS];
+    LayoutNode nodes[MAX_LAYOUT_NODES];
     int count, controls;
+    int node_count, container_count;
+    int root_first_child, root_last_child;
     XmlFunction functions[MAX_FUNCTIONS];
     Action actions[MAX_ACTIONS];
     int function_count, action_count;
@@ -374,6 +393,68 @@ static int parse_integer(Parser *p, const Tag *tag, const char *name,
     *out = (int)value; return 1;
 }
 
+static int parse_dimension(Parser *p, const Tag *tag, const char *name,
+    int required, int fallback, int maximum, int allow_fill, int *out,
+    int *fill)
+{
+    const char *value = attribute(tag, name);
+    *fill = 0;
+    if (value != NULL && !strcmp(value, "fill")) {
+        if (!allow_fill) {
+            fail(p, "attribute '%s' may use 'fill' only inside a matching layout container", name);
+            return 0;
+        }
+        *fill = 1;
+        *out = 0;
+        return 1;
+    }
+    return parse_integer(p, tag, name, fallback, required, 1, maximum, out);
+}
+
+static int add_layout_node(Parser *p, Layout *layout, LayoutNodeKind kind,
+    int parent, int widget_index, int x, int y, int width, int height,
+    int spacing, int padding, int fill_width, int fill_height)
+{
+    LayoutNode *node;
+    int index;
+    if (layout->node_count >= MAX_LAYOUT_NODES) {
+        fail(p, "layout exceeds %d total widgets and containers", MAX_LAYOUT_NODES);
+        return -1;
+    }
+    if (parent >= layout->node_count || parent < -1) {
+        fail(p, "internal layout parent index is invalid");
+        return -1;
+    }
+    index = layout->node_count++;
+    node = &layout->nodes[index];
+    memset(node, 0, sizeof(*node));
+    node->kind = kind;
+    node->parent = parent;
+    node->first_child = -1;
+    node->last_child = -1;
+    node->next_sibling = -1;
+    node->widget_index = widget_index;
+    node->x = x;
+    node->y = y;
+    node->width = width;
+    node->height = height;
+    node->spacing = spacing;
+    node->padding = padding;
+    node->fill_width = fill_width;
+    node->fill_height = fill_height;
+    if (parent < 0) {
+        if (layout->root_last_child < 0) layout->root_first_child = index;
+        else layout->nodes[layout->root_last_child].next_sibling = index;
+        layout->root_last_child = index;
+    } else {
+        LayoutNode *owner = &layout->nodes[parent];
+        if (owner->last_child < 0) owner->first_child = index;
+        else layout->nodes[owner->last_child].next_sibling = index;
+        owner->last_child = index;
+    }
+    return index;
+}
+
 static int parse_boolean(Parser *p, const Tag *tag, const char *name,
     int fallback, int *out)
 {
@@ -462,10 +543,10 @@ static int radio_group_id(const Layout *layout, const char *name)
 }
 
 static int add_widget(Parser *p, Layout *layout, WidgetKind kind,
-    const Tag *tag)
+    const Tag *tag, int parent)
 {
     static const char *const rect_attrs[] = { "x", "y", "width", "height", "color" };
-    static const char *const label_attrs[] = { "id", "x", "y", "color", "text" };
+    static const char *const label_attrs[] = { "id", "x", "y", "width", "height", "color", "text" };
     static const char *const button_attrs[] = { "id", "x", "y", "width", "height", "text", "onclick" };
     static const char *const checkbox_attrs[] = { "id", "x", "y", "width", "height", "text", "checked", "onclick", "onchange" };
     static const char *const radio_attrs[] = { "id", "x", "y", "width", "height", "text", "checked", "group", "onclick", "onchange" };
@@ -474,7 +555,8 @@ static int add_widget(Parser *p, Layout *layout, WidgetKind kind,
     static const char *const combo_attrs[] = { "id", "x", "y", "width" };
     const char *const *allowed = NULL; size_t allowed_count = 0;
     const char *id = NULL, *text = NULL, *onclick = NULL, *onchange = NULL, *group = NULL;
-    Widget *w;
+    Widget *w; int fill_width = 0, fill_height = 0, width_required = 0;
+    int height_required = 0, node_index;
     if (layout->count >= MAX_WIDGETS) { fail(p, "layout exceeds %d nodes", MAX_WIDGETS); return 0; }
     switch (kind) {
     case W_RECT: allowed = rect_attrs; allowed_count = sizeof(rect_attrs)/sizeof(rect_attrs[0]); break;
@@ -487,6 +569,15 @@ static int add_widget(Parser *p, Layout *layout, WidgetKind kind,
     case W_COMBO_BOX: allowed = combo_attrs; allowed_count = sizeof(combo_attrs)/sizeof(combo_attrs[0]); break;
     }
     if (!attr_allowed(p, tag, allowed, allowed_count)) { return 0; }
+    if (parent >= 0 && (attribute(tag, "x") != NULL || attribute(tag, "y") != NULL)) {
+        fail(p, "children of VBox and HBox are positioned by their container; omit x and y");
+        return 0;
+    }
+    if (parent >= 0 && layout->nodes[parent].kind != NODE_VBOX &&
+        layout->nodes[parent].kind != NODE_HBOX) {
+        fail(p, "widgets may only be placed inside VBox or HBox");
+        return 0;
+    }
     w = &layout->widgets[layout->count]; memset(w, 0, sizeof(*w)); w->kind = kind;
     if (kind != W_RECT) {
         id = required_attr(p, tag, "id");
@@ -536,16 +627,29 @@ static int add_widget(Parser *p, Layout *layout, WidgetKind kind,
     }
     if ((kind == W_CHECKBOX || kind == W_RADIO_BUTTON) &&
         !parse_boolean(p, tag, "checked", 0, &w->checked)) { return 0; }
-    if (kind == W_RECT || button_widget_kind(kind) || kind == W_TEXT_FIELD ||
-        kind == W_LIST_BOX || kind == W_COMBO_BOX) {
-        if (!parse_integer(p, tag, "width", 0, 1, 1, 1024, &w->width)) { return 0; }
+    width_required = kind == W_RECT || button_widget_kind(kind) ||
+        kind == W_TEXT_FIELD || kind == W_LIST_BOX || kind == W_COMBO_BOX ||
+        (kind == W_LABEL && parent >= 0);
+    height_required = kind == W_RECT || button_widget_kind(kind) ||
+        kind == W_TEXT_FIELD || kind == W_LIST_BOX ||
+        (kind == W_LABEL && parent >= 0);
+    if (kind == W_COMBO_BOX) {
+        if (!parse_dimension(p, tag, "width", 1, 0, 1024, parent >= 0,
+            &w->width, &fill_width)) { return 0; }
+        w->height = 24;
+    } else if (kind == W_LABEL && parent < 0) {
+        if (!parse_dimension(p, tag, "width", 0, 0, 1024, 0,
+                &w->width, &fill_width) ||
+            !parse_dimension(p, tag, "height", 0, 16, 768, 0,
+                &w->height, &fill_height)) { return 0; }
+    } else if (width_required || height_required) {
+        if (!parse_dimension(p, tag, "width", width_required, 0, 1024,
+                parent >= 0, &w->width, &fill_width) ||
+            !parse_dimension(p, tag, "height", height_required, 0, 768,
+                parent >= 0, &w->height, &fill_height)) { return 0; }
     }
-    if (kind == W_RECT || button_widget_kind(kind) || kind == W_TEXT_FIELD || kind == W_LIST_BOX) {
-        if (!parse_integer(p, tag, "height", 0, 1, 1, 768, &w->height)) { return 0; }
-    }
-    if (!parse_integer(p, tag, "x", 0, 1, 0, 1024, &w->x) ||
-        !parse_integer(p, tag, "y", 0, 1, 0, 768, &w->y)) { return 0; }
-    if (kind == W_COMBO_BOX) { w->height = 24; }
+    if (!parse_integer(p, tag, "x", 0, parent < 0, 0, 1024, &w->x) ||
+        !parse_integer(p, tag, "y", 0, parent < 0, 0, 768, &w->y)) { return 0; }
     if (kind == W_RECT || kind == W_LABEL) {
         if (!parse_color(p, tag, "color", 1, 0, &w->color)) { return 0; }
     }
@@ -560,32 +664,288 @@ static int add_widget(Parser *p, Layout *layout, WidgetKind kind,
     if (kind == W_TEXT_FIELD) {
         if (!parse_integer(p, tag, "max", 80, 0, 2, 1024, &w->max)) { return 0; }
         if (strlen(w->text) >= (size_t)w->max) { fail(p, "TextField '%s' text does not fit max", w->id); return 0; }
-        if (w->width < 24 || w->height < 20) { fail(p, "TextField '%s' must be at least 24x20", w->id); return 0; }
-    }
-    if (kind == W_LIST_BOX && (w->width < 24 || w->height < 24)) {
-        fail(p, "ListBox '%s' must be at least 24x24", w->id); return 0;
-    }
-    if (kind == W_COMBO_BOX && w->width < 40) { fail(p, "ComboBox '%s' must be at least 40 pixels wide", w->id); return 0; }
-    if (kind == W_BUTTON && (w->width < 8 || w->height < 8)) { fail(p, "Button '%s' must be at least 8x8", w->id); return 0; }
-    if (kind == W_CHECKBOX || kind == W_RADIO_BUTTON) {
-        size_t label_length = strlen(w->text);
-        if (w->height < 20 || w->width < 30 || label_length > 256 ||
-            label_length > (size_t)(w->width - 30) / 8u) {
-            fail(p, "%s '%s' must be at least 30x20 and wide enough for its label",
-                kind == W_CHECKBOX ? "CheckBox" : "RadioButton", w->id);
-            return 0;
-        }
-    }
-    if (w->x > layout->width || w->y > layout->height ||
-        ((kind == W_RECT || button_widget_kind(kind) || kind == W_TEXT_FIELD || kind == W_LIST_BOX || kind == W_COMBO_BOX) &&
-         (w->width > layout->width - w->x || w->height > layout->height - w->y))) {
-        fail(p, "widget '%s' lies outside the Window bounds", kind == W_RECT ? "Rect" : w->id); return 0;
     }
     if (button_widget_kind(kind) || kind == W_TEXT_FIELD || kind == W_LIST_BOX || kind == W_COMBO_BOX) {
         if (layout->controls >= MAX_CONTROLS) { fail(p, "layout exceeds Merlin's %d-control limit", MAX_CONTROLS); return 0; }
         w->control_index = layout->controls++;
     }
+    node_index = add_layout_node(p, layout, NODE_WIDGET, parent,
+        layout->count, w->x, w->y, w->width, w->height, 0, 0,
+        fill_width, fill_height);
+    if (node_index < 0) { return 0; }
+    w->node_index = node_index;
     layout->count++;
+    return 1;
+}
+
+static int parse_layout_children(Parser *p, Layout *layout, int parent,
+    const char *closing_name, int depth);
+static int parse_function(Parser *p, Layout *layout, const Tag *tag);
+
+static int parse_container(Parser *p, Layout *layout, const Tag *tag,
+    int parent, int depth)
+{
+    static const char *const attrs[] = {
+        "x", "y", "width", "height", "spacing", "padding"
+    };
+    LayoutNodeKind kind;
+    int x, y, width, height, spacing, padding, node;
+    int fill_width = 0, fill_height = 0;
+    if (tag->self_closing) {
+        fail(p, "layout container <%s> must contain children", tag->name);
+        return 0;
+    }
+    if (depth >= MAX_LAYOUT_DEPTH) {
+        fail(p, "layout container nesting exceeds %d levels", MAX_LAYOUT_DEPTH);
+        return 0;
+    }
+    if (layout->container_count >= MAX_CONTAINERS) {
+        fail(p, "layout exceeds %d layout containers", MAX_CONTAINERS);
+        return 0;
+    }
+    if (parent >= 0 && (attribute(tag, "x") != NULL || attribute(tag, "y") != NULL)) {
+        fail(p, "nested layout containers are positioned by their parent; omit x and y");
+        return 0;
+    }
+    if (parent >= 0 && layout->nodes[parent].kind != NODE_VBOX &&
+        layout->nodes[parent].kind != NODE_HBOX) {
+        fail(p, "layout containers may only be nested in VBox or HBox");
+        return 0;
+    }
+    if (!attr_allowed(p, tag, attrs, sizeof(attrs) / sizeof(attrs[0]))) { return 0; }
+    if (!parse_integer(p, tag, "x", 0, parent < 0, 0, 1024, &x) ||
+        !parse_integer(p, tag, "y", 0, parent < 0, 0, 768, &y) ||
+        !parse_dimension(p, tag, "width", 1, 0, 1024, parent >= 0,
+            &width, &fill_width) ||
+        !parse_dimension(p, tag, "height", 1, 0, 768, parent >= 0,
+            &height, &fill_height) ||
+        !parse_integer(p, tag, "spacing", 0, 0, 0, 256, &spacing) ||
+        !parse_integer(p, tag, "padding", 0, 0, 0, 256, &padding)) { return 0; }
+    kind = !strcmp(tag->name, "VBox") ? NODE_VBOX : NODE_HBOX;
+    node = add_layout_node(p, layout, kind, parent, -1, x, y, width, height,
+        spacing, padding, fill_width, fill_height);
+    if (node < 0) { return 0; }
+    layout->container_count++;
+    return parse_layout_children(p, layout, node, tag->name, depth + 1);
+}
+
+static int parse_layout_children(Parser *p, Layout *layout, int parent,
+    const char *closing_name, int depth)
+{
+    for (;;) {
+        Tag tag;
+        skip_misc(p);
+        if (p->error[0]) { return 0; }
+        if (at_end(p)) {
+            fail(p, "missing </%s>", closing_name);
+            return 0;
+        }
+        if (starts_with(p, "</")) {
+            char close_name[NAME_CAP];
+            take(p); take(p);
+            if (!read_name(p, close_name, sizeof(close_name))) { return 0; }
+            skip_space(p);
+            if (take(p) != '>') { fail(p, "expected '>' after closing tag"); return 0; }
+            if (strcmp(close_name, closing_name)) {
+                fail(p, "expected </%s>, found </%s>", closing_name, close_name);
+                return 0;
+            }
+            return 1;
+        }
+        if (peek(p) != '<') {
+            if (!xml_space(peek(p))) {
+                fail(p, "text content is not allowed; put text in an attribute");
+                return 0;
+            }
+            take(p);
+            continue;
+        }
+        if (!parse_tag(p, &tag)) { return 0; }
+        if (!strcmp(tag.name, "function")) {
+            if (parent >= 0) {
+                fail(p, "XML action functions must be direct children of <Window>");
+                return 0;
+            }
+            if (!parse_function(p, layout, &tag)) { return 0; }
+        } else if (!strcmp(tag.name, "VBox") || !strcmp(tag.name, "HBox")) {
+            if (!parse_container(p, layout, &tag, parent, depth)) { return 0; }
+        } else {
+            WidgetKind kind;
+            if (!tag.self_closing) {
+                fail(p, "widget <%s> must be self-closing", tag.name);
+                return 0;
+            }
+            if (!strcmp(tag.name, "Rect")) kind = W_RECT;
+            else if (!strcmp(tag.name, "Label")) kind = W_LABEL;
+            else if (!strcmp(tag.name, "Button")) kind = W_BUTTON;
+            else if (!strcmp(tag.name, "CheckBox")) kind = W_CHECKBOX;
+            else if (!strcmp(tag.name, "RadioButton")) kind = W_RADIO_BUTTON;
+            else if (!strcmp(tag.name, "TextField")) kind = W_TEXT_FIELD;
+            else if (!strcmp(tag.name, "ListBox")) kind = W_LIST_BOX;
+            else if (!strcmp(tag.name, "ComboBox")) kind = W_COMBO_BOX;
+            else {
+                fail(p, "unsupported element <%s>", tag.name);
+                return 0;
+            }
+            if (!add_widget(p, layout, kind, &tag, parent)) { return 0; }
+        }
+    }
+}
+
+static int resolve_layout_node(Parser *p, Layout *layout, int index,
+    int depth)
+{
+    LayoutNode *container = &layout->nodes[index];
+    int vertical, child, count = 0, cursor, inner_width, inner_height;
+    int available_main, fixed_main = 0, fill_count = 0;
+    if (depth > MAX_LAYOUT_DEPTH) {
+        fail(p, "layout container nesting exceeds %d levels", MAX_LAYOUT_DEPTH);
+        return 0;
+    }
+    if (container->kind == NODE_WIDGET) { return 1; }
+    vertical = container->kind == NODE_VBOX;
+    inner_width = container->width - 2 * container->padding;
+    inner_height = container->height - 2 * container->padding;
+    if (inner_width <= 0 || inner_height <= 0) {
+        fail(p, "%s is too small for its padding", vertical ? "VBox" : "HBox");
+        return 0;
+    }
+    for (child = container->first_child; child >= 0;
+        child = layout->nodes[child].next_sibling) { count++; }
+    if (count == 0) {
+        fail(p, "%s must contain at least one widget or nested container",
+            vertical ? "VBox" : "HBox");
+        return 0;
+    }
+    available_main = vertical ? inner_height : inner_width;
+    for (child = container->first_child; child >= 0;
+        child = layout->nodes[child].next_sibling) {
+        const LayoutNode *item = &layout->nodes[child];
+        int fills_main = vertical ? item->fill_height : item->fill_width;
+        if (fills_main) fill_count++;
+        else fixed_main += vertical ? item->height : item->width;
+    }
+    fixed_main += (count - 1) * container->spacing;
+    if (fixed_main > available_main) {
+        fail(p, "%s fixed children and spacing exceed its main-axis size",
+            vertical ? "VBox" : "HBox");
+        return 0;
+    }
+    cursor = (vertical ? container->y : container->x) + container->padding;
+    for (child = container->first_child; child >= 0;
+        child = layout->nodes[child].next_sibling) {
+        LayoutNode *item = &layout->nodes[child];
+        int main_size, cross_size, cross_limit;
+        if (vertical) {
+            cross_limit = inner_width;
+            if (item->fill_width) item->width = cross_limit;
+            if (item->fill_height) {
+                int remaining = available_main - fixed_main;
+                item->height = remaining / fill_count;
+                if (remaining % fill_count != 0) {
+                    int fills_seen = 0, probe;
+                    for (probe = container->first_child; probe >= 0 && probe != child;
+                        probe = layout->nodes[probe].next_sibling) {
+                        if (layout->nodes[probe].fill_height) fills_seen++;
+                    }
+                    if (fills_seen < remaining % fill_count) item->height++;
+                }
+            }
+            cross_size = item->width;
+            main_size = item->height;
+            item->x = container->x + container->padding;
+            item->y = cursor;
+        } else {
+            cross_limit = inner_height;
+            if (item->fill_height) item->height = cross_limit;
+            if (item->fill_width) {
+                int remaining = available_main - fixed_main;
+                item->width = remaining / fill_count;
+                if (remaining % fill_count != 0) {
+                    int fills_seen = 0, probe;
+                    for (probe = container->first_child; probe >= 0 && probe != child;
+                        probe = layout->nodes[probe].next_sibling) {
+                        if (layout->nodes[probe].fill_width) fills_seen++;
+                    }
+                    if (fills_seen < remaining % fill_count) item->width++;
+                }
+            }
+            cross_size = item->height;
+            main_size = item->width;
+            item->x = cursor;
+            item->y = container->y + container->padding;
+        }
+        if (main_size <= 0 || cross_size <= 0 || cross_size > cross_limit) {
+            fail(p, "%s child does not fit the container's available size",
+                vertical ? "VBox" : "HBox");
+            return 0;
+        }
+        if (item->kind == NODE_WIDGET) {
+            Widget *widget = &layout->widgets[item->widget_index];
+            widget->x = item->x;
+            widget->y = item->y;
+            widget->width = item->width;
+            widget->height = item->height;
+        }
+        cursor += main_size;
+        if (item->next_sibling >= 0) cursor += container->spacing;
+        if (!resolve_layout_node(p, layout, child, depth + 1)) { return 0; }
+    }
+    return 1;
+}
+
+static int resolve_layout(Parser *p, Layout *layout)
+{
+    int index;
+    for (index = layout->root_first_child; index >= 0;
+        index = layout->nodes[index].next_sibling) {
+        LayoutNode *node = &layout->nodes[index];
+        if (node->x > layout->width || node->y > layout->height ||
+            node->width > layout->width - node->x ||
+            node->height > layout->height - node->y) {
+            fail(p, "layout element lies outside the Window bounds");
+            return 0;
+        }
+        if (node->kind != NODE_WIDGET &&
+            !resolve_layout_node(p, layout, index, 1)) { return 0; }
+    }
+    for (index = 0; index < layout->count; index++) {
+        Widget *w = &layout->widgets[index];
+        if (w->x < 0 || w->y < 0 || w->x > layout->width || w->y > layout->height) {
+            fail(p, "widget '%s' lies outside the Window bounds", w->id[0] ? w->id : "Rect");
+            return 0;
+        }
+        if (w->kind == W_TEXT_FIELD && (w->width < 24 || w->height < 20)) {
+            fail(p, "TextField '%s' must be at least 24x20", w->id); return 0;
+        }
+        if (w->kind == W_LIST_BOX && (w->width < 24 || w->height < 24)) {
+            fail(p, "ListBox '%s' must be at least 24x24", w->id); return 0;
+        }
+        if (w->kind == W_COMBO_BOX && w->width < 40) {
+            fail(p, "ComboBox '%s' must be at least 40 pixels wide", w->id); return 0;
+        }
+        if (w->kind == W_BUTTON && (w->width < 8 || w->height < 8)) {
+            fail(p, "Button '%s' must be at least 8x8", w->id); return 0;
+        }
+        if ((w->kind == W_CHECKBOX || w->kind == W_RADIO_BUTTON) &&
+            (w->height < 20 || w->width < 30 || strlen(w->text) > 256 ||
+             strlen(w->text) > (size_t)(w->width - 30) / 8u)) {
+            fail(p, "%s '%s' must be at least 30x20 and wide enough for its label",
+                w->kind == W_CHECKBOX ? "CheckBox" : "RadioButton", w->id);
+            return 0;
+        }
+        if ((w->kind == W_RECT || button_widget_kind(w->kind) ||
+             w->kind == W_TEXT_FIELD || w->kind == W_LIST_BOX ||
+             w->kind == W_COMBO_BOX ||
+             (w->kind == W_LABEL && layout->nodes[w->node_index].parent >= 0)) &&
+            (w->width <= 0 || w->height <= 0 ||
+             w->width > layout->width - w->x ||
+             w->height > layout->height - w->y)) {
+            fail(p, "widget '%s' lies outside the Window bounds",
+                w->id[0] ? w->id : "Rect");
+            return 0;
+        }
+    }
     return 1;
 }
 
@@ -996,44 +1356,15 @@ static int parse_layout(Parser *p, Layout *layout)
     if (!parse_integer(p, &tag, "width", 0, 1, 64, 1024, &layout->width) ||
         !parse_integer(p, &tag, "height", 0, 1, 48, 768, &layout->height) ||
         !parse_color(p, &tag, "bg", 0, 0xc0c0c0u, &layout->bg)) { return 0; }
-    while (!at_end(p) && !p->error[0]) {
-        skip_misc(p);
-        if (p->error[0]) { return 0; }
-        if (starts_with(p, "</")) {
-            take(p); take(p);
-            { char close_name[NAME_CAP];
-              if (!read_name(p, close_name, sizeof(close_name))) { return 0; }
-              skip_space(p);
-              if (take(p) != '>') { fail(p, "expected '>' after closing tag"); return 0; }
-              if (strcmp(close_name, "Window")) { fail(p, "unexpected closing tag </%s>", close_name); return 0; }
-            }
-            closed = 1; break;
-        }
-        if (peek(p) != '<') {
-            if (!xml_space(peek(p))) { fail(p, "text content is not allowed; put text in an attribute"); return 0; }
-            take(p); continue;
-        }
-        if (!parse_tag(p, &tag)) { return 0; }
-        if (!strcmp(tag.name, "function")) {
-            if (!parse_function(p, layout, &tag)) { return 0; }
-            continue;
-        }
-        if (!tag.self_closing) { fail(p, "widget <%s> must be self-closing", tag.name); return 0; }
-        if (!strcmp(tag.name, "Rect")) { if (!add_widget(p, layout, W_RECT, &tag)) return 0; }
-        else if (!strcmp(tag.name, "Label")) { if (!add_widget(p, layout, W_LABEL, &tag)) return 0; }
-        else if (!strcmp(tag.name, "Button")) { if (!add_widget(p, layout, W_BUTTON, &tag)) return 0; }
-        else if (!strcmp(tag.name, "CheckBox")) { if (!add_widget(p, layout, W_CHECKBOX, &tag)) return 0; }
-        else if (!strcmp(tag.name, "RadioButton")) { if (!add_widget(p, layout, W_RADIO_BUTTON, &tag)) return 0; }
-        else if (!strcmp(tag.name, "TextField")) { if (!add_widget(p, layout, W_TEXT_FIELD, &tag)) return 0; }
-        else if (!strcmp(tag.name, "ListBox")) { if (!add_widget(p, layout, W_LIST_BOX, &tag)) return 0; }
-        else if (!strcmp(tag.name, "ComboBox")) { if (!add_widget(p, layout, W_COMBO_BOX, &tag)) return 0; }
-        else { fail(p, "unsupported element <%s>", tag.name); return 0; }
-    }
-    if (!closed && !p->error[0]) { fail(p, "missing </Window>"); }
+    layout->root_first_child = -1;
+    layout->root_last_child = -1;
+    if (!parse_layout_children(p, layout, -1, "Window", 0)) { return 0; }
+    closed = 1;
     if (p->error[0]) { return 0; }
     skip_misc(p);
     if (p->error[0]) { return 0; }
     if (!at_end(p)) { fail(p, "content after </Window>"); return 0; }
+    if (!closed || !resolve_layout(p, layout)) { return 0; }
     return validate_actions(p, layout);
 }
 
