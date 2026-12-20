@@ -4,6 +4,8 @@
 import "tasking"
 import "graphics"
 
+g_ota_recovery_mode: bool = false
+
 func shell_pget_repository_init() -> void {
     if (fs_find("/etc/pget.conf")) { return }
     if (g_fs_io_error) { return }
@@ -20,19 +22,33 @@ func shell_init() -> void {
         vga_print_dec(g_fs_disk_sectors)
         vga_print(" sectors available\n")
         shell_pget_repository_init()
+        if (not fs_find("/system/ota")) {
+            if (fs_mkdir("/system/ota")) {
+                vga_print("[ok] OTA staging directory ready at /system/ota\n")
+            }
+        }
+        ota_state: int = ota_boot_get_state()
+        if (ota_state >= 0 and (ota_state & 1) != 0) {
+            g_ota_recovery_mode = true
+            vga_print("[ok] OTA recovery boot requested\n")
+        }
     } else {
         vga_set_color(0x0E)
         vga_print("[!!] no usable primary-master ATA disk detected\n")
         vga_set_color(0x0F)
     }
     if (g_graphics_ready) { graphics_load_settings() }
-    if (not task_create_shell()) {
+    if (g_ota_recovery_mode) {
+        vga_set_color(0x0F)
+        vga_print("Starting the recovery updater...\n")
+    } elif (not task_create_shell()) {
         vga_set_color(0x0C)
         vga_print("[!!] could not create the shell process\n")
         __cli()
         while (true) { __hlt() }
+    } else {
+        vga_print("[ok] shell process pid 1 is READY\n")
     }
-    vga_print("[ok] shell process pid 1 is READY\n")
 }
 
 func shell_mem() -> void {

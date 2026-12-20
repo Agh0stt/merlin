@@ -51,7 +51,8 @@ def format_image(path: Path, sectors: int) -> None:
         magic, version, total, table_sectors, data_start = values[:5]
         stored_bitmap_start, stored_bitmap_sectors = values[7:9]
         if (magic == FS_MAGIC and version == FS_VERSION and total == sectors
-                and table_sectors == TABLE_SECTORS and data_start == DATA_START
+                and TABLE_SECTORS <= table_sectors <= 32
+                and data_start == table_sectors + 1
                 and stored_bitmap_start == bitmap_start
                 and stored_bitmap_sectors == bitmap_sectors):
             print(f"MerlinFS already present in {path}; preserving it")

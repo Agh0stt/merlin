@@ -56,6 +56,8 @@ g_ata_status: int = 0
 g_fs_mounted: bool = false
 g_fs_io_error: bool = false
 g_fs_disk_sectors: int = 0
+g_fs_partition_start: int = 0
+g_fs_partition_sectors: int = 0
 g_fs_total_sectors: int = 0
 g_fs_file_count: int = 0
 g_fs_next_data_sector: int = 0
@@ -69,6 +71,14 @@ g_fs_found_slot: int = 0
 g_fs_found_is_dir: bool = false
 g_fs_current_dir: int = 0
 
+func fs_disk_read_sector(sector: int, buffer: int) -> void {
+    ata_read_sector(g_fs_partition_start + sector, buffer)
+}
+
+func fs_disk_write_sector(sector: int, buffer: int) -> void {
+    ata_write_sector(g_fs_partition_start + sector, buffer)
+}
+
 func fs_init() -> bool {
     # Freestanding Falcon drops global initializers; set format constants
     # before any filesystem operation can use them.
@@ -81,6 +91,8 @@ func fs_init() -> bool {
     g_fs_table_buf = kmalloc(512)
     g_fs_identify_buf = kmalloc(512)
     g_fs_disk_sectors = 0
+    g_fs_partition_start = 0
+    g_fs_partition_sectors = 0
     g_fs_mounted = false
     g_fs_io_error = false
     g_fs_bitmap_start = 0
@@ -112,6 +124,37 @@ func fs_init() -> bool {
         return false
     }
     g_fs_disk_sectors = sectors
+    g_fs_partition_sectors = sectors
+
+    # Preserve the legacy whole-disk MerlinFS layout while allowing an
+    # additive partitioned disk: partition type 0xDA contains MerlinFS.
+    # The first FAT partition is reserved for the GRUB-readable OTA kernels.
+    ata_read_sector(0, g_fs_sector_buf)
+    if (g_ata_status == 0) { return false }
+    if (__peek(g_fs_sector_buf) != FS_MAGIC) {
+        if (__peekb(g_fs_sector_buf + 510) != 0x55 or
+            __peekb(g_fs_sector_buf + 511) != 0xAA) { return false }
+        found_partition: bool = false
+        part_index: int = 0
+        while (part_index < 4) {
+            part_entry: int = g_fs_sector_buf + 446 + part_index * 16
+            part_type: int = __peekb(part_entry + 4)
+            if (part_type == 0xDA) {
+                part_start: int = __peek(part_entry + 8)
+                part_size: int = __peek(part_entry + 12)
+                if (part_start <= 0 or part_size <= FS_DATA_START or
+                    part_start > sectors or part_size > sectors - part_start) {
+                    return false
+                }
+                g_fs_partition_start = part_start
+                g_fs_partition_sectors = part_size
+                found_partition = true
+                break
+            }
+            part_index += 1
+        }
+        if (not found_partition) { return false }
+    }
     return true
 }
 
@@ -130,7 +173,7 @@ func fs_save_superblock() -> bool {
     __poke(g_fs_sector_buf + 24, g_fs_next_data_sector)
     __poke(g_fs_sector_buf + 28, g_fs_bitmap_start)
     __poke(g_fs_sector_buf + 32, g_fs_bitmap_sector_count)
-    ata_write_sector(0, g_fs_sector_buf)
+    fs_disk_write_sector(0, g_fs_sector_buf)
     return g_ata_status == 1
 }
 
@@ -171,7 +214,7 @@ func fs_bitmap_initialize() -> bool {
             __pokeb(g_fs_sector_buf + byte_idx, value | mask)
             local_tail += 1
         }
-        ata_write_sector(g_fs_bitmap_start + map_idx, g_fs_sector_buf)
+        fs_disk_write_sector(g_fs_bitmap_start + map_idx, g_fs_sector_buf)
         if (g_ata_status == 0) {
             g_fs_io_error = true
             return false
@@ -196,13 +239,13 @@ func fs_bitmap_change_range(start: int, count: int, used: bool) -> bool {
         map_idx: int = current / 4096
         if (map_idx != cached_idx) {
             if (loaded) {
-                ata_write_sector(g_fs_bitmap_start + cached_idx, g_fs_sector_buf)
+                fs_disk_write_sector(g_fs_bitmap_start + cached_idx, g_fs_sector_buf)
                 if (g_ata_status == 0) {
                     g_fs_io_error = true
                     return false
                 }
             }
-            ata_read_sector(g_fs_bitmap_start + map_idx, g_fs_sector_buf)
+            fs_disk_read_sector(g_fs_bitmap_start + map_idx, g_fs_sector_buf)
             if (g_ata_status == 0) {
                 g_fs_io_error = true
                 return false
@@ -223,7 +266,7 @@ func fs_bitmap_change_range(start: int, count: int, used: bool) -> bool {
         current += 1
     }
     if (loaded) {
-        ata_write_sector(g_fs_bitmap_start + cached_idx, g_fs_sector_buf)
+        fs_disk_write_sector(g_fs_bitmap_start + cached_idx, g_fs_sector_buf)
         if (g_ata_status == 0) {
             g_fs_io_error = true
             return false
@@ -244,7 +287,7 @@ func fs_bitmap_range_matches(start: int, count: int, expected_used: bool) -> boo
     while (current < end) {
         map_idx: int = current / 4096
         if (map_idx != cached_idx) {
-            ata_read_sector(g_fs_bitmap_start + map_idx, g_fs_sector_buf)
+            fs_disk_read_sector(g_fs_bitmap_start + map_idx, g_fs_sector_buf)
             if (g_ata_status == 0) {
                 g_fs_io_error = true
                 return false
@@ -275,7 +318,7 @@ func fs_bitmap_find_free_range(start: int, end: int, count: int) -> int {
     while (current < end) {
         map_idx: int = current / 4096
         if (map_idx != cached_idx) {
-            ata_read_sector(g_fs_bitmap_start + map_idx, g_fs_sector_buf)
+            fs_disk_read_sector(g_fs_bitmap_start + map_idx, g_fs_sector_buf)
             if (g_ata_status == 0) {
                 g_fs_io_error = true
                 return -1
@@ -339,7 +382,7 @@ func fs_bitmap_validate_legacy_entries() -> bool {
         table_sector: int = 1 + slot / 8
         offset: int = (slot % 8) * 64
         if (offset == 0) {
-            ata_read_sector(table_sector, g_fs_table_buf)
+            fs_disk_read_sector(table_sector, g_fs_table_buf)
             if (g_ata_status == 0) {
                 g_fs_io_error = true
                 return false
@@ -385,7 +428,7 @@ func fs_bitmap_mark_legacy_entries() -> bool {
         table_sector: int = 1 + slot / 8
         offset: int = (slot % 8) * 64
         if (offset == 0) {
-            ata_read_sector(table_sector, g_fs_table_buf)
+            fs_disk_read_sector(table_sector, g_fs_table_buf)
             if (g_ata_status == 0) {
                 g_fs_io_error = true
                 return false
@@ -418,7 +461,7 @@ func fs_bitmap_validate_current() -> bool {
         table_sector: int = 1 + slot / 8
         offset: int = (slot % 8) * 64
         if (offset == 0) {
-            ata_read_sector(table_sector, g_fs_table_buf)
+            fs_disk_read_sector(table_sector, g_fs_table_buf)
             if (g_ata_status == 0) {
                 g_fs_io_error = true
                 return false
@@ -487,12 +530,12 @@ func fs_bitmap_mount_or_migrate() -> bool {
 
 func fs_format() -> bool {
     g_fs_io_error = false
-    if (g_fs_disk_sectors <= FS_DATA_START) {
+    if (g_fs_partition_sectors <= FS_DATA_START) {
         return false
     }
 
     g_fs_mounted = false
-    g_fs_total_sectors = g_fs_disk_sectors
+    g_fs_total_sectors = g_fs_partition_sectors
     g_fs_bitmap_sector_count = fs_bitmap_sectors_for(g_fs_total_sectors)
     g_fs_bitmap_start = g_fs_total_sectors - g_fs_bitmap_sector_count
     if (g_fs_bitmap_start <= FS_DATA_START) {
@@ -506,7 +549,7 @@ func fs_format() -> bool {
         __pokeb(g_fs_sector_buf + i, 0)
         i += 1
     }
-    ata_write_sector(0, g_fs_sector_buf)
+    fs_disk_write_sector(0, g_fs_sector_buf)
     if (g_ata_status == 0) {
         g_fs_io_error = true
         return false
@@ -519,7 +562,7 @@ func fs_format() -> bool {
     }
     s: int = 0
     while (s < FS_TABLE_SECTORS) {
-        ata_write_sector(1 + s, g_fs_table_buf)
+        fs_disk_write_sector(1 + s, g_fs_table_buf)
         if (g_ata_status == 0) {
             g_fs_io_error = true
             return false
@@ -543,10 +586,10 @@ func fs_format() -> bool {
 
 func fs_mount() -> bool {
     g_fs_io_error = false
-    if (g_fs_disk_sectors <= FS_DATA_START) {
+    if (g_fs_partition_sectors <= FS_DATA_START) {
         return false
     }
-    ata_read_sector(0, g_fs_sector_buf)
+    fs_disk_read_sector(0, g_fs_sector_buf)
     if (g_ata_status == 0) {
         g_fs_io_error = true
         return false
@@ -558,14 +601,23 @@ func fs_mount() -> bool {
     if (__peek(g_fs_sector_buf + 4) != 1) {
         return false
     }
-    if (__peek(g_fs_sector_buf + 12) != FS_TABLE_SECTORS or __peek(g_fs_sector_buf + 16) != FS_DATA_START) {
+    table_sectors: int = __peek(g_fs_sector_buf + 12)
+    data_start: int = __peek(g_fs_sector_buf + 16)
+    if (table_sectors < 8 or table_sectors > 32 or data_start != table_sectors + 1) {
         return false
     }
+
+    # MerlinFS v1 originally used eight table sectors. Keep that layout
+    # compatible, while allowing larger, compacted volumes for systems that
+    # need more than 64 paths (for example, the separate OTA image).
+    FS_TABLE_SECTORS = table_sectors
+    FS_DATA_START = data_start
+    FS_MAX_FILES = table_sectors * 8
 
     total: int = __peek(g_fs_sector_buf + 8)
     files: int = __peek(g_fs_sector_buf + 20)
     next_sector: int = __peek(g_fs_sector_buf + 24)
-    if (total < FS_DATA_START + FS_TABLE_SECTORS or total > g_fs_disk_sectors) {
+    if (total < FS_DATA_START + FS_TABLE_SECTORS or total > g_fs_partition_sectors) {
         return false
     }
     if (files < 0 or files > FS_MAX_FILES) {
@@ -613,7 +665,8 @@ func fs_is_system_directory(path: int) -> bool {
     if (fs_string_equals(path, "/bin") or fs_string_equals(path, "/ld") or
         fs_string_equals(path, "/boot") or fs_string_equals(path, "/home") or
         fs_string_equals(path, "/etc") or fs_string_equals(path, "/lib") or
-        fs_string_equals(path, "/include")) {
+        fs_string_equals(path, "/include") or
+        fs_string_equals(path, "/system")) {
         return true
     }
     return false
@@ -811,7 +864,7 @@ func fs_find(name: int) -> bool {
         table_sector: int = 1 + slot / 8
         offset: int = (slot % 8) * 64
         if (offset == 0) {
-            ata_read_sector(table_sector, g_fs_table_buf)
+            fs_disk_read_sector(table_sector, g_fs_table_buf)
             if (g_ata_status == 0) {
                 g_fs_io_error = true
                 return false
@@ -921,7 +974,7 @@ func fs_create_entry(name: int, size_bytes: int, is_directory: bool) -> bool {
         table_sector: int = 1 + slot / 8
         offset: int = (slot % 8) * 64
         if (offset == 0) {
-            ata_read_sector(table_sector, g_fs_table_buf)
+            fs_disk_read_sector(table_sector, g_fs_table_buf)
             if (g_ata_status == 0) {
                 g_fs_io_error = true
                 return false
@@ -952,7 +1005,7 @@ func fs_create_entry(name: int, size_bytes: int, is_directory: bool) -> bool {
         }
         s: int = 0
         while (s < sectors_needed) {
-            ata_write_sector(start_sector + s, g_fs_sector_buf)
+            fs_disk_write_sector(start_sector + s, g_fs_sector_buf)
             if (g_ata_status == 0) {
                 g_fs_io_error = true
                 fs_bitmap_change_range(start_sector, sectors_needed, false)
@@ -964,7 +1017,7 @@ func fs_create_entry(name: int, size_bytes: int, is_directory: bool) -> bool {
     }
 
     table_sector: int = 1 + found_slot / 8
-    ata_read_sector(table_sector, g_fs_table_buf)
+    fs_disk_read_sector(table_sector, g_fs_table_buf)
     if (g_ata_status == 0) {
         g_fs_io_error = true
         if (not is_directory) {
@@ -995,7 +1048,7 @@ func fs_create_entry(name: int, size_bytes: int, is_directory: bool) -> bool {
         __poke(entry_addr + 48, 1)
     }
 
-    ata_write_sector(table_sector, g_fs_table_buf)
+    fs_disk_write_sector(table_sector, g_fs_table_buf)
     if (g_ata_status == 0) {
         g_fs_io_error = true
         return false
@@ -1078,7 +1131,7 @@ func fs_write(name: int, buf: int, size_bytes: int) -> bool {
             }
             i += 1
         }
-        ata_write_sector(target_start_sector + s, g_fs_sector_buf)
+        fs_disk_write_sector(target_start_sector + s, g_fs_sector_buf)
         if (g_ata_status == 0) {
             g_fs_io_error = true
             if (reserved_count > 0) {
@@ -1090,7 +1143,7 @@ func fs_write(name: int, buf: int, size_bytes: int) -> bool {
     }
 
     table_sector: int = 1 + g_fs_found_slot / 8
-    ata_read_sector(table_sector, g_fs_table_buf)
+    fs_disk_read_sector(table_sector, g_fs_table_buf)
     if (g_ata_status == 0) {
         g_fs_io_error = true
         if (reserved_count > 0) {
@@ -1102,7 +1155,7 @@ func fs_write(name: int, buf: int, size_bytes: int) -> bool {
     __poke(entry_addr + 32, target_start_sector)
     __poke(entry_addr + 36, size_bytes)
     __poke(entry_addr + 44, alloc_sectors)
-    ata_write_sector(table_sector, g_fs_table_buf)
+    fs_disk_write_sector(table_sector, g_fs_table_buf)
     if (g_ata_status == 0) {
         g_fs_io_error = true
         return false
@@ -1146,7 +1199,7 @@ func fs_read(name: int, buf: int, max_size: int) -> int {
     sectors: int = (n + 511) / 512
     s: int = 0
     while (s < sectors) {
-        ata_read_sector(g_fs_found_start_sector + s, g_fs_sector_buf)
+        fs_disk_read_sector(g_fs_found_start_sector + s, g_fs_sector_buf)
         if (g_ata_status == 0) {
             g_fs_io_error = true
             return -1
@@ -1181,7 +1234,7 @@ func fs_read_range(name: int, buf: int, offset: int, count: int) -> int {
     while (copied < length) {
         sector_index: int = position / 512
         sector_offset: int = position % 512
-        ata_read_sector(g_fs_found_start_sector + sector_index, g_fs_sector_buf)
+        fs_disk_read_sector(g_fs_found_start_sector + sector_index, g_fs_sector_buf)
         if (g_ata_status == 0) {
             g_fs_io_error = true
             return -1
@@ -1249,13 +1302,13 @@ func fs_write_range(name: int, buf: int, offset: int, count: int) -> int {
         old_data_sectors: int = (old_size + 511) / 512
         s: int = 0
         while (s < old_data_sectors) {
-            ata_read_sector(old_start + s, g_fs_sector_buf)
+            fs_disk_read_sector(old_start + s, g_fs_sector_buf)
             if (g_ata_status == 0) {
                 g_fs_io_error = true
                 fs_bitmap_change_range(reserved_start, reserved_count, false)
                 return -1
             }
-            ata_write_sector(target_start + s, g_fs_sector_buf)
+            fs_disk_write_sector(target_start + s, g_fs_sector_buf)
             if (g_ata_status == 0) {
                 g_fs_io_error = true
                 fs_bitmap_change_range(reserved_start, reserved_count, false)
@@ -1275,7 +1328,7 @@ func fs_write_range(name: int, buf: int, offset: int, count: int) -> int {
     while (sector_index <= last_sector) {
         sector_byte: int = 0
         if (sector_index < old_content_sectors) {
-            ata_read_sector(target_start + sector_index, g_fs_sector_buf)
+            fs_disk_read_sector(target_start + sector_index, g_fs_sector_buf)
             if (g_ata_status == 0) {
                 g_fs_io_error = true
                 if (reserved_count > 0) {
@@ -1301,7 +1354,7 @@ func fs_write_range(name: int, buf: int, offset: int, count: int) -> int {
             }
             sector_byte += 1
         }
-        ata_write_sector(target_start + sector_index, g_fs_sector_buf)
+        fs_disk_write_sector(target_start + sector_index, g_fs_sector_buf)
         if (g_ata_status == 0) {
             g_fs_io_error = true
             if (reserved_count > 0) {
@@ -1314,7 +1367,7 @@ func fs_write_range(name: int, buf: int, offset: int, count: int) -> int {
 
     if (new_size != old_size or relocated) {
         table_sector: int = 1 + g_fs_found_slot / 8
-        ata_read_sector(table_sector, g_fs_table_buf)
+        fs_disk_read_sector(table_sector, g_fs_table_buf)
         if (g_ata_status == 0) {
             g_fs_io_error = true
             if (reserved_count > 0) {
@@ -1326,7 +1379,7 @@ func fs_write_range(name: int, buf: int, offset: int, count: int) -> int {
         __poke(entry + 32, target_start)
         __poke(entry + 36, new_size)
         __poke(entry + 44, required)
-        ata_write_sector(table_sector, g_fs_table_buf)
+        fs_disk_write_sector(table_sector, g_fs_table_buf)
         if (g_ata_status == 0) {
             g_fs_io_error = true
             if (reserved_count > 0) {
@@ -1448,7 +1501,7 @@ func fs_list_entries(path: int, output: int, capacity: int) -> int {
         table_sector: int = 1 + slot / 8
         offset: int = (slot % 8) * 64
         if (offset == 0) {
-            ata_read_sector(table_sector, g_fs_table_buf)
+            fs_disk_read_sector(table_sector, g_fs_table_buf)
             if (g_ata_status == 0) {
                 g_fs_io_error = true
                 return -1
@@ -1507,7 +1560,7 @@ func fs_directory_empty(path: int) -> bool {
         table_sector: int = 1 + slot / 8
         offset: int = (slot % 8) * 64
         if (offset == 0) {
-            ata_read_sector(table_sector, g_fs_table_buf)
+            fs_disk_read_sector(table_sector, g_fs_table_buf)
             if (g_ata_status == 0) {
                 g_fs_io_error = true
                 return false
@@ -1560,7 +1613,7 @@ func fs_remove(path: int, remove_directory: bool) -> bool {
     removed_start: int = g_fs_found_start_sector
     removed_alloc: int = g_fs_found_alloc_sectors
     table_sector: int = 1 + entry_slot / 8
-    ata_read_sector(table_sector, g_fs_table_buf)
+    fs_disk_read_sector(table_sector, g_fs_table_buf)
     if (g_ata_status == 0) {
         g_fs_io_error = true
         return false
@@ -1571,7 +1624,7 @@ func fs_remove(path: int, remove_directory: bool) -> bool {
         __pokeb(entry_addr + i, 0)
         i += 1
     }
-    ata_write_sector(table_sector, g_fs_table_buf)
+    fs_disk_write_sector(table_sector, g_fs_table_buf)
     if (g_ata_status == 0) {
         g_fs_io_error = true
         return false
@@ -1720,14 +1773,14 @@ func fs_copy_file(source: int, destination: int) -> bool {
     sectors: int = (source_size + 511) / 512
     s: int = 0
     while (s < sectors) {
-        ata_read_sector(source_start + s, g_fs_sector_buf)
+        fs_disk_read_sector(source_start + s, g_fs_sector_buf)
         if (g_ata_status == 0) {
             g_fs_io_error = true
             fs_copy_discard_partial(target)
             kfree(target)
             return false
         }
-        ata_write_sector(target_start + s, g_fs_sector_buf)
+        fs_disk_write_sector(target_start + s, g_fs_sector_buf)
         if (g_ata_status == 0) {
             g_fs_io_error = true
             fs_copy_discard_partial(target)
@@ -1807,7 +1860,7 @@ func fs_move_file(source: int, destination: int) -> int {
         stored_len = target_len - 1
     }
     table_sector: int = 1 + source_slot / 8
-    ata_read_sector(table_sector, g_fs_table_buf)
+    fs_disk_read_sector(table_sector, g_fs_table_buf)
     if (g_ata_status == 0) {
         g_fs_io_error = true
         kfree(target)
@@ -1824,7 +1877,7 @@ func fs_move_file(source: int, destination: int) -> int {
         __pokeb(entry_addr + i, __peekb(stored_name + i))
         i += 1
     }
-    ata_write_sector(table_sector, g_fs_table_buf)
+    fs_disk_write_sector(table_sector, g_fs_table_buf)
     kfree(target)
     if (g_ata_status == 0) {
         g_fs_io_error = true
@@ -1864,7 +1917,7 @@ func fs_list(path: int) -> void {
         table_sector: int = 1 + slot / 8
         offset: int = (slot % 8) * 64
         if (offset == 0) {
-            ata_read_sector(table_sector, g_fs_table_buf)
+            fs_disk_read_sector(table_sector, g_fs_table_buf)
             if (g_ata_status == 0) {
                 vga_set_color(0x0E)
                 vga_print("disk read failed while listing files\n")
@@ -1909,7 +1962,7 @@ func fs_disk_stats(stats: int) -> bool {
         table_sector: int = 1 + slot / 8
         offset: int = (slot % 8) * 64
         if (offset == 0) {
-            ata_read_sector(table_sector, g_fs_table_buf)
+            fs_disk_read_sector(table_sector, g_fs_table_buf)
             if (g_ata_status == 0) {
                 g_fs_io_error = true
                 return false
@@ -1953,7 +2006,7 @@ func fs_usage_bytes(path: int) -> int {
         table_sector: int = 1 + slot / 8
         offset: int = (slot % 8) * 64
         if (offset == 0) {
-            ata_read_sector(table_sector, g_fs_table_buf)
+            fs_disk_read_sector(table_sector, g_fs_table_buf)
             if (g_ata_status == 0) {
                 g_fs_io_error = true
                 return -1

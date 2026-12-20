@@ -16,6 +16,7 @@ import "pmm"
 import "vmm"
 import "graphics"
 import "fs"
+import "ota_boot"
 import "pci"
 import "net"
 import "syscall"
@@ -34,7 +35,8 @@ extern func tss_init() -> void
 extern func idt_set_syscall_gate() -> void
 extern func paging_init() -> void
 
-func main(mb_magic: int, mb_info: int) -> void {
+func kernel_boot(mb_magic: int, mb_info: int, recovery_mode: bool) -> void {
+    g_ota_recovery_mode = recovery_mode
     kheap_init()
     serial_init()
     vga_clear()
@@ -222,7 +224,13 @@ func main(mb_magic: int, mb_info: int) -> void {
         while (true) { __hlt() }
     }
 
-    if (graphics_init(mb_magic, mb_info)) {
+    if (g_ota_recovery_mode) {
+        vga_clear()
+        vga_set_color(0x0E)
+        vga_print("MerlinOS Recovery Kernel\n")
+        vga_set_color(0x0F)
+        vga_print("[ok] VGA text recovery mode active\n")
+    } elif (graphics_init(mb_magic, mb_info)) {
         vga_clear()
         vga_set_color(0x0A)
         vga_print("[ok] 1024x768 MerlinOS graphical desktop ready\n")
@@ -297,8 +305,16 @@ func main(mb_magic: int, mb_info: int) -> void {
     task_start_scheduler()
     while (true) {
         syscall_desktop_service()
-        graphics_service()
+        if (not g_ota_recovery_mode) { graphics_service() }
         task_schedule()
         task_idle_halt()
     }
+}
+
+func main(mb_magic: int, mb_info: int) -> void {
+    kernel_boot(mb_magic, mb_info, false)
+}
+
+func recovery_main(mb_magic: int, mb_info: int) -> void {
+    kernel_boot(mb_magic, mb_info, true)
 }

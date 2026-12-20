@@ -1,0 +1,404 @@
+# ota_boot.fl - small, bounded FAT16 access for the OTA boot volume.
+#
+# The legacy raw MerlinFS disk stays supported.  The optional OTA image has a
+# FAT16 partition for GRUB-visible kernel slots and a type-0xDA MerlinFS
+# partition.  The boot files are preallocated by the image builder; this code
+# only updates their contents and never allocates or changes FAT chains.
+
+import "fs"
+import "kmalloc"
+import "kstd"
+
+extern func ata_read_sector(lba: int, buffer: int) -> void
+extern func ata_write_sector(lba: int, buffer: int) -> void
+
+const OTA_BOOT_SLOT_CAPACITY: int = 4194304
+const OTA_BOOT_CONFIG_SLOT: int = 3
+
+g_ota_boot_initialized: bool = false
+g_ota_boot_valid: bool = false
+g_ota_boot_start: int = 0
+g_ota_boot_length: int = 0
+g_ota_boot_fat_start: int = 0
+g_ota_boot_fat_sectors: int = 0
+g_ota_boot_root_start: int = 0
+g_ota_boot_root_sectors: int = 0
+g_ota_boot_root_entries: int = 0
+g_ota_boot_data_start: int = 0
+g_ota_boot_sectors_per_cluster: int = 0
+g_ota_boot_cluster_bytes: int = 0
+g_ota_boot_sector_buffer: int = 0
+g_ota_boot_found_cluster: int = 0
+g_ota_boot_found_size: int = 0
+
+func ota_boot_u16(buffer: int, offset: int) -> int {
+    return __peekb(buffer + offset) | (__peekb(buffer + offset + 1) << 8)
+}
+
+func ota_boot_name_matches(entry: int, slot: int) -> bool {
+    if (slot == 0) {
+        return __peek(entry) == 0x4E52454B and
+            __peek(entry + 4) == 0x20414C45 and
+            __peekb(entry + 8) == 69 and __peekb(entry + 9) == 76 and
+            __peekb(entry + 10) == 70
+    }
+    if (slot == 1) {
+        return __peek(entry) == 0x4E52454B and
+            __peek(entry + 4) == 0x20424C45 and
+            __peekb(entry + 8) == 69 and __peekb(entry + 9) == 76 and
+            __peekb(entry + 10) == 70
+    }
+    if (slot == 2) {
+        return __peek(entry) == 0x4F434552 and
+            __peek(entry + 4) == 0x59524556 and
+            __peekb(entry + 8) == 69 and __peekb(entry + 9) == 76 and
+            __peekb(entry + 10) == 70
+    }
+    if (slot == OTA_BOOT_CONFIG_SLOT) {
+        return __peek(entry) == 0x544F4F42 and
+            __peek(entry + 4) == 0x20474643 and
+            __peekb(entry + 8) == 84 and __peekb(entry + 9) == 88 and
+            __peekb(entry + 10) == 84
+    }
+    return false
+}
+
+func ota_boot_init() -> bool {
+    if (g_ota_boot_initialized) { return g_ota_boot_valid }
+    g_ota_boot_initialized = true
+    g_ota_boot_valid = false
+    if (g_fs_disk_sectors <= 0) { return false }
+    g_ota_boot_sector_buffer = kmalloc(512)
+    if (g_ota_boot_sector_buffer == 0) { return false }
+
+    ata_read_sector(0, g_ota_boot_sector_buffer)
+    if (g_ata_status == 0 or __peekb(g_ota_boot_sector_buffer + 510) != 0x55 or
+        __peekb(g_ota_boot_sector_buffer + 511) != 0xAA) { return false }
+
+    part_index: int = 0
+    while (part_index < 4) {
+        entry: int = g_ota_boot_sector_buffer + 446 + part_index * 16
+        part_type: int = __peekb(entry + 4)
+        if (part_type == 0x06 or part_type == 0x0E) {
+            part_start: int = __peek(entry + 8)
+            part_length: int = __peek(entry + 12)
+            if (part_start <= 0 or part_length <= 0 or part_start > g_fs_disk_sectors or
+                part_length > g_fs_disk_sectors - part_start) { return false }
+            g_ota_boot_start = part_start
+            g_ota_boot_length = part_length
+            break
+        }
+        part_index += 1
+    }
+    if (g_ota_boot_start == 0 or g_ota_boot_length == 0) { return false }
+
+    ata_read_sector(g_ota_boot_start, g_ota_boot_sector_buffer)
+    if (g_ata_status == 0 or __peekb(g_ota_boot_sector_buffer + 510) != 0x55 or
+        __peekb(g_ota_boot_sector_buffer + 511) != 0xAA) { return false }
+    bytes_per_sector: int = ota_boot_u16(g_ota_boot_sector_buffer, 11)
+    sectors_per_cluster: int = __peekb(g_ota_boot_sector_buffer + 13)
+    reserved_sectors: int = ota_boot_u16(g_ota_boot_sector_buffer, 14)
+    fat_count: int = __peekb(g_ota_boot_sector_buffer + 16)
+    root_entries: int = ota_boot_u16(g_ota_boot_sector_buffer, 17)
+    total16: int = ota_boot_u16(g_ota_boot_sector_buffer, 19)
+    sectors_per_fat: int = ota_boot_u16(g_ota_boot_sector_buffer, 22)
+    total32: int = __peek(g_ota_boot_sector_buffer + 32)
+    volume_sectors: int = total16
+    if (volume_sectors == 0) { volume_sectors = total32 }
+    if (bytes_per_sector != 512 or sectors_per_cluster < 1 or
+        sectors_per_cluster > 64 or reserved_sectors < 1 or
+        (fat_count != 1 and fat_count != 2) or root_entries < 16 or
+        sectors_per_fat < 1 or volume_sectors <= 0 or
+        volume_sectors > g_ota_boot_length) { return false }
+    root_sectors: int = (root_entries * 32 + 511) / 512
+    g_ota_boot_fat_start = g_ota_boot_start + reserved_sectors
+    g_ota_boot_fat_sectors = sectors_per_fat
+    g_ota_boot_root_start = g_ota_boot_fat_start + fat_count * sectors_per_fat
+    g_ota_boot_root_sectors = root_sectors
+    g_ota_boot_root_entries = root_entries
+    g_ota_boot_data_start = g_ota_boot_root_start + root_sectors
+    g_ota_boot_sectors_per_cluster = sectors_per_cluster
+    g_ota_boot_cluster_bytes = sectors_per_cluster * 512
+    if (g_ota_boot_data_start >= g_ota_boot_start + volume_sectors) { return false }
+    g_ota_boot_valid = true
+    return true
+}
+
+func ota_boot_find_file(slot: int) -> bool {
+    if (not ota_boot_init() or slot < 0 or slot > OTA_BOOT_CONFIG_SLOT) { return false }
+    root_sector: int = 0
+    while (root_sector < g_ota_boot_root_sectors) {
+        ata_read_sector(g_ota_boot_root_start + root_sector,
+            g_ota_boot_sector_buffer)
+        if (g_ata_status == 0) { return false }
+        entry_index: int = 0
+        while (entry_index < 16) {
+            entry: int = g_ota_boot_sector_buffer + entry_index * 32
+            first: int = __peekb(entry)
+            if (first == 0) { return false }
+            if (first != 0xE5 and __peekb(entry + 11) != 0x0F and
+                (__peekb(entry + 11) & 0x18) == 0 and
+                ota_boot_name_matches(entry, slot)) {
+                cluster: int = ota_boot_u16(entry, 26)
+                size: int = __peek(entry + 28)
+                if (cluster < 2 or size <= 0) { return false }
+                if (slot <= 2 and size != OTA_BOOT_SLOT_CAPACITY) { return false }
+                if (slot == OTA_BOOT_CONFIG_SLOT and size != 512) { return false }
+                g_ota_boot_found_cluster = cluster
+                g_ota_boot_found_size = size
+                return true
+            }
+            entry_index += 1
+        }
+        root_sector += 1
+    }
+    return false
+}
+
+func ota_boot_next_cluster(cluster: int) -> int {
+    if (cluster < 2) { return -1 }
+    fat_byte: int = cluster * 2
+    fat_sector: int = fat_byte / 512
+    fat_offset: int = fat_byte % 512
+    if (fat_sector >= g_ota_boot_fat_sectors) { return -1 }
+    ata_read_sector(g_ota_boot_fat_start + fat_sector, g_ota_boot_sector_buffer)
+    if (g_ata_status == 0) { return -1 }
+    next: int = ota_boot_u16(g_ota_boot_sector_buffer, fat_offset)
+    if (next < 2 or next >= 0xFFF8) { return -1 }
+    return next
+}
+
+func ota_boot_transfer(slot: int, offset: int, buffer: int,
+    length: int, write: bool) -> int {
+    if (buffer == 0 or offset < 0 or length < 0 or
+        not ota_boot_find_file(slot)) { return -1 }
+    if (offset > g_ota_boot_found_size or
+        length > g_ota_boot_found_size - offset) { return -1 }
+    if (length == 0) { return 0 }
+
+    sector_buffer: int = kmalloc(512)
+    if (sector_buffer == 0) { return -1 }
+    done: int = 0
+    while (done < length) {
+        file_offset: int = offset + done
+        cluster_index: int = file_offset / g_ota_boot_cluster_bytes
+        cluster: int = g_ota_boot_found_cluster
+        step: int = 0
+        while (step < cluster_index) {
+            cluster = ota_boot_next_cluster(cluster)
+            if (cluster < 2) {
+                kfree(sector_buffer)
+                return -1
+            }
+            step += 1
+        }
+        sector_in_cluster: int = (file_offset % g_ota_boot_cluster_bytes) / 512
+        byte_in_sector: int = file_offset % 512
+        lba: int = g_ota_boot_data_start +
+            (cluster - 2) * g_ota_boot_sectors_per_cluster + sector_in_cluster
+        amount: int = 512 - byte_in_sector
+        if (amount > length - done) { amount = length - done }
+        if (not write or byte_in_sector != 0 or amount != 512) {
+            ata_read_sector(lba, sector_buffer)
+            if (g_ata_status == 0) {
+                kfree(sector_buffer)
+                return -1
+            }
+        } else {
+            clear_index: int = 0
+            while (clear_index < 512) {
+                __pokeb(sector_buffer + clear_index, 0)
+                clear_index += 1
+            }
+        }
+        copy_index: int = 0
+        while (copy_index < amount) {
+            if (write) {
+                __pokeb(sector_buffer + byte_in_sector + copy_index,
+                    __peekb(buffer + done + copy_index))
+            } else {
+                __pokeb(buffer + done + copy_index,
+                    __peekb(sector_buffer + byte_in_sector + copy_index))
+            }
+            copy_index += 1
+        }
+        if (write) {
+            ata_write_sector(lba, sector_buffer)
+            if (g_ata_status == 0) {
+                kfree(sector_buffer)
+                return -1
+            }
+        }
+        done += amount
+    }
+    kfree(sector_buffer)
+    return done
+}
+
+func ota_boot_text_find(buffer: int, length: int, text: int) -> int {
+    text_length: int = kstrlen(text)
+    if (text_length <= 0 or text_length > length) { return -1 }
+    start: int = 0
+    while (start <= length - text_length) {
+        match: bool = true
+        index: int = 0
+        while (index < text_length) {
+            if (__peekb(buffer + start + index) != __peekb(text + index)) {
+                match = false
+                break
+            }
+            index += 1
+        }
+        if (match) { return start }
+        start += 1
+    }
+    return -1
+}
+
+func ota_boot_text_contains(buffer: int, length: int, text: int) -> bool {
+    return ota_boot_text_find(buffer, length, text) >= 0
+}
+
+func ota_boot_get_state() -> int {
+    if (not ota_boot_find_file(OTA_BOOT_CONFIG_SLOT)) { return -1 }
+    buffer: int = kmalloc(512)
+    if (buffer == 0) { return -1 }
+    if (ota_boot_transfer(OTA_BOOT_CONFIG_SLOT, 0, buffer, 512, false) != 512) {
+        kfree(buffer)
+        return -1
+    }
+    recovery: int = 0
+    active: int = 0
+    kernel_size: int = 0
+    if (ota_boot_text_contains(buffer, 512, "set merlin_recovery=1")) {
+        recovery = 1
+    } elif (not ota_boot_text_contains(buffer, 512, "set merlin_recovery=0")) {
+        kfree(buffer)
+        return -1
+    }
+    if (ota_boot_text_contains(buffer, 512, "set merlin_active=B")) {
+        active = 1
+    } elif (not ota_boot_text_contains(buffer, 512, "set merlin_active=A")) {
+        kfree(buffer)
+        return -1
+    }
+    marker_length: int = kstrlen("set merlin_kernel_size=")
+    scan: int = ota_boot_text_find(buffer, 512,
+        "set merlin_kernel_size=")
+    found_size: bool = false
+    if (scan >= 0) {
+        pos: int = scan + marker_length
+        while (pos < 512) {
+            digit: int = __peekb(buffer + pos)
+            if (digit < 48 or digit > 57) { break }
+            if (kernel_size > 419430) {
+                kfree(buffer)
+                return -1
+            }
+            kernel_size = kernel_size * 10 + digit - 48
+            pos += 1
+        }
+        found_size = kernel_size > 0 and kernel_size <= OTA_BOOT_SLOT_CAPACITY
+    }
+    kfree(buffer)
+    if (not found_size) { return -1 }
+    return kernel_size * 4 + active * 2 + recovery
+}
+
+func ota_boot_append_text(buffer: int, offset: int, text: int) -> int {
+    i: int = 0
+    while (__peekb(text + i) != 0 and offset + i < 512) {
+        __pokeb(buffer + offset + i, __peekb(text + i))
+        i += 1
+    }
+    return offset + i
+}
+
+func ota_boot_append_decimal(buffer: int, offset: int, value: int) -> int {
+    digits: int = kmalloc(16)
+    if (digits == 0 or value < 0) {
+        if (digits != 0) { kfree(digits) }
+        return -1
+    }
+    count: int = 0
+    if (value == 0) {
+        __pokeb(digits, 48)
+        count = 1
+    }
+    while (value > 0 and count < 15) {
+        __pokeb(digits + count, 48 + value % 10)
+        value = value / 10
+        count += 1
+    }
+    i: int = 0
+    while (i < count and offset + i < 512) {
+        __pokeb(buffer + offset + i, __peekb(digits + count - i - 1))
+        i += 1
+    }
+    kfree(digits)
+    return offset + i
+}
+
+func ota_boot_set_state(recovery: int, active: int, kernel_size: int) -> int {
+    if ((recovery != 0 and recovery != 1) or (active != 0 and active != 1) or
+        kernel_size <= 0 or kernel_size > OTA_BOOT_SLOT_CAPACITY or
+        not ota_boot_find_file(OTA_BOOT_CONFIG_SLOT)) { return -1 }
+    buffer: int = kmalloc(512)
+    if (buffer == 0) { return -1 }
+    i: int = 0
+    while (i < 512) {
+        __pokeb(buffer + i, 10)
+        i += 1
+    }
+    pos: int = 0
+    pos = ota_boot_append_text(buffer, pos, "set merlin_recovery=")
+    if (pos < 0 or pos >= 512) {
+        kfree(buffer)
+        return -1
+    }
+    __pokeb(buffer + pos, 48 + recovery)
+    pos += 1
+    __pokeb(buffer + pos, 10)
+    pos += 1
+    pos = ota_boot_append_text(buffer, pos, "set merlin_active=")
+    if (pos < 0 or pos >= 512) {
+        kfree(buffer)
+        return -1
+    }
+    if (active == 0) {
+        __pokeb(buffer + pos, 65)
+    } else {
+        __pokeb(buffer + pos, 66)
+    }
+    pos += 1
+    __pokeb(buffer + pos, 10)
+    pos += 1
+    pos = ota_boot_append_text(buffer, pos, "set merlin_kernel_size=")
+    if (pos < 0 or pos >= 512) {
+        kfree(buffer)
+        return -1
+    }
+    pos = ota_boot_append_decimal(buffer, pos, kernel_size)
+    if (pos < 0 or pos >= 512) {
+        kfree(buffer)
+        return -1
+    }
+    result: int = ota_boot_transfer(OTA_BOOT_CONFIG_SLOT, 0, buffer, 512, true)
+    kfree(buffer)
+    if (result != 512) { return -1 }
+    return 0
+}
+
+func ota_boot_kernel_read(slot: int, offset: int, buffer: int, length: int) -> int {
+    if (slot < 0 or slot > 2 or offset < 0 or length < 0 or length > 16384) {
+        return -1
+    }
+    return ota_boot_transfer(slot, offset, buffer, length, false)
+}
+
+func ota_boot_kernel_write(slot: int, offset: int, buffer: int, length: int) -> int {
+    if (slot < 0 or slot > 2 or offset < 0 or length < 0 or length > 16384) {
+        return -1
+    }
+    return ota_boot_transfer(slot, offset, buffer, length, true)
+}

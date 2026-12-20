@@ -2,6 +2,11 @@
 #define MERLIN_H
 
 int merlin_write(const char *bytes, unsigned int length);
+/* VGA text-console controls for recovery and early-boot applications.
+   Attributes use the classic VGA high-nibble background / low-nibble text. */
+int merlin_console_set_color(unsigned int attribute);
+int merlin_console_set_cursor(unsigned int row, unsigned int column);
+void merlin_console_clear(void);
 int getchar(void);
 int putchar(int ch);
 int puts(const char *text);
@@ -428,6 +433,18 @@ int merlin_fd_read(int fd, void *buffer, unsigned int count);
 int merlin_fd_write(int fd, const void *buffer, unsigned int count);
 int merlin_fd_seek(int fd, int offset, int whence);
 int merlin_fd_stat(int fd, merlin_fd_info *info);
+
+/* OTA boot-volume controls. Boot state packs kernel_size * 4 + active_slot * 2
+ * + recovery_pending; active_slot is 0 (A) or 1 (B). Slot transfers are
+ * bounded to 16 KiB per call and target A=0, B=1, recovery=2. */
+int merlin_ota_boot_state(void);
+int merlin_ota_boot_set_state(int recovery_pending, int active_slot,
+    unsigned int kernel_size);
+int merlin_ota_boot_read(int slot, unsigned int offset, void *buffer,
+    unsigned int length);
+int merlin_ota_boot_write(int slot, unsigned int offset,
+    const void *buffer, unsigned int length);
+int merlin_reboot(void);
 
 /* Process info returns 1 for a live slot, 0 for an empty slot, negative on error. */
 int merlin_process_info(int slot, merlin_process_snapshot *snapshot);

@@ -355,6 +355,48 @@ int merlin_write(const char *bytes, unsigned int length)
     return result;
 }
 
+int merlin_console_set_color(unsigned int attribute)
+{
+    int result;
+    if (attribute > 255u) {
+        return -1;
+    }
+    __asm__ volatile (
+        "int $0x80"
+        : "=a" (result)
+        : "0" (54), "b" ((int)attribute)
+        : "memory"
+    );
+    return result;
+}
+
+int merlin_console_set_cursor(unsigned int row, unsigned int column)
+{
+    int result;
+    if (row >= 25u || column >= 80u) {
+        return -1;
+    }
+    __asm__ volatile (
+        "int $0x80"
+        : "=a" (result)
+        : "0" (55), "b" ((int)row), "c" ((int)column)
+        : "memory"
+    );
+    return result;
+}
+
+void merlin_console_clear(void)
+{
+    int result;
+    __asm__ volatile (
+        "int $0x80"
+        : "=a" (result)
+        : "0" (5)
+        : "memory"
+    );
+    (void)result;
+}
+
 static int merlin_read_line(merlin_line_buffer *buffer, unsigned int capacity)
 {
     int result;
@@ -1171,6 +1213,82 @@ int merlin_fd_stat(int fd, merlin_fd_info *info)
 {
     if (info == 0) { return -1; }
     return merlin_syscall4(49, fd, (int)info, 0, 0);
+}
+
+typedef struct merlin_ota_request {
+    unsigned int size;
+    unsigned int operation;
+    int slot;
+    unsigned int offset;
+    void *buffer;
+    unsigned int length;
+    int recovery_pending;
+    int active_slot;
+    unsigned int kernel_size;
+} merlin_ota_request;
+
+static int merlin_ota_call(merlin_ota_request *request)
+{
+    return merlin_syscall4(53, (int)request, 0, 0, 0);
+}
+
+int merlin_ota_boot_state(void)
+{
+    merlin_ota_request request;
+    memset(&request, 0, sizeof(request));
+    request.size = sizeof(request);
+    request.operation = 1;
+    return merlin_ota_call(&request);
+}
+
+int merlin_ota_boot_set_state(int recovery_pending, int active_slot,
+    unsigned int kernel_size)
+{
+    merlin_ota_request request;
+    if ((recovery_pending != 0 && recovery_pending != 1) ||
+        (active_slot != 0 && active_slot != 1) || kernel_size == 0) {
+        return -1;
+    }
+    memset(&request, 0, sizeof(request));
+    request.size = sizeof(request);
+    request.operation = 2;
+    request.recovery_pending = recovery_pending;
+    request.active_slot = active_slot;
+    request.kernel_size = kernel_size;
+    return merlin_ota_call(&request);
+}
+
+static int merlin_ota_slot_transfer(unsigned int operation, int slot,
+    unsigned int offset, void *buffer, unsigned int length)
+{
+    merlin_ota_request request;
+    if (slot < 0 || slot > 2 || buffer == 0 || length == 0 ||
+        length > 16384u) { return -1; }
+    memset(&request, 0, sizeof(request));
+    request.size = sizeof(request);
+    request.operation = operation;
+    request.slot = slot;
+    request.offset = offset;
+    request.buffer = buffer;
+    request.length = length;
+    return merlin_ota_call(&request);
+}
+
+int merlin_ota_boot_read(int slot, unsigned int offset, void *buffer,
+    unsigned int length)
+{
+    return merlin_ota_slot_transfer(3, slot, offset, buffer, length);
+}
+
+int merlin_ota_boot_write(int slot, unsigned int offset,
+    const void *buffer, unsigned int length)
+{
+    return merlin_ota_slot_transfer(4, slot, offset, (void *)buffer, length);
+}
+
+int merlin_reboot(void)
+{
+    return merlin_syscall4(13, 0, 0, 0, 0);
 }
 
 int merlin_fs_list(const char *path, merlin_file_entry *entries,

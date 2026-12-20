@@ -17,6 +17,7 @@ import "net"
 import "shell"
 import "rtc"
 import "syscall_fd"
+import "ota_boot"
 
 extern func merlin_poweroff() -> void
 
@@ -24,6 +25,7 @@ g_user_shell_blob_addr: int = 0
 g_user_shell_blob_size: int = 0
 g_trash_service_pid: int = -1
 g_trash_service_last_tick: int = -100
+g_ota_recovery_service_started: bool = false
 func syscall_user_range_valid(ptr: int, len: int, write_access: bool) -> bool {
     if (task_current_pd() <= 0) { return false }
     return vmm_user_range_valid(task_current_pd(), ptr, len, write_access)
@@ -1084,6 +1086,13 @@ func syscall_spawn_program_mode(program: int, argument: int, parent_pid: int,
 }
 
 func syscall_desktop_service() -> void {
+    if (g_ota_recovery_mode) {
+        if (not g_ota_recovery_service_started and fs_ensure_mounted()) {
+            g_ota_recovery_service_started = true
+            syscall_desktop_spawn("ota-recovery.xf", 0, 1)
+        }
+        return
+    }
     power_action: int = graphics_take_power_action()
     if (power_action == 1) {
         merlin_poweroff()
@@ -1506,6 +1515,55 @@ func syscall_network_tcp_stream(user_request: int) -> int {
     return result
 }
 
+# Additive OTA boot-volume API. The request record layout matches
+# merlin_ota_request in programs/merlin.h (nine 32-bit words).
+func syscall_ota_boot_request(user_request: int) -> int {
+    const REQUEST_BYTES: int = 36
+    if (not syscall_user_range_valid(user_request, REQUEST_BYTES, false)) {
+        return -1
+    }
+    request: int = kmalloc(REQUEST_BYTES)
+    if (request == 0) { return -1 }
+    if (not syscall_copy_from_user(request, user_request, REQUEST_BYTES) or
+        __peek(request) != REQUEST_BYTES) {
+        kfree(request)
+        return -1
+    }
+    operation: int = __peek(request + 4)
+    result: int = -1
+    if (operation == 1) {
+        result = ota_boot_get_state()
+    } elif (operation == 2) {
+        result = ota_boot_set_state(__peek(request + 24),
+            __peek(request + 28), __peek(request + 32))
+    } elif (operation == 3 or operation == 4) {
+        slot: int = __peek(request + 8)
+        offset: int = __peek(request + 12)
+        user_buffer: int = __peek(request + 16)
+        length: int = __peek(request + 20)
+        write_to_user: bool = operation == 3
+        if (length > 0 and length <= 16384 and
+            syscall_user_range_valid(user_buffer, length, write_to_user)) {
+            buffer: int = kmalloc(length)
+            if (buffer != 0) {
+                if (operation == 4 and
+                    syscall_copy_from_user(buffer, user_buffer, length)) {
+                    result = ota_boot_kernel_write(slot, offset, buffer, length)
+                } elif (operation == 3) {
+                    result = ota_boot_kernel_read(slot, offset, buffer, length)
+                    if (result > 0 and
+                        not syscall_copy_to_user(user_buffer, buffer, result)) {
+                        result = -1
+                    }
+                }
+                kfree(buffer)
+            }
+        }
+    }
+    kfree(request)
+    return result
+}
+
 # GUI request layout is shared with programs/merlin.h. Copy the full record to
 # kernel memory first; text payloads are separately range-checked and copied.
 func syscall_gui_request(user_request: int) -> int {
@@ -1723,6 +1781,10 @@ func syscall_dispatch(num: int, arg1: int, arg2: int, arg3: int, arg4: int, fram
     const SYS_NET_TCP_EXCHANGE: int = 51
     # Persistent TCP streams are used by TLS and leave all earlier IDs intact.
     const SYS_NET_TCP_STREAM: int = 52
+    const SYS_OTA_BOOT: int = 53
+    # Text console attribute is additive; syscall IDs 1..53 stay stable.
+    const SYS_CONSOLE_COLOR: int = 54
+    const SYS_CONSOLE_CURSOR: int = 55
 
     if (num == SYS_EXIT) {
         net_tcp_stream_abort_owner(task_current_pid())
@@ -1766,6 +1828,16 @@ func syscall_dispatch(num: int, arg1: int, arg2: int, arg3: int, arg4: int, fram
     } elif (num == SYS_CLEAR) {
         vga_clear()
         result = 0
+    } elif (num == SYS_CONSOLE_COLOR) {
+        if (arg1 >= 0 and arg1 <= 255) {
+            vga_set_color(arg1)
+            result = 0
+        }
+    } elif (num == SYS_CONSOLE_CURSOR) {
+        if (arg1 >= 0 and arg1 < 25 and arg2 >= 0 and arg2 < 80) {
+            vga_set_cursor(arg1, arg2)
+            result = 0
+        }
     } elif (num == SYS_FS_LIST) {
         result = syscall_filesystem_list(arg1, arg2)
     } elif (num == SYS_FS_FORMAT) {
@@ -1889,6 +1961,9 @@ func syscall_dispatch(num: int, arg1: int, arg2: int, arg3: int, arg4: int, fram
         result = syscall_fd_stat(arg1, arg2)
     } elif (num == SYS_FD_OPEN_CSTR) {
         result = syscall_fd_open(arg1, arg2, arg3)
+    } elif (num == SYS_OTA_BOOT) {
+        syscall_fs_enter()
+        result = syscall_ota_boot_request(arg1)
     }
     task_syscall_exit()
     return result

@@ -8,9 +8,6 @@ from pathlib import Path
 SECTOR_SIZE = 512
 FS_MAGIC = 0x4D4C4653
 FS_VERSION = 1
-TABLE_SECTORS = 8
-DATA_START = 9
-MAX_FILES = 64
 ENTRY_SIZE = 64
 
 
@@ -55,19 +52,21 @@ def main() -> None:
             fail("disk image is truncated")
         magic, version, total, table_sectors, data_start, file_count, _ = \
             struct.unpack_from("<7I", header)
+        max_files = table_sectors * 8
         if (magic != FS_MAGIC or version != FS_VERSION
-                or table_sectors != TABLE_SECTORS or data_start != DATA_START
+                or table_sectors < 4 or table_sectors > 32
+                or data_start != table_sectors + 1
                 or total * SECTOR_SIZE != args.disk.stat().st_size
-                or file_count > MAX_FILES):
+                or file_count > max_files):
             fail("disk image does not contain a valid MerlinFS volume")
 
-        table = bytearray(image.read(TABLE_SECTORS * SECTOR_SIZE))
-        if len(table) != TABLE_SECTORS * SECTOR_SIZE:
+        table = bytearray(image.read(table_sectors * SECTOR_SIZE))
+        if len(table) != table_sectors * SECTOR_SIZE:
             fail("MerlinFS file table is truncated")
 
         old_slot = -1
         new_slot = -1
-        for slot in range(MAX_FILES):
+        for slot in range(max_files):
             offset = slot * ENTRY_SIZE
             entry = table[offset:offset + ENTRY_SIZE]
             used = struct.unpack_from("<I", entry, 40)[0]

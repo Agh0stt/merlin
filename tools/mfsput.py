@@ -9,9 +9,7 @@ from pathlib import Path
 
 SECTOR = 512
 FS_MAGIC = 0x4D4C4653
-TABLE_SECTORS = 8
 DATA_START = 9
-MAX_FILES = 64
 XF_HEADER = struct.Struct("<4sIIIIII")
 XF_HEADER_V2 = struct.Struct("<4sIIIIIIII")
 XF_IMPORT = struct.Struct("<32s32sI")
@@ -71,6 +69,7 @@ def bitmap_find_range(bitmap: bytearray, hint: int, data_end: int, count: int) -
 
 
 def main() -> None:
+    global DATA_START
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--replace", action="store_true", help="replace a matching filename")
     parser.add_argument("--name", help="stored MerlinFS path (for example /bin/hello.xf)")
@@ -147,22 +146,25 @@ def main() -> None:
             fail("source has an invalid MerlinOS MDL1 library header")
 
     disk = disk_path.read_bytes()
-    if len(disk) < SECTOR * (DATA_START + TABLE_SECTORS) or len(disk) % SECTOR:
+    if len(disk) < SECTOR * 9 or len(disk) % SECTOR:
         fail("disk image size is invalid")
     superblock = bytearray(disk[:SECTOR])
     magic, version, total, table_sectors, data_start, file_count, next_sector = struct.unpack_from(
         "<7I", superblock
     )
     total_image_sectors = len(disk) // SECTOR
+    max_files = table_sectors * 8
+    DATA_START = data_start
     if magic != FS_MAGIC or version != 1:
         fail("no MerlinFS found; format the disk in MerlinOS first")
     if (
-        table_sectors != TABLE_SECTORS
-        or data_start != DATA_START
-        or total < DATA_START + TABLE_SECTORS
+        table_sectors < 4
+        or table_sectors > 32
+        or data_start != table_sectors + 1
+        or total < data_start + table_sectors
         or total > total_image_sectors
-        or file_count > MAX_FILES
-        or next_sector < DATA_START
+        or file_count > max_files
+        or next_sector < data_start
         or next_sector > total
     ):
         fail("MerlinFS superblock values are invalid")
@@ -189,16 +191,16 @@ def main() -> None:
         for reserved in (*range(DATA_START), *range(bitmap_start, total)):
             if not bitmap_used(bitmap, reserved):
                 fail("MerlinFS bitmap does not reserve its metadata sectors")
-    if bitmap_start <= DATA_START or next_sector > bitmap_start:
+    if bitmap_start <= data_start or next_sector > bitmap_start:
         fail("MerlinFS has no safe data space before its bitmap")
 
-    table = bytearray(disk[SECTOR : SECTOR * (1 + TABLE_SECTORS)])
+    table = bytearray(disk[SECTOR : SECTOR * (1 + table_sectors)])
     free_slot = -1
     existing_slot = -1
     existing_start = 0
     existing_size = 0
     existing_allocated = 0
-    for slot in range(MAX_FILES):
+    for slot in range(max_files):
         off = slot * 64
         entry = table[off : off + 64]
         used = struct.unpack_from("<I", entry, 40)[0]
@@ -231,7 +233,7 @@ def main() -> None:
         if existing_name == name:
             existing_allocated = allocated
         if (
-            start < DATA_START
+            start < data_start
             or allocated < required
             or start >= bitmap_start
             or allocated > bitmap_start - start

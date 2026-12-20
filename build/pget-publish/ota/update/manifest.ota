@@ -1,0 +1,7 @@
+MERLIN-OTA/1
+version=0.1.3
+kernel-version=0.1.3
+build=quiet-progress
+package=merlin_ota_v0.1.3_build_quiet-progress.xz
+size=504580
+sha256=95fcd117954754078981aa5b3f09e755d0616006d583911f04d0b3b86204a472

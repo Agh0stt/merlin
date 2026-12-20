@@ -36,6 +36,13 @@ func vga_set_color(attr: int) -> void {
     g_vga_attr = attr
 }
 
+func vga_set_cursor(row: int, column: int) -> void {
+    if (row >= 0 and row < 25 and column >= 0 and column < 80) {
+        g_vga_row = row
+        g_vga_col = column
+    }
+}
+
 func vga_clear() -> void {
     if (g_graphics_console_active) {
         graphics_console_clear(0x0F)

@@ -15,12 +15,16 @@ AR         = ar
 CFLAGS     = -m32 -march=i386 -ffreestanding -fno-pic -fno-pie -fno-stack-protector -fno-builtin -fno-asynchronous-unwind-tables -fno-unwind-tables -mpreferred-stack-boundary=2 -mincoming-stack-boundary=2 -O0 -Wall -Wextra
 DISK_IMAGE ?= merlinos.img
 DISK_SECTORS ?= 131072
+OTA_BASE_IMAGE ?= build/merlinos-ota-mfs.img
+OTA_VERSION ?= 0.1.1
+OTA_BUILD ?= local
+OTA_RELEASE_DIR ?= build/pget-publish/ota/update
 MBEDTLS_BUILD_DIR = build/mbedtls-i386-cmake-v420
 MBEDTLS_LINK_ROOT = /tmp/merlin-mbedtls-$(shell printf '%s' "$(CURDIR)" | sha256sum | cut -c1-12)
 TLS_CPPFLAGS = -Iprograms -Iprograms/src/mbedtls -Ithird_party/mbedtls/include -Ithird_party/mbedtls/tf-psa-crypto/include -Ithird_party/mbedtls/tf-psa-crypto/drivers/builtin/include -DMBEDTLS_CONFIG_FILE=\"merlin_config.h\" -DTF_PSA_CRYPTO_CONFIG_FILE=\"merlin_crypto_config.h\"
 LIBGCC32 = $(shell $(CC) -m32 -print-libgcc-file-name)
 
-.PHONY: all all-iso build iso run run-direct run-headless smoke clean falconc disk resize-disk install-all-apps install-hello install-hello-c install-fd-demo install-hello-dl install-hello-auto replace-hello-auto install-hello-falcon replace-hello-falcon install-libhello install-libc replace-libc install-test-programs install-gui-demo install-desktop-apps install-system-apps install-appmanager install-wizard-demo programs/objects programs/libraries
+.PHONY: all all-iso all-ota build-ota-image run-ota ota-package build iso run run-direct run-headless smoke clean falconc disk resize-disk install-all-apps install-all-apps-mfs install-hello install-hello-c install-fd-demo install-hello-dl install-hello-auto replace-hello-auto install-hello-falcon replace-hello-falcon install-libhello install-libc replace-libc install-test-programs install-gui-demo install-desktop-apps install-system-apps install-appmanager install-wizard-demo programs/objects programs/libraries
 
 QEMU_NET = -netdev user,id=net0 -device rtl8139,netdev=net0
 
@@ -28,14 +32,34 @@ ALL_BUILD_TARGETS = kestrel.elf programs/hello.xf programs/hello_c.xf programs/e
 ALL_BUILD_TARGETS += tools/xml2code
 ALL_BUILD_TARGETS += programs/xml2code_demo.xf
 ALL_BUILD_TARGETS += programs/pget.xf programs/curl.xf
+ALL_BUILD_TARGETS += programs/sysupdate.xf programs/ota-recovery.xf
+ALL_BUILD_TARGETS += programs/xz_crc32.obj programs/xz_dec_lzma2.obj programs/xz_dec_stream.obj
 
 build: $(ALL_BUILD_TARGETS)
 
-# One-shot command: rebuild outputs, refresh the boot ISO, and update the disk image.
-all: build iso install-all-apps
+# The normal MerlinOS image is OTA-capable. `make all` refreshes its filesystems,
+# both kernel slots, the VGA recovery kernel, and the boot ISO.
+all: iso
 
-# Keep the previous explicit target as an alias for the full build.
+# Keep explicit full-build aliases for compatibility.
 all-iso: all
+all-ota: all
+
+build-ota-image: build kestrel-recovery.elf
+	mkdir -p build/ota-iso/boot/grub
+	@if [ -f "$(DISK_IMAGE)" ]; then \
+		bytes=$$(wc -c < "$(DISK_IMAGE)"); \
+		if [ "$$bytes" -eq $$(( $(DISK_SECTORS) * 512 )) ]; then \
+			python3 tools/mfsformat.py --sectors "$(DISK_SECTORS)" "$(DISK_IMAGE)"; \
+		fi; \
+		python3 tools/ota_image.py clone "$(DISK_IMAGE)" "$(OTA_BASE_IMAGE)"; \
+	else \
+		python3 tools/mfsformat.py --sectors "$(DISK_SECTORS)" "$(OTA_BASE_IMAGE)"; \
+	fi
+	$(MAKE) DISK_IMAGE="$(OTA_BASE_IMAGE)" install-all-apps-mfs
+	python3 tools/ota_image.py build --mfs "$(OTA_BASE_IMAGE)" --kernel kestrel.elf --recovery-kernel kestrel-recovery.elf --output "$(DISK_IMAGE)"
+
+run-ota: run
 
 .PHONY: xml2code
 xml2code: tools/xml2code
@@ -295,7 +319,7 @@ programs/installer_demo.xins: programs/installer_demo.elf tools/mkxf.py
 programs/libmerlin.lib: programs/libc.obj programs/cstd.obj programs/stdio.obj programs/scanf.obj programs/dialogs.obj programs/controls.obj programs/http.obj
 	$(AR) rcs programs/libmerlin.lib programs/libc.obj programs/cstd.obj programs/stdio.obj programs/scanf.obj programs/dialogs.obj programs/controls.obj programs/http.obj
 
-programs/runtime.ar: programs/crt0.obj programs/argv_crt0.obj programs/crtbegin.obj programs/crtend.obj programs/hello_c.obj programs/ecc_main.obj programs/ecc_xfpack.obj programs/fd_demo.obj programs/gui_demo.obj programs/appmanager.obj programs/wizard.obj programs/installer_demo.obj programs/fileman.obj programs/notepad.obj programs/processes.obj programs/imageview.obj programs/calculator.obj programs/network.obj programs/sysinfo.obj programs/settings.obj programs/trash.obj programs/trash_api.obj programs/lodepng.obj programs/hello_dl.obj programs/hello_auto.obj programs/import_stubs.obj programs/libc.obj programs/cstd.obj programs/stdio.obj programs/scanf.obj programs/dialogs.obj programs/controls.obj programs/http.obj programs/pget_app.obj programs/pget_sha256.obj programs/curl_app.obj programs/dynhello.obj programs/spin.obj programs/counter.obj programs/nullderef.obj programs/badop.obj programs/stress.obj programs/execprobe.obj
+programs/runtime.ar: programs/crt0.obj programs/argv_crt0.obj programs/crtbegin.obj programs/crtend.obj programs/hello_c.obj programs/ecc_main.obj programs/ecc_xfpack.obj programs/fd_demo.obj programs/gui_demo.obj programs/appmanager.obj programs/wizard.obj programs/installer_demo.obj programs/fileman.obj programs/notepad.obj programs/processes.obj programs/imageview.obj programs/calculator.obj programs/network.obj programs/sysinfo.obj programs/settings.obj programs/trash.obj programs/trash_api.obj programs/lodepng.obj programs/hello_dl.obj programs/hello_auto.obj programs/import_stubs.obj programs/libc.obj programs/cstd.obj programs/stdio.obj programs/scanf.obj programs/dialogs.obj programs/controls.obj programs/http.obj programs/pget_app.obj programs/pget_sha256.obj programs/curl_app.obj programs/sysupdate.obj programs/ota_recovery.obj programs/xz_crc32.obj programs/xz_dec_lzma2.obj programs/xz_dec_stream.obj programs/dynhello.obj programs/spin.obj programs/counter.obj programs/nullderef.obj programs/badop.obj programs/stress.obj programs/execprobe.obj
 	$(AR) rcs programs/runtime.ar $^
 
 programs/libraries: programs/libmerlin.lib programs/runtime.ar programs/wizard.lib
@@ -367,6 +391,33 @@ programs/pget.elf: programs/argv_crt0.obj programs/crtbegin.obj programs/pget_ap
 programs/pget.xf: programs/pget.elf tools/mkxf.py
 	python3 tools/mkxf.py programs/pget.elf programs/pget.xf
 
+programs/sysupdate.obj: programs/src/ota/sysupdate.c programs/merlin.h programs/src/pget/sha256.h
+	$(CC) $(CFLAGS) -Iprograms -Iprograms/src/pget -c $< -o $@
+
+programs/sysupdate.elf: programs/crt0.obj programs/crtbegin.obj programs/sysupdate.obj programs/pget_sha256.obj programs/https.obj programs/libmerlin.lib programs/crtend.obj programs/hello.ld $(MBEDTLS_BUILD_DIR)/merlin-built.stamp
+	$(LD) --gc-sections -T programs/hello.ld programs/crt0.obj programs/crtbegin.obj programs/sysupdate.obj programs/pget_sha256.obj programs/https.obj programs/libmerlin.lib --start-group $$(find "$(MBEDTLS_BUILD_DIR)" -type f -name "*.a" -print) --end-group $(LIBGCC32) programs/crtend.obj -o $@
+
+programs/sysupdate.xf: programs/sysupdate.elf tools/mkxf.py
+	python3 tools/mkxf.py programs/sysupdate.elf programs/sysupdate.xf
+
+programs/xz_crc32.obj: programs/src/xz/xz_crc32.c programs/src/xz/xz.h programs/src/xz/xz_config.h programs/src/xz/xz_private.h
+	$(CC) $(CFLAGS) -Os -ffunction-sections -fdata-sections -Iprograms/src/xz -Iprograms -c $< -o $@
+
+programs/xz_dec_lzma2.obj: programs/src/xz/xz_dec_lzma2.c programs/src/xz/xz.h programs/src/xz/xz_config.h programs/src/xz/xz_private.h programs/src/xz/xz_lzma2.h
+	$(CC) $(CFLAGS) -Os -ffunction-sections -fdata-sections -Iprograms/src/xz -Iprograms -c $< -o $@
+
+programs/xz_dec_stream.obj: programs/src/xz/xz_dec_stream.c programs/src/xz/xz.h programs/src/xz/xz_config.h programs/src/xz/xz_private.h programs/src/xz/xz_stream.h
+	$(CC) $(CFLAGS) -Os -ffunction-sections -fdata-sections -Iprograms/src/xz -Iprograms -c $< -o $@
+
+programs/ota_recovery.obj: programs/src/ota/ota_recovery.c programs/merlin.h programs/src/pget/sha256.h programs/src/xz/xz.h
+	$(CC) $(CFLAGS) -Os -ffunction-sections -fdata-sections -Iprograms -Iprograms/src/pget -Iprograms/src/xz -c $< -o $@
+
+programs/ota-recovery.elf: programs/crt0.obj programs/crtbegin.obj programs/ota_recovery.obj programs/xz_crc32.obj programs/xz_dec_lzma2.obj programs/xz_dec_stream.obj programs/pget_sha256.obj programs/libmerlin.lib programs/crtend.obj programs/hello.ld
+	$(LD) --gc-sections -T programs/hello.ld programs/crt0.obj programs/crtbegin.obj programs/ota_recovery.obj programs/xz_crc32.obj programs/xz_dec_lzma2.obj programs/xz_dec_stream.obj programs/pget_sha256.obj programs/libmerlin.lib programs/crtend.obj -o $@
+
+programs/ota-recovery.xf: programs/ota-recovery.elf tools/mkxf.py
+	python3 tools/mkxf.py programs/ota-recovery.elf programs/ota-recovery.xf
+
 programs/curl_app.obj: programs/curl.c programs/merlin.h
 	$(CC) $(CFLAGS) -I programs -c $< -o $@
 
@@ -377,7 +428,7 @@ programs/curl.xf: programs/curl.elf tools/mkxf.py
 	python3 tools/mkxf.py programs/curl.elf programs/curl.xf
 
 programs/libc.dl: programs/libc.elf tools/mkdl.py Makefile
-	python3 tools/mkdl.py programs/libc.elf programs/libc.dl --export printf --export puts --export putchar --export getchar --export vprintf --export vscanf --export scanf --export fscanf --export vfscanf --export sscanf --export vsscanf --export fprintf --export vfprintf --export sprintf --export snprintf --export vsprintf --export vsnprintf --export fopen --export freopen --export fclose --export fflush --export fread --export fwrite --export fseek --export ftell --export rewind --export fgetpos --export fsetpos --export fgetc --export fputc --export fgets --export fputs --export ungetc --export feof --export ferror --export clearerr --export fileno --export setvbuf --export setbuf --export perror --export remove --export rename --export malloc --export calloc --export free --export realloc --export atoi --export atol --export atoll --export strtol --export strtoul --export strtoll --export strtoull --export atof --export strtod --export abs --export labs --export llabs --export div --export ldiv --export lldiv --export rand --export srand --export qsort --export bsearch --export exit --export _Exit --export abort --export __errno_location --export stdin --export stdout --export stderr --export isalnum --export isalpha --export isblank --export iscntrl --export isdigit --export isgraph --export islower --export isprint --export ispunct --export isspace --export isupper --export isxdigit --export tolower --export toupper --export strncmp --export strnlen --export strcat --export strncat --export strchr --export strrchr --export strstr --export strspn --export strcspn --export strpbrk --export strtok --export strtok_r --export strerror --export memchr --export memcpy --export memmove --export memset --export memcmp --export strlen --export strcmp --export strcpy --export strncpy --export merlin_gui_get_info --export merlin_gui_fill_rect --export merlin_gui_draw_line --export merlin_gui_draw_text --export merlin_gui_button_init --export merlin_gui_button_set_type --export merlin_gui_button_set_enabled --export merlin_gui_button_set_clickable --export merlin_gui_button_set_held --export merlin_gui_button_set_checked --export merlin_gui_button_is_checked --export merlin_gui_button_set_state --export merlin_gui_button_get_state --export merlin_gui_button_group_select --export merlin_gui_new_button --export merlin_gui_button_event --export merlin_gui_draw_pixels --export merlin_gui_present --export merlin_gui_reset_desktop --export merlin_window_open --export merlin_window_poll_event --export merlin_window_wait_event --export merlin_window_close --export merlin_yield --export merlin_sleep_ms --export merlin_fs_list --export merlin_fs_read --export merlin_fs_write --export merlin_fs_mkdir --export merlin_fs_remove --export merlin_fs_copy --export merlin_fs_move --export merlin_fs_type --export merlin_fd_open --export merlin_fd_close --export merlin_fd_read --export merlin_fd_write --export merlin_fd_seek --export merlin_fd_stat --export merlin_process_info --export merlin_process_kill --export merlin_spawn --export merlin_desktop_add_icon --export merlin_desktop_set_wallpaper --export merlin_desktop_set_theme --export merlin_uptime_seconds --export merlin_network_info_get --export merlin_network_dhcp --export merlin_network_ping --export merlin_clock_get --export NewDialog --export MakeDialog --export DialogSetTitle --export DialogSetContent --export DialogSetPosition --export DialogSetSize --export DialogAddButton --export DialogSetButtonLabel --export DialogSetButtonEnabled --export DialogSetDefaultButton --export DialogSetCancelButton --export DialogDraw --export DialogRun --export DialogDestroy --export NewPopup --export MakePopup --export PopupSetPosition --export PopupSetWidth --export PopupAddItem --export PopupAddSeparator --export PopupSetItemEnabled --export PopupDraw --export PopupRun --export PopupDestroy --export NewTextField --export TextFieldSetValue --export TextFieldGetValue --export TextFieldSetReadOnly --export TextFieldSetEnabled --export TextFieldSetBounds --export TextFieldDraw --export TextFieldDestroy --export NewListBox --export ListBoxAddItem --export ListBoxSetItemEnabled --export ListBoxSetSelected --export ListBoxGetSelectedIndex --export ListBoxGetSelectedValue --export ListBoxSetEnabled --export ListBoxSetBounds --export ListBoxScroll --export ListBoxDraw --export ListBoxDestroy --export NewComboBox --export ComboBoxAddItem --export ComboBoxSetItemEnabled --export ComboBoxSetSelected --export ComboBoxGetSelectedIndex --export ComboBoxGetSelectedValue --export ComboBoxSetEnabled --export ComboBoxSetBounds --export ComboBoxDraw --export ComboBoxDestroy --export NewUIContext --export UIAddButton --export UIAddTextField --export UIAddListBox --export UIAddComboBox --export UISetFocus --export UIGetFocus --export UIHandleEvent --export UIDraw --export UIDestroy --export merlin_spawn_waitable --export merlin_waitpid --export merlin_network_tcp_exchange --export merlin_network_tcp_connect --export merlin_network_tcp_send --export merlin_network_tcp_receive --export merlin_network_tcp_close --export merlin_http_get --export merlin_https_get --export merlin_http_error_string --export merlin_tls_last_error_code --export merlin_tls_last_error_message
+	python3 tools/mkdl.py programs/libc.elf programs/libc.dl --export printf --export puts --export putchar --export getchar --export vprintf --export vscanf --export scanf --export fscanf --export vfscanf --export sscanf --export vsscanf --export fprintf --export vfprintf --export sprintf --export snprintf --export vsprintf --export vsnprintf --export fopen --export freopen --export fclose --export fflush --export fread --export fwrite --export fseek --export ftell --export rewind --export fgetpos --export fsetpos --export fgetc --export fputc --export fgets --export fputs --export ungetc --export feof --export ferror --export clearerr --export fileno --export setvbuf --export setbuf --export perror --export remove --export rename --export malloc --export calloc --export free --export realloc --export atoi --export atol --export atoll --export strtol --export strtoul --export strtoll --export strtoull --export atof --export strtod --export abs --export labs --export llabs --export div --export ldiv --export lldiv --export rand --export srand --export qsort --export bsearch --export exit --export _Exit --export abort --export __errno_location --export stdin --export stdout --export stderr --export isalnum --export isalpha --export isblank --export iscntrl --export isdigit --export isgraph --export islower --export isprint --export ispunct --export isspace --export isupper --export isxdigit --export tolower --export toupper --export strncmp --export strnlen --export strcat --export strncat --export strchr --export strrchr --export strstr --export strspn --export strcspn --export strpbrk --export strtok --export strtok_r --export strerror --export memchr --export memcpy --export memmove --export memset --export memcmp --export strlen --export strcmp --export strcpy --export strncpy --export merlin_console_set_color --export merlin_console_set_cursor --export merlin_console_clear --export merlin_gui_get_info --export merlin_gui_fill_rect --export merlin_gui_draw_line --export merlin_gui_draw_text --export merlin_gui_button_init --export merlin_gui_button_set_type --export merlin_gui_button_set_enabled --export merlin_gui_button_set_clickable --export merlin_gui_button_set_held --export merlin_gui_button_set_checked --export merlin_gui_button_is_checked --export merlin_gui_button_set_state --export merlin_gui_button_get_state --export merlin_gui_button_group_select --export merlin_gui_new_button --export merlin_gui_button_event --export merlin_gui_draw_pixels --export merlin_gui_present --export merlin_gui_reset_desktop --export merlin_window_open --export merlin_window_poll_event --export merlin_window_wait_event --export merlin_window_close --export merlin_yield --export merlin_sleep_ms --export merlin_fs_list --export merlin_fs_read --export merlin_fs_write --export merlin_fs_mkdir --export merlin_fs_remove --export merlin_fs_copy --export merlin_fs_move --export merlin_fs_type --export merlin_fd_open --export merlin_fd_close --export merlin_fd_read --export merlin_fd_write --export merlin_fd_seek --export merlin_fd_stat --export merlin_process_info --export merlin_process_kill --export merlin_spawn --export merlin_desktop_add_icon --export merlin_desktop_set_wallpaper --export merlin_desktop_set_theme --export merlin_uptime_seconds --export merlin_network_info_get --export merlin_network_dhcp --export merlin_network_ping --export merlin_clock_get --export NewDialog --export MakeDialog --export DialogSetTitle --export DialogSetContent --export DialogSetPosition --export DialogSetSize --export DialogAddButton --export DialogSetButtonLabel --export DialogSetButtonEnabled --export DialogSetDefaultButton --export DialogSetCancelButton --export DialogDraw --export DialogRun --export DialogDestroy --export NewPopup --export MakePopup --export PopupSetPosition --export PopupSetWidth --export PopupAddItem --export PopupAddSeparator --export PopupSetItemEnabled --export PopupDraw --export PopupRun --export PopupDestroy --export NewTextField --export TextFieldSetValue --export TextFieldGetValue --export TextFieldSetReadOnly --export TextFieldSetEnabled --export TextFieldSetBounds --export TextFieldDraw --export TextFieldDestroy --export NewListBox --export ListBoxAddItem --export ListBoxSetItemEnabled --export ListBoxSetSelected --export ListBoxGetSelectedIndex --export ListBoxGetSelectedValue --export ListBoxSetEnabled --export ListBoxSetBounds --export ListBoxScroll --export ListBoxDraw --export ListBoxDestroy --export NewComboBox --export ComboBoxAddItem --export ComboBoxSetItemEnabled --export ComboBoxSetSelected --export ComboBoxGetSelectedIndex --export ComboBoxGetSelectedValue --export ComboBoxSetEnabled --export ComboBoxSetBounds --export ComboBoxDraw --export ComboBoxDestroy --export NewUIContext --export UIAddButton --export UIAddTextField --export UIAddListBox --export UIAddComboBox --export UISetFocus --export UIGetFocus --export UIHandleEvent --export UIDraw --export UIDestroy --export merlin_spawn_waitable --export merlin_waitpid --export merlin_network_tcp_exchange --export merlin_network_tcp_connect --export merlin_network_tcp_send --export merlin_network_tcp_receive --export merlin_network_tcp_close --export merlin_http_get --export merlin_https_get --export merlin_http_error_string --export merlin_tls_last_error_code --export merlin_tls_last_error_message
 
 programs/hello_auto.elf: programs/crt0.obj programs/crtbegin.obj programs/crtend.obj programs/hello_auto.obj programs/import_stubs.obj programs/hello.ld
 	$(LD) -T programs/hello.ld programs/crt0.obj programs/crtbegin.obj programs/hello_auto.obj programs/import_stubs.obj programs/crtend.obj -o programs/hello_auto.elf
@@ -451,14 +502,14 @@ install-test-programs: programs/hello.xf programs/hello_dl.xf programs/test-prog
 	python3 tools/mfsput.py --replace --name /lib/libhello.dl "$(DISK_IMAGE)" programs/libhello.dl
 
 INSTALL_XF = hello hello_c ecc ecc_gui fd_demo hello_dl hello_auto hello_falcon spin counter nullderef badop stress execprobe gui_demo fileman notepad processes imageview calculator network sysinfo settings trash appmanager
-INSTALL_XF += xml2code_demo pget curl
+INSTALL_XF += xml2code_demo pget curl sysupdate ota-recovery
 INSTALL_XINS = installer_demo
 INSTALL_RUNTIME_LIBS = libc libhello
 INSTALL_PUBLIC_HEADERS = merlin.h stdio.h stdlib.h string.h ctype.h errno.h wizard.h trash_api.h lodepng.h
 INSTALL_LINK_SUPPORT = crt0.obj crtbegin.obj crtend.obj import_stubs.obj
 INSTALL_LINK_SCRIPTS = hello.ld dynhello.ld libc.ld
 
-install-all-apps: build
+install-all-apps-mfs: build
 	python3 tools/mfsformat.py --sectors "$(DISK_SECTORS)" "$(DISK_IMAGE)"
 	python3 tools/mfsrename.py /bin/pakman.xf /bin/pget.xf "$(DISK_IMAGE)"
 	python3 tools/mfsrename.py /etc/pakman.conf /etc/pget.conf "$(DISK_IMAGE)"
@@ -483,6 +534,8 @@ install-all-apps: build
 	python3 tools/mfsput.py --replace --name /etc/cacert.pem "$(DISK_IMAGE)" programs/src/mbedtls/cacert.pem; \
 	python3 tools/mfsput-if-missing.py --name /etc/pget.conf "$(DISK_IMAGE)" programs/src/pget/pget.conf; \
 	python3 tools/mfsput-if-missing.py --name /etc/installed.cfg "$(DISK_IMAGE)" programs/src/pget/installed.cfg; \
+	python3 tools/mfsput-if-missing.py --name /etc/version.cfg "$(DISK_IMAGE)" programs/src/ota/version.cfg; \
+	python3 tools/mfsput-if-missing.py --name /etc/ota-pending.conf "$(DISK_IMAGE)" programs/src/ota/ota-pending.conf; \
 	python3 tools/mfsput.py --replace --name /home/hello.c "$(DISK_IMAGE)" programs/src/ecc/hello.c; \
 	python3 tools/mfsput.py --replace --name /home/ecc_gui.c "$(DISK_IMAGE)" programs/src/ecc/gui.c; \
 	for support in $(INSTALL_LINK_SUPPORT); do \
@@ -491,6 +544,14 @@ install-all-apps: build
 	for script in $(INSTALL_LINK_SCRIPTS); do \
 		python3 tools/mfsput.py --replace --name "/ld/$$script" "$(DISK_IMAGE)" "programs/$$script"; \
 	done
+
+# Public install command rebuilds the bootable OTA image from its MFS staging copy.
+install-all-apps: build-ota-image
+
+# Create the compressed update and manifest at the exact path expected by
+# sysupdate. Upload build/pget-publish/ota/update as the repo's ota/update/.
+ota-package: build
+	python3 tools/ota_release.py --kernel kestrel.elf --output "$(OTA_RELEASE_DIR)" --version "$(OTA_VERSION)" --kernel-version "$(OTA_VERSION)" --build "$(OTA_BUILD)" --apps $(INSTALL_XF) --xins $(INSTALL_XINS) --dynamic-libraries $(INSTALL_RUNTIME_LIBS) --libraries libmerlin.lib wizard.lib runtime.ar --headers $(INSTALL_PUBLIC_HEADERS) --link-support $(INSTALL_LINK_SUPPORT) --link-scripts $(INSTALL_LINK_SCRIPTS) --certificate programs/src/mbedtls/cacert.pem
 
 install-hello: programs/hello.xf
 	python3 tools/mfsput.py --name /bin/hello.xf "$(DISK_IMAGE)" programs/hello.xf
@@ -550,7 +611,7 @@ install-desktop-apps: programs/fileman.xf programs/notepad.xf programs/processes
 replace-hello-falcon: programs/hello_falcon.xf
 	python3 tools/mfsput.py --replace --name /bin/hello_falcon.xf "$(DISK_IMAGE)" programs/hello_falcon.xf
 
-KFL_SRCS = kernel/kernel.fl kernel/kstd.fl kernel/kmalloc.fl kernel/vga.fl kernel/graphics.fl kernel/gfx/core.fl kernel/gfx/theme.fl kernel/gfx/desktop.fl kernel/gfx/taskbar.fl kernel/gfx/window.fl kernel/gfx/terminal.fl kernel/gfx/menus.fl kernel/gfx/icons.fl kernel/gfx/wallpaper.fl kernel/interrupts.fl kernel/pic.fl kernel/keyboard.fl kernel/mouse.fl kernel/pmm.fl kernel/vmm.fl kernel/fs.fl kernel/pci.fl kernel/net.fl kernel/rtc.fl kernel/shell.fl kernel/syscall.fl kernel/syscall_fd.fl kernel/tasking.fl
+KFL_SRCS = kernel/kernel.fl kernel/kstd.fl kernel/kmalloc.fl kernel/vga.fl kernel/graphics.fl kernel/gfx/core.fl kernel/gfx/theme.fl kernel/gfx/desktop.fl kernel/gfx/taskbar.fl kernel/gfx/window.fl kernel/gfx/terminal.fl kernel/gfx/menus.fl kernel/gfx/icons.fl kernel/gfx/wallpaper.fl kernel/interrupts.fl kernel/pic.fl kernel/keyboard.fl kernel/mouse.fl kernel/pmm.fl kernel/vmm.fl kernel/fs.fl kernel/ota_boot.fl kernel/pci.fl kernel/net.fl kernel/rtc.fl kernel/shell.fl kernel/syscall.fl kernel/syscall_fd.fl kernel/tasking.fl
 
 kernel/kernel.s: $(KFL_SRCS) $(FALCONC)
 	$(FALCONC) kernel/kernel.fl --freestanding -Ikernel -o kernel/kernel.s
@@ -560,6 +621,9 @@ kernel/kernel.o: kernel/kernel.s
 
 boot/boot.o: boot/boot.s
 	$(AS) boot/boot.s -o boot/boot.o
+
+boot/recovery.o: boot/recovery.s
+	$(AS) boot/recovery.s -o boot/recovery.o
 
 boot/glue.o: boot/glue.s boot/idt_stubs.s
 	$(AS) boot/glue.s -o boot/glue.o
@@ -629,25 +693,29 @@ kernel/power_io.o: kernel/power_io.s
 	$(AS) kernel/power_io.s -o kernel/power_io.o
 
 KERNEL_OBJS = kernel/kernel.o kernel/png_kernel.o kernel/lodepng_kernel.o kernel/gfx_icons.o kernel/power_io.o
+RECOVERY_BOOT_OBJS = $(filter-out boot/boot.o,$(BOOT_OBJS))
 
 kestrel.elf: $(BOOT_OBJS) $(KERNEL_OBJS) boot/link.ld
 	$(LD) -T boot/link.ld $(BOOT_OBJS) $(KERNEL_OBJS) -o kestrel.elf
 
-iso: kestrel.elf
-	mkdir -p iso/boot/grub
-	cp kestrel.elf iso/boot/kestrel.elf
-	cp boot/grub.cfg iso/boot/grub/grub.cfg
-	grub-mkrescue -o merlinos.iso iso
+kestrel-recovery.elf: boot/recovery.o $(RECOVERY_BOOT_OBJS) $(KERNEL_OBJS) boot/link.ld
+	$(LD) -e _recovery_start -T boot/link.ld boot/recovery.o $(RECOVERY_BOOT_OBJS) $(KERNEL_OBJS) -o kestrel-recovery.elf
+
+iso: build-ota-image
+	cp kestrel.elf build/ota-iso/boot/kestrel.elf
+	cp boot/grub-ota.cfg build/ota-iso/boot/grub/grub.cfg
+	grub-mkrescue -o merlinos.iso build/ota-iso
 
 disk:
 	@if [ -f "$(DISK_IMAGE)" ]; then \
 		bytes=$$(wc -c < "$(DISK_IMAGE)"); \
-		expected=$$(( $(DISK_SECTORS) * 512 )); \
-		if [ "$$bytes" -ne "$$expected" ]; then \
-			echo "Disk image $(DISK_IMAGE) is $$bytes bytes; expected $$expected. Keeping it untouched."; \
+		mfs_bytes=$$(( $(DISK_SECTORS) * 512 )); \
+		ota_bytes=$$(( 163840 * 512 )); \
+		if [ "$$bytes" -ne "$$mfs_bytes" ] && [ "$$bytes" -ne "$$ota_bytes" ]; then \
+			echo "Disk image $(DISK_IMAGE) is $$bytes bytes; expected $$mfs_bytes or $$ota_bytes. Keeping it untouched."; \
 			exit 1; \
 		fi; \
-		echo "Using existing disk image $(DISK_IMAGE) (preserving its contents)."; \
+		echo "Using existing MerlinOS image $(DISK_IMAGE) (preserving its contents)."; \
 	else \
 		dd if=/dev/zero of="$(DISK_IMAGE)" bs=512 count=$(DISK_SECTORS) status=none || exit $$?; \
 		echo "Created blank $(DISK_SECTORS)-sector disk image $(DISK_IMAGE)."; \
@@ -657,13 +725,13 @@ disk:
 resize-disk:
 	python3 tools/mfsresize.py "$(DISK_IMAGE)" --sectors "$(DISK_SECTORS)" --in-place
 
-run: iso disk
+run: all
 	qemu-system-i386 -cpu max -display sdl $(QEMU_NET) -cdrom merlinos.iso -drive file=$(DISK_IMAGE),format=raw,if=ide,index=0 -boot order=d
 
 run-direct: kestrel.elf disk
 	qemu-system-i386 -cpu max -display sdl $(QEMU_NET) -kernel kestrel.elf -drive file=$(DISK_IMAGE),format=raw,if=ide,index=0
 
-run-headless: iso disk
+run-headless: all
 	qemu-system-i386 -cpu max -display none -serial stdio -monitor none -no-reboot $(QEMU_NET) -cdrom merlinos.iso -drive file=$(DISK_IMAGE),format=raw,if=ide,index=0 -boot order=d
 
 smoke:

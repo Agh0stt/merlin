@@ -38,7 +38,7 @@ def read_entries(disk: bytes) -> tuple[int, list[tuple[bytes, int, bytes]]]:
         fail("image does not contain a supported MerlinFS")
     if total != len(disk) // SECTOR_SIZE:
         fail("superblock disk size does not match the image")
-    if table_sectors not in (4, NEW_TABLE_SECTORS) or data_start != table_sectors + 1:
+    if table_sectors < 4 or table_sectors > 32 or data_start != table_sectors + 1:
         fail("unsupported MerlinFS table layout")
     capacity = table_sectors * 8
     bitmap_sectors = (total + 4095) // 4096
@@ -112,21 +112,25 @@ def read_entries(disk: bytes) -> tuple[int, list[tuple[bytes, int, bytes]]]:
     return total, entries
 
 
-def resize_bytes(source: bytes, sectors: int) -> bytes:
+def resize_bytes(source: bytes, sectors: int, table_sectors: int = NEW_TABLE_SECTORS) -> bytes:
     _, entries = read_entries(source)
+    if table_sectors < 4 or table_sectors > 32:
+        fail("target MerlinFS table must use 4..32 sectors")
+    data_start = table_sectors + 1
+    max_files = table_sectors * 8
     if sectors < 16384:
         fail("target image must be at least 8 MiB")
     bitmap_sectors = (sectors + 4095) // 4096
     bitmap_start = sectors - bitmap_sectors
-    if bitmap_start <= NEW_DATA_START or len(entries) > NEW_MAX_FILES:
+    if bitmap_start <= data_start or len(entries) > max_files:
         fail("target image has insufficient metadata space")
 
     output = bytearray(sectors * SECTOR_SIZE)
     bitmap = bytearray(bitmap_sectors * SECTOR_SIZE)
-    for reserved in (*range(NEW_DATA_START), *range(bitmap_start, sectors)):
+    for reserved in (*range(data_start), *range(bitmap_start, sectors)):
         bitmap_set(bitmap, reserved)
 
-    cursor = NEW_DATA_START
+    cursor = data_start
     table_offset = SECTOR_SIZE
     for slot, (name, entry_type, data) in enumerate(entries):
         offset = table_offset + slot * 64
@@ -148,9 +152,9 @@ def resize_bytes(source: bytes, sectors: int) -> bytes:
         struct.pack_into("<I", output, offset + 48, 0)
         cursor += allocation
 
-    next_sector = NEW_DATA_START if cursor >= bitmap_start else cursor
+    next_sector = data_start if cursor >= bitmap_start else cursor
     struct.pack_into("<9I", output, 0,
-        FS_MAGIC, FS_VERSION, sectors, NEW_TABLE_SECTORS, NEW_DATA_START,
+        FS_MAGIC, FS_VERSION, sectors, table_sectors, data_start,
         len(entries), next_sector, bitmap_start, bitmap_sectors)
     output[bitmap_start * SECTOR_SIZE :] = bitmap
     return bytes(output)
@@ -161,6 +165,8 @@ def main() -> None:
     parser.add_argument("image", type=Path)
     parser.add_argument("output", type=Path, nargs="?")
     parser.add_argument("--sectors", type=int, default=131072)
+    parser.add_argument("--table-sectors", type=int, default=NEW_TABLE_SECTORS,
+        help="file-table size in sectors (4..32; default: 8)")
     parser.add_argument("--in-place", action="store_true",
         help="replace the input image after making a .before-resize backup")
     args = parser.parse_args()
@@ -177,11 +183,11 @@ def main() -> None:
     current_total, current_entries = read_entries(source_data)
     current_layout = struct.unpack_from("<9I", source_data, 0)
     if (args.in_place and current_total == args.sectors and
-        current_layout[3] == NEW_TABLE_SECTORS and
-        current_layout[4] == NEW_DATA_START):
+        current_layout[3] == args.table_sectors and
+        current_layout[4] == args.table_sectors + 1):
         print(f"MerlinFS already uses {args.sectors * SECTOR_SIZE} bytes; preserving it")
         return
-    resized = resize_bytes(source_data, args.sectors)
+    resized = resize_bytes(source_data, args.sectors, args.table_sectors)
     # Validate the finished image before it is made visible at its destination.
     read_entries(resized)
     target_path.parent.mkdir(parents=True, exist_ok=True)
