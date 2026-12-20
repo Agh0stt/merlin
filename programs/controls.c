@@ -34,6 +34,8 @@ struct MerlinTextField {
     int enabled;
     int read_only;
     int focused;
+    MerlinUIStyle style;
+    int styled;
 };
 
 struct MerlinListBox {
@@ -46,6 +48,8 @@ struct MerlinListBox {
     int width;
     int height;
     int enabled;
+    MerlinUIStyle style;
+    int styled;
 };
 
 struct MerlinComboBox {
@@ -58,6 +62,8 @@ struct MerlinComboBox {
     int width;
     int enabled;
     int open;
+    MerlinUIStyle style;
+    int styled;
 };
 
 enum ControlType {
@@ -128,6 +134,43 @@ static void draw_bevel(int x, int y, int width, int height, int sunken)
         merlin_gui_fill_rect(x + width - 2, y + 1, 1, height - 2,
             sunken ? COLOR_WHITE : COLOR_DARK);
     }
+}
+
+static void draw_custom_border(int x, int y, int width, int height,
+    const MerlinUIStyle *style)
+{
+    int edge;
+    int thickness;
+    if (style == 0 || !(style->flags & MERLIN_STYLE_BORDER_COLOR)) return;
+    thickness = (style->flags & MERLIN_STYLE_BORDER_WIDTH) ?
+        style->border_width : 1;
+    for (edge = 0; edge < thickness && edge * 2 < width && edge * 2 < height;
+        edge++) {
+        merlin_gui_draw_line(x + edge, y + edge,
+            x + width - 1 - edge, y + edge, style->border_color);
+        merlin_gui_draw_line(x + edge, y + edge,
+            x + edge, y + height - 1 - edge, style->border_color);
+        merlin_gui_draw_line(x + edge, y + height - 1 - edge,
+            x + width - 1 - edge, y + height - 1 - edge, style->border_color);
+        merlin_gui_draw_line(x + width - 1 - edge, y + edge,
+            x + width - 1 - edge, y + height - 1 - edge,
+            style->border_color);
+    }
+}
+
+static int draw_control_background(int x, int y, int width, int height,
+    unsigned int fallback, const MerlinUIStyle *style)
+{
+    if (style != 0 && (style->flags & MERLIN_STYLE_BGIMAGE)) {
+        if (style->bgimage == 0 || style->image_width != width ||
+            style->image_height != height) return -1;
+        return merlin_gui_draw_pixels(x, y, width, height, style->bgimage);
+    }
+    if (style != 0 && (style->flags & MERLIN_STYLE_BGCOLOR))
+        fallback = style->bgcolor;
+    else if (style != 0 && (style->flags & MERLIN_STYLE_CELLBG_COLOR))
+        fallback = style->cellbg_color;
+    return merlin_gui_fill_rect(x, y, width, height, fallback);
 }
 
 static void draw_focus_rect(int x, int y, int width, int height,
@@ -303,19 +346,48 @@ int TextFieldSetBounds(MerlinTextField *field, int x, int y,
     return 0;
 }
 
+int TextFieldSetStyle(MerlinTextField *field, const MerlinUIStyle *style)
+{
+    if (field == 0 || style == 0 || style->padding < 0 ||
+        style->padding > 256 || style->border_width < 0 ||
+        style->border_width > 16 ||
+        ((style->flags & MERLIN_STYLE_BGIMAGE) &&
+         (style->bgimage == 0 || style->image_width != field->width ||
+          style->image_height != field->height))) return -1;
+    field->style = *style;
+    field->styled = 1;
+    return 0;
+}
+
 int TextFieldDraw(MerlinTextField *field)
 {
     unsigned int first;
     unsigned int chars;
     unsigned int max_chars;
     int text_y;
+    int text_x;
+    int inner_width;
+    int text_padding;
+    unsigned int text_color;
     if (field == 0 || field->text == 0 ||
         !control_valid_bounds(field->x, field->y, field->width,
             field->height)) { return -1; }
-    draw_bevel(field->x, field->y, field->width, field->height, 1);
-    merlin_gui_fill_rect(field->x + 2, field->y + 2,
-        field->width - 4, field->height - 4, COLOR_WHITE);
-    max_chars = (unsigned int)((field->width - 12) / 8);
+    if (field->styled && (field->style.flags & MERLIN_STYLE_BGIMAGE)) {
+        if (merlin_gui_draw_pixels(field->x, field->y, field->width,
+            field->height, field->style.bgimage) < 0) return -1;
+    } else {
+        draw_bevel(field->x, field->y, field->width, field->height, 1);
+        draw_control_background(field->x + 2, field->y + 2,
+            field->width - 4, field->height - 4, COLOR_WHITE,
+            field->styled ? &field->style : 0);
+    }
+    draw_custom_border(field->x, field->y, field->width, field->height,
+        field->styled ? &field->style : 0);
+    text_padding = field->styled && (field->style.flags & MERLIN_STYLE_PADDING) ?
+        field->style.padding : 6;
+    inner_width = field->width - 2 * text_padding;
+    if (inner_width < 8) inner_width = 8;
+    max_chars = (unsigned int)(inner_width / 8);
     if (max_chars == 0) { max_chars = 1; }
     if (max_chars > 128) { max_chars = 128; }
     if (field->focused && field->cursor < field->scroll) {
@@ -329,11 +401,32 @@ int TextFieldDraw(MerlinTextField *field)
     chars = field->length - first;
     if (chars > max_chars) { chars = max_chars; }
     text_y = field->y + (field->height - 16) / 2;
-    draw_clipped_text(field->x + 6, text_y,
-        field->enabled ? COLOR_BLACK : COLOR_DARK,
-        field->text + first, chars);
+    text_x = field->x + text_padding;
+    if (field->styled && (field->style.flags & MERLIN_STYLE_VERTICAL_ALIGN)) {
+        if (field->style.vertical_align == MERLIN_VERTICAL_ALIGN_TOP)
+            text_y = field->y + 3;
+        else if (field->style.vertical_align == MERLIN_VERTICAL_ALIGN_BOTTOM)
+            text_y = field->y + field->height - 19;
+    }
+    if (!field->focused && field->styled &&
+        (field->style.flags & MERLIN_STYLE_TEXT_ALIGN)) {
+        int text_width = (int)chars * 8;
+        if (field->style.text_align == MERLIN_TEXT_ALIGN_CENTER)
+            text_x += (inner_width - text_width) / 2;
+        else if (field->style.text_align == MERLIN_TEXT_ALIGN_RIGHT)
+            text_x += inner_width - text_width;
+    }
+    if (text_x < field->x + 2) text_x = field->x + 2;
+    text_color = field->enabled ? COLOR_BLACK : COLOR_DARK;
+    if (field->styled && field->enabled &&
+        (field->style.flags & MERLIN_STYLE_TEXT_COLOR))
+        text_color = field->style.text_color;
+    draw_clipped_text(text_x, text_y, text_color, field->text + first, chars);
+    if (field->styled && (field->style.flags & MERLIN_STYLE_FONT_BOLD))
+        draw_clipped_text(text_x + 1, text_y, text_color,
+            field->text + first, chars);
     if (field->focused && field->enabled && !field->read_only) {
-        int caret_x = field->x + 6 + (int)(field->cursor - first) * 8;
+        int caret_x = field->x + text_padding + (int)(field->cursor - first) * 8;
         if (caret_x >= field->x + 4 && caret_x < field->x + field->width - 4) {
             merlin_gui_fill_rect(caret_x, field->y + 5, 1,
                 field->height - 10, COLOR_BLACK);
@@ -432,6 +525,19 @@ int ListBoxSetBounds(MerlinListBox *list, int x, int y,
     return 0;
 }
 
+int ListBoxSetStyle(MerlinListBox *list, const MerlinUIStyle *style)
+{
+    if (list == 0 || style == 0 || style->padding < 0 ||
+        style->padding > 256 || style->border_width < 0 ||
+        style->border_width > 16 ||
+        ((style->flags & MERLIN_STYLE_BGIMAGE) &&
+         (style->bgimage == 0 || style->image_width != list->width ||
+          style->image_height != list->height))) return -1;
+    list->style = *style;
+    list->styled = 1;
+    return 0;
+}
+
 int ListBoxScroll(MerlinListBox *list, int rows)
 {
     int max_scroll;
@@ -450,12 +556,23 @@ int ListBoxDraw(MerlinListBox *list)
 {
     int rows;
     int row;
+    int text_padding;
     if (list == 0 || !control_valid_bounds(list->x, list->y,
         list->width, list->height)) { return -1; }
-    draw_bevel(list->x, list->y, list->width, list->height, 1);
-    merlin_gui_fill_rect(list->x + 2, list->y + 2,
-        list->width - 4, list->height - 4, COLOR_WHITE);
+    if (list->styled && (list->style.flags & MERLIN_STYLE_BGIMAGE)) {
+        if (merlin_gui_draw_pixels(list->x, list->y, list->width,
+            list->height, list->style.bgimage) < 0) return -1;
+    } else {
+        draw_bevel(list->x, list->y, list->width, list->height, 1);
+        draw_control_background(list->x + 2, list->y + 2,
+            list->width - 4, list->height - 4, COLOR_WHITE,
+            list->styled ? &list->style : 0);
+    }
+    draw_custom_border(list->x, list->y, list->width, list->height,
+        list->styled ? &list->style : 0);
     rows = visible_rows(list->height);
+    text_padding = list->styled && (list->style.flags & MERLIN_STYLE_PADDING) ?
+        list->style.padding : 7;
     for (row = 0; row < rows; row++) {
         int index = list->scroll + row;
         int y = list->y + 2 + row * CONTROL_ROW_HEIGHT;
@@ -467,11 +584,43 @@ int ListBoxDraw(MerlinListBox *list)
             (list->items[index].enabled && list->enabled ? COLOR_BLACK : COLOR_DARK);
         if (selected && list->enabled) {
             merlin_gui_fill_rect(list->x + 3, y, list->width - 6,
-                CONTROL_ROW_HEIGHT, COLOR_HIGHLIGHT);
+                CONTROL_ROW_HEIGHT,
+                list->styled && (list->style.flags & MERLIN_STYLE_SELECTION_BGCOLOR) ?
+                    list->style.selection_bgcolor :
+                (list->styled && (list->style.flags & MERLIN_STYLE_CELLBG_COLOR) ?
+                    list->style.cellbg_color : COLOR_HIGHLIGHT));
+            if (list->styled && (list->style.flags & MERLIN_STYLE_TEXT_HIGHLIGHT_COLOR))
+                color = list->style.text_highlight_color;
+            else if (list->styled && (list->style.flags & MERLIN_STYLE_CELL_TEXT_HIGHLIGHT_COLOR))
+                color = list->style.cell_text_highlight_color;
         }
-        draw_clipped_text(list->x + 7, y + 2, color,
+        {
+        unsigned int max_text = (unsigned int)((list->width - 2 * text_padding) / 8);
+        unsigned int text_length = (unsigned int)strlen(list->items[index].label);
+        int text_x = list->x + text_padding;
+        int text_y = y + 2;
+        if (text_length > max_text) text_length = max_text;
+        if (list->styled && (list->style.flags & MERLIN_STYLE_TEXT_ALIGN)) {
+            int text_width = (int)text_length * 8;
+            if (list->style.text_align == MERLIN_TEXT_ALIGN_CENTER)
+                text_x += ((int)max_text * 8 - text_width) / 2;
+            else if (list->style.text_align == MERLIN_TEXT_ALIGN_RIGHT)
+                text_x += (int)max_text * 8 - text_width;
+        }
+        if (list->styled && (list->style.flags & MERLIN_STYLE_VERTICAL_ALIGN)) {
+            if (list->style.vertical_align == MERLIN_VERTICAL_ALIGN_TOP) text_y = y;
+            else if (list->style.vertical_align == MERLIN_VERTICAL_ALIGN_BOTTOM) text_y = y + CONTROL_ROW_HEIGHT - 16;
+        }
+        draw_clipped_text(text_x, text_y,
+            list->styled && !selected && (list->style.flags & MERLIN_STYLE_TEXT_COLOR) ?
+                list->style.text_color : color,
             list->items[index].label,
-            (unsigned int)((list->width - 14) / 8));
+            text_length);
+        if (list->styled && (list->style.flags & MERLIN_STYLE_FONT_BOLD))
+            draw_clipped_text(text_x + 1, text_y, color,
+                list->items[index].label,
+                text_length);
+        }
     }
     return 0;
 }
@@ -560,6 +709,19 @@ int ComboBoxSetBounds(MerlinComboBox *combo, int x, int y, int width)
     return 0;
 }
 
+int ComboBoxSetStyle(MerlinComboBox *combo, const MerlinUIStyle *style)
+{
+    if (combo == 0 || style == 0 || style->padding < 0 ||
+        style->padding > 256 || style->border_width < 0 ||
+        style->border_width > 16 ||
+        ((style->flags & MERLIN_STYLE_BGIMAGE) &&
+         (style->bgimage == 0 || style->image_width != combo->width ||
+          style->image_height != CONTROL_COMBO_HEIGHT))) return -1;
+    combo->style = *style;
+    combo->styled = 1;
+    return 0;
+}
+
 static int combo_dropdown_geometry(const MerlinComboBox *combo,
     int *x, int *y, int *height, int *rows)
 {
@@ -590,6 +752,8 @@ int ComboBoxDraw(MerlinComboBox *combo)
     const char *label = "";
     int arrow_width = 20;
     int text_chars;
+    int text_x;
+    int text_y;
     if (combo == 0 || !control_valid_bounds(combo->x, combo->y,
         combo->width, CONTROL_COMBO_HEIGHT)) { return -1; }
     if (combo->selected >= 0 && combo->selected < combo->item_count) {
@@ -597,17 +761,48 @@ int ComboBoxDraw(MerlinComboBox *combo)
     }
     draw_bevel(combo->x, combo->y, combo->width, CONTROL_COMBO_HEIGHT,
         combo->open);
-    merlin_gui_fill_rect(combo->x + 2, combo->y + 2,
-        combo->width - arrow_width - 3, CONTROL_COMBO_HEIGHT - 4,
-        COLOR_WHITE);
+    if (combo->styled && (combo->style.flags & MERLIN_STYLE_BGIMAGE))
+        merlin_gui_draw_pixels(combo->x, combo->y, combo->width,
+            CONTROL_COMBO_HEIGHT, combo->style.bgimage);
+    if (!(combo->styled && (combo->style.flags & MERLIN_STYLE_BGIMAGE)))
+        merlin_gui_fill_rect(combo->x + 2, combo->y + 2,
+            combo->width - arrow_width - 3, CONTROL_COMBO_HEIGHT - 4,
+            combo->styled && (combo->style.flags & MERLIN_STYLE_BGCOLOR) ?
+                combo->style.bgcolor :
+            (combo->styled && (combo->style.flags & MERLIN_STYLE_CELLBG_COLOR) ?
+                combo->style.cellbg_color : COLOR_WHITE));
     merlin_gui_fill_rect(combo->x + combo->width - arrow_width - 1,
         combo->y + 2, arrow_width - 2, CONTROL_COMBO_HEIGHT - 4, COLOR_FACE);
     text_chars = (combo->width - arrow_width - 12) / 8;
     if (text_chars < 0) { text_chars = 0; }
-    draw_clipped_text(combo->x + 6,
-        combo->y + (CONTROL_COMBO_HEIGHT - 16) / 2,
-        combo->enabled ? COLOR_BLACK : COLOR_DARK, label,
+    text_x = combo->x + (combo->styled && (combo->style.flags & MERLIN_STYLE_PADDING) ?
+        combo->style.padding : 6);
+    text_y = combo->y + (CONTROL_COMBO_HEIGHT - 16) / 2;
+    if (combo->styled && (combo->style.flags & MERLIN_STYLE_TEXT_ALIGN)) {
+        int label_width = (int)strlen(label) * 8;
+        int available = combo->width - arrow_width - 2 * (text_x - combo->x) - 4;
+        if (label_width > available) label_width = available;
+        if (combo->style.text_align == MERLIN_TEXT_ALIGN_CENTER)
+            text_x += (available - label_width) / 2;
+        else if (combo->style.text_align == MERLIN_TEXT_ALIGN_RIGHT)
+            text_x += available - label_width;
+    }
+    if (combo->styled && (combo->style.flags & MERLIN_STYLE_VERTICAL_ALIGN)) {
+        if (combo->style.vertical_align == MERLIN_VERTICAL_ALIGN_TOP) text_y = combo->y + 2;
+        else if (combo->style.vertical_align == MERLIN_VERTICAL_ALIGN_BOTTOM)
+            text_y = combo->y + CONTROL_COMBO_HEIGHT - 18;
+    }
+    draw_clipped_text(text_x, text_y,
+        combo->enabled && combo->styled && (combo->style.flags & MERLIN_STYLE_TEXT_COLOR) ?
+            combo->style.text_color : (combo->enabled ? COLOR_BLACK : COLOR_DARK), label,
         (unsigned int)text_chars);
+    if (combo->styled && (combo->style.flags & MERLIN_STYLE_FONT_BOLD))
+        draw_clipped_text(text_x + 1, text_y,
+            combo->enabled && (combo->style.flags & MERLIN_STYLE_TEXT_COLOR) ?
+                combo->style.text_color : COLOR_BLACK, label,
+            (unsigned int)text_chars);
+    draw_custom_border(combo->x, combo->y, combo->width,
+        CONTROL_COMBO_HEIGHT, combo->styled ? &combo->style : 0);
     merlin_gui_draw_line(combo->x + combo->width - 15, combo->y + 9,
         combo->x + combo->width - 7, combo->y + 9, COLOR_BLACK);
     merlin_gui_draw_line(combo->x + combo->width - 14, combo->y + 10,
@@ -622,19 +817,57 @@ int ComboBoxDraw(MerlinComboBox *combo)
         }
         draw_bevel(x, y, combo->width, height, 0);
         merlin_gui_fill_rect(x + 2, y + 2, combo->width - 4,
-            height - 4, COLOR_WHITE);
+            height - 4, combo->styled && (combo->style.flags & MERLIN_STYLE_BGCOLOR) ?
+                combo->style.bgcolor :
+            (combo->styled && (combo->style.flags & MERLIN_STYLE_CELLBG_COLOR) ?
+                combo->style.cellbg_color : COLOR_WHITE));
         for (row = 0; row < rows; row++) {
             int index = combo->scroll + row;
             int row_y = y + 2 + row * CONTROL_ROW_HEIGHT;
             unsigned int color = combo->items[index].enabled ? COLOR_BLACK : COLOR_DARK;
             if (index == combo->selected && combo->enabled) {
                 merlin_gui_fill_rect(x + 2, row_y, combo->width - 4,
-                    CONTROL_ROW_HEIGHT, COLOR_HIGHLIGHT);
-                color = COLOR_WHITE;
+                    CONTROL_ROW_HEIGHT,
+                    combo->styled && (combo->style.flags & MERLIN_STYLE_SELECTION_BGCOLOR) ?
+                        combo->style.selection_bgcolor :
+                    (combo->styled && (combo->style.flags & MERLIN_STYLE_CELLBG_COLOR) ?
+                        combo->style.cellbg_color : COLOR_HIGHLIGHT));
+                color = combo->styled && (combo->style.flags & MERLIN_STYLE_TEXT_HIGHLIGHT_COLOR) ?
+                    combo->style.text_highlight_color : COLOR_WHITE;
+                if (combo->styled && (combo->style.flags & MERLIN_STYLE_CELL_TEXT_HIGHLIGHT_COLOR))
+                    color = combo->style.cell_text_highlight_color;
             }
-            draw_clipped_text(x + 6, row_y + 2, color,
+            {
+            int item_x = x + (combo->styled && (combo->style.flags & MERLIN_STYLE_PADDING) ?
+                combo->style.padding : 6);
+            int item_y = row_y + 2;
+            unsigned int max_item_chars = (unsigned int)((combo->width -
+                2 * (item_x - x) - 4) / 8);
+            unsigned int item_chars = (unsigned int)strlen(combo->items[index].label);
+            if (item_chars > max_item_chars) item_chars = max_item_chars;
+            if (combo->styled && (combo->style.flags & MERLIN_STYLE_TEXT_ALIGN)) {
+                int item_width = (int)item_chars * 8;
+                if (combo->style.text_align == MERLIN_TEXT_ALIGN_CENTER)
+                    item_x += ((int)max_item_chars * 8 - item_width) / 2;
+                else if (combo->style.text_align == MERLIN_TEXT_ALIGN_RIGHT)
+                    item_x += (int)max_item_chars * 8 - item_width;
+            }
+            if (combo->styled && (combo->style.flags & MERLIN_STYLE_VERTICAL_ALIGN)) {
+                if (combo->style.vertical_align == MERLIN_VERTICAL_ALIGN_TOP) item_y = row_y;
+                else if (combo->style.vertical_align == MERLIN_VERTICAL_ALIGN_BOTTOM)
+                    item_y = row_y + CONTROL_ROW_HEIGHT - 16;
+            }
+            draw_clipped_text(item_x, item_y,
+                combo->styled && index != combo->selected &&
+                    (combo->style.flags & MERLIN_STYLE_TEXT_COLOR) ?
+                    combo->style.text_color : color,
                 combo->items[index].label,
-                (unsigned int)((combo->width - 12) / 8));
+                item_chars);
+            if (combo->styled && (combo->style.flags & MERLIN_STYLE_FONT_BOLD))
+                draw_clipped_text(item_x + 1, item_y, color,
+                    combo->items[index].label,
+                    item_chars);
+            }
         }
     }
     return 0;

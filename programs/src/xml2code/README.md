@@ -54,9 +54,71 @@ for width and height. Multiple main-axis fill children share remaining space
 equally, including any indivisible pixels. Fixed-size children that do not fit
 are rejected during generation. Nested containers can also use `fill` for the
 dimension controlled by their parent.
+
+`Grid` assigns children to uniform row and column tracks. Its required
+attributes are `x`, `y`, `width`, `height`, `rows`, and `columns`; `row-gap`,
+`column-gap`, and `padding` default to zero. Each direct child gives `row` and
+`column` (zero-based), and may give `rowspan` and `colspan` (default 1). Child
+`width` and `height` default to `fill`, or may be fixed pixel sizes. Spans
+cannot overlap or extend beyond the declared tracks. Grid dimensions must
+leave at least one pixel in each track.
+
+`Table` is a bordered row-major layout. It requires `x`, `y`, `width`,
+`height`, `rows`, and `columns`; each `<Row>` must contain exactly that many
+`<Cell>` elements. A cell may be empty or contain one widget or nested
+container. Cell widgets default to filling their cell. Optional `row-gap`,
+`column-gap`, and `padding` default to 0, 0, and 4 pixels; `background`,
+`header-bg`, and `border-color` default to white, light gray, and gray.
+`<Cell header="true">` uses the header background. Table tracks are equal by
+default; `table-layout="auto"` gives columns widths based on their minimum
+content and distributes remaining space proportionally, while `fixed` keeps
+equal tracks. Table contents are compiled into static geometry and drawing
+calls; ordinary controls inside cells still receive their normal generated
+callbacks and setters.
 `bg` defaults to `0xC0C0C0`; `TextField` text defaults to empty and `max`
 defaults to 80 bytes. Lists and combo boxes start empty; generated `add_*`
 functions populate them.
+
+## Visual style attributes
+
+Visual attributes are optional on `Window`, widgets, layout containers, table
+rows, and cells. They are validated during generation and compiled into
+ordinary drawing calls and SDK control styles:
+
+```xml
+<Window title="Styled" width="480" height="300" bgcolor="0xF2F4F8"
+        text-color="0x202020" font-family="system">
+  <Button id="save" x="20" y="20" width="120" height="32"
+          text="Save" bgcolor="0xBF600C" text-color="0xFFFFFF"
+          font-weight="bold" text-align="center"
+          border-color="0x875B09" border-width="2" padding="4" />
+</Window>
+```
+
+- `bgcolor` sets a surface fill and `bgimage` sets a PNG background. PNGs are
+  read at generation time, resized to the target element, alpha-composited,
+  and embedded in generated C. Applications do not open PNG or XML files at
+  runtime. Paths are relative to the source layout file.
+- `text-color`, `font-weight="normal|bold"`, `text-align="left|center|right"`,
+  and `vertical-align="top|middle|bottom"` style text in labels and controls.
+  Window, container, table, row, and cell text styles pass down to descendants;
+  a widget's own value takes precedence.
+- `font-family` accepts `system`, `bitmap`, or `vga`. Merlin currently exposes
+  one built-in bitmap UI face; these names select that native face.
+- `padding` sets inner spacing. `border-color` and `border-width` draw a solid
+  border; width is 0 through 16 pixels.
+- `border-collapse="separate|collapse"` and `border-spacing` (one or two
+  integers in 0 through 128) control table cell gaps. Collapse sets both gaps
+  to zero. `table-layout` is
+  `fixed` (the default, equal columns) or `auto` (content-weighted columns).
+- On tables, `cellbg-color` sets the default cell surface,
+  `cell-text-highlight-color` sets selected cell/item text, and
+  `text-highlight-color` sets selected text. Controls also accept
+  `selection-bgcolor` for the selected row background. Existing `background`,
+  `header-bg`, and `border-color` Table attributes remain supported.
+
+All colors use `0xRRGGBB`. Unsupported enum values and malformed PNG paths
+produce generation errors rather than being silently ignored.
 
 Callbacks are weak no-op defaults. Interactive IDs receive `on_ID_click()`
 and `on_ID_change()` hooks. A `TextField` may also set `onchange="function"`
@@ -155,6 +217,27 @@ space without hand-calculating every child coordinate:
   <CheckBox id="updates" width="fill" height="28"
             text="Check for updates" />
 </VBox>
+
+<Grid x="20" y="270" width="520" height="96" rows="2" columns="2"
+      row-gap="8" column-gap="8" padding="4">
+  <Label id="first_name_label" row="0" column="0" color="0x202020"
+         text="First name" />
+  <TextField id="first_name" row="0" column="1" max="64" />
+  <Button id="save" row="1" column="0" colspan="2" text="Save" />
+</Grid>
+
+<Table x="20" y="380" width="520" height="72" rows="2" columns="2">
+  <Row>
+    <Cell header="true"><Label id="name_heading" color="0x202020"
+                                  text="Name" /></Cell>
+    <Cell header="true"><Label id="type_heading" color="0x202020"
+                                  text="Type" /></Cell>
+  </Row>
+  <Row>
+    <Cell><Label id="name_value" color="0x202020" text="Merlin" /></Cell>
+    <Cell><Label id="type_value" color="0x202020" text="OS" /></Cell>
+  </Row>
+</Table>
 ```
 
 The generator resolves container geometry at build time. Generated C keeps the

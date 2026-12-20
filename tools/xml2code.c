@@ -12,21 +12,60 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "../programs/lodepng.h"
 
 #define XML_LIMIT (1024u * 1024u)
 #define MAX_WIDGETS 128
 #define MAX_CONTAINERS 64
-#define MAX_LAYOUT_NODES (MAX_WIDGETS + MAX_CONTAINERS)
+#define MAX_TABLE_CELLS 256
+#define MAX_TABLE_ROWS 32
+#define MAX_GRID_TRACKS 32
+#define MAX_LAYOUT_NODES (MAX_WIDGETS + MAX_CONTAINERS + MAX_TABLE_CELLS + MAX_TABLE_ROWS)
 #define MAX_LAYOUT_DEPTH 32
 #define MAX_CONTROLS 32
 #define MAX_FUNCTIONS 32
 #define MAX_ACTIONS 128
-#define MAX_ATTRS 16
+#define MAX_IMAGES 64
+#define MAX_IMAGE_PIXELS 786432u
+#define MAX_TOTAL_IMAGE_PIXELS 786432u
+#define MAX_ATTRS 40
 #define NAME_CAP 96
 #define VALUE_CAP 4096
 #define ID_CAP 64
 #define TEXT_CAP 1024
 #define PATH_CAP 4096
+#define IMAGE_PATH_CAP 256
+
+enum StyleAlign { STYLE_ALIGN_LEFT, STYLE_ALIGN_CENTER, STYLE_ALIGN_RIGHT };
+enum StyleVAlign { STYLE_VALIGN_TOP, STYLE_VALIGN_MIDDLE, STYLE_VALIGN_BOTTOM };
+enum StyleWeight { STYLE_WEIGHT_NORMAL, STYLE_WEIGHT_BOLD };
+enum StyleTableLayout { STYLE_TABLE_AUTO, STYLE_TABLE_FIXED };
+enum StyleCollapse { STYLE_COLLAPSE_SEPARATE, STYLE_COLLAPSE_COLLAPSE };
+
+typedef struct UiStyle {
+    unsigned int bgcolor, text_color, text_highlight_color;
+    unsigned int cellbg_color, cell_text_highlight_color;
+    unsigned int border_color;
+    unsigned int selection_bgcolor;
+    int has_bgcolor, has_text_color, has_text_highlight_color;
+    int has_cellbg_color, has_cell_text_highlight_color, has_border_color;
+    int has_selection_bgcolor;
+    int padding, border_width;
+    int has_padding, has_border_width;
+    int text_align, vertical_align, font_weight;
+    int has_text_align, has_vertical_align, has_font_weight;
+    int table_layout, border_collapse, border_spacing, border_spacing_y;
+    int has_table_layout, has_border_collapse, has_border_spacing;
+    char font_family[32];
+    char bgimage[IMAGE_PATH_CAP];
+    int image_index;
+} UiStyle;
+
+typedef struct ImageAsset {
+    char path[IMAGE_PATH_CAP];
+    unsigned int width, height;
+    unsigned int *pixels;
+} ImageAsset;
 
 typedef enum WidgetKind {
     W_RECT, W_LABEL, W_BUTTON, W_CHECKBOX, W_RADIO_BUTTON,
@@ -42,12 +81,14 @@ typedef struct Widget {
     char text[VALUE_CAP];
     int x, y, width, height, max, group_id, checked;
     unsigned int color;
+    UiStyle style;
     int control_index;
     int node_index;
 } Widget;
 
 typedef enum LayoutNodeKind {
-    NODE_WIDGET, NODE_VBOX, NODE_HBOX
+    NODE_WIDGET, NODE_VBOX, NODE_HBOX, NODE_GRID, NODE_TABLE,
+    NODE_TABLE_ROW, NODE_TABLE_CELL
 } LayoutNodeKind;
 
 typedef struct LayoutNode {
@@ -55,6 +96,10 @@ typedef struct LayoutNode {
     int parent, first_child, last_child, next_sibling;
     int widget_index;
     int x, y, width, height, spacing, padding;
+    int rows, columns, row_gap, column_gap;
+    int row, column, rowspan, colspan, header;
+    unsigned int color, header_color, border_color;
+    UiStyle style;
     int fill_width, fill_height;
 } LayoutNode;
 
@@ -82,10 +127,15 @@ typedef struct Layout {
     char onload[ID_CAP];
     int width, height;
     unsigned int bg;
+    UiStyle style;
     Widget widgets[MAX_WIDGETS];
     LayoutNode nodes[MAX_LAYOUT_NODES];
     int count, controls;
     int node_count, container_count;
+    int table_cells, table_rows;
+    ImageAsset images[MAX_IMAGES];
+    int image_count;
+    size_t total_image_pixels;
     int root_first_child, root_last_child;
     XmlFunction functions[MAX_FUNCTIONS];
     Action actions[MAX_ACTIONS];
@@ -360,12 +410,27 @@ static const char *attribute(const Tag *tag, const char *name)
 static int attr_allowed(Parser *p, const Tag *tag, const char *const *allowed,
     size_t count)
 {
+    static const char *const style_attrs[] = {
+        "bgcolor", "bgimage", "text-color", "font-weight", "font-family",
+        "cellbg-color", "cell-text-highlight-color", "text-highlight-color",
+        "text-align", "vertical-align", "table-layout", "border-collapse",
+        "border-spacing", "border-color", "border-width", "selection-bgcolor",
+        "padding"
+    };
     int i; size_t j;
     for (i = 0; i < tag->attr_count; i++) {
         for (j = 0; j < count; j++) {
             if (!strcmp(tag->attrs[i].name, allowed[j])) { break; }
         }
-        if (j == count) { fail(p, "unknown attribute '%s' on <%s>", tag->attrs[i].name, tag->name); return 0; }
+        if (j == count) {
+            size_t k;
+            for (k = 0; k < sizeof(style_attrs) / sizeof(style_attrs[0]); k++) {
+                if (!strcmp(tag->attrs[i].name, style_attrs[k])) { break; }
+            }
+            if (k < sizeof(style_attrs) / sizeof(style_attrs[0])) { continue; }
+            fail(p, "unknown attribute '%s' on <%s>", tag->attrs[i].name, tag->name);
+            return 0;
+        }
     }
     return 1;
 }
@@ -434,6 +499,8 @@ static int add_layout_node(Parser *p, Layout *layout, LayoutNodeKind kind,
     node->last_child = -1;
     node->next_sibling = -1;
     node->widget_index = widget_index;
+    node->rowspan = 1;
+    node->colspan = 1;
     node->x = x;
     node->y = y;
     node->width = width;
@@ -453,6 +520,30 @@ static int add_layout_node(Parser *p, Layout *layout, LayoutNodeKind kind,
         owner->last_child = index;
     }
     return index;
+}
+
+static int parse_grid_placement(Parser *p, const Layout *layout,
+    const Tag *tag, int parent, LayoutNode *node)
+{
+    int has_row = attribute(tag, "row") != NULL;
+    int has_column = attribute(tag, "column") != NULL;
+    int has_rowspan = attribute(tag, "rowspan") != NULL;
+    int has_colspan = attribute(tag, "colspan") != NULL;
+    if (parent < 0 || node == NULL) return 0;
+    if (layout->nodes[parent].kind == NODE_GRID) {
+        if (!parse_integer(p, tag, "row", 0, 1, 0, MAX_GRID_TRACKS - 1, &node->row) ||
+            !parse_integer(p, tag, "column", 0, 1, 0, MAX_GRID_TRACKS - 1, &node->column) ||
+            !parse_integer(p, tag, "rowspan", 1, 0, 1, MAX_GRID_TRACKS, &node->rowspan) ||
+            !parse_integer(p, tag, "colspan", 1, 0, 1, MAX_GRID_TRACKS, &node->colspan)) {
+            return 0;
+        }
+        return 1;
+    }
+    if (has_row || has_column || has_rowspan || has_colspan) {
+        fail(p, "row, column, rowspan, and colspan are only valid for direct children of Grid");
+        return 0;
+    }
+    return 1;
 }
 
 static int parse_boolean(Parser *p, const Tag *tag, const char *name,
@@ -485,6 +576,134 @@ static int parse_color(Parser *p, const Tag *tag, const char *name,
         value = (value << 4) | (unsigned long)d;
     }
     *out = (unsigned int)value; return 1;
+}
+
+static int parse_style(Parser *p, const Tag *tag, UiStyle *style)
+{
+    const char *value;
+    memset(style, 0, sizeof(*style));
+    style->image_index = -1;
+    style->text_align = STYLE_ALIGN_LEFT;
+    style->vertical_align = STYLE_VALIGN_MIDDLE;
+    style->font_weight = STYLE_WEIGHT_NORMAL;
+    style->table_layout = STYLE_TABLE_FIXED;
+    style->border_collapse = STYLE_COLLAPSE_SEPARATE;
+    if (!parse_color(p, tag, "bgcolor", 0, 0, &style->bgcolor) ||
+        !parse_color(p, tag, "text-color", 0, 0, &style->text_color) ||
+        !parse_color(p, tag, "text-highlight-color", 0, 0xffffffu,
+            &style->text_highlight_color) ||
+        !parse_color(p, tag, "cellbg-color", 0, 0xffffffu,
+            &style->cellbg_color) ||
+        !parse_color(p, tag, "cell-text-highlight-color", 0, 0xffffffu,
+            &style->cell_text_highlight_color) ||
+        !parse_color(p, tag, "border-color", 0, 0, &style->border_color) ||
+        !parse_color(p, tag, "selection-bgcolor", 0, 0x000080u,
+            &style->selection_bgcolor)) {
+        return 0;
+    }
+    style->has_bgcolor = attribute(tag, "bgcolor") != NULL;
+    style->has_text_color = attribute(tag, "text-color") != NULL;
+    style->has_text_highlight_color = attribute(tag, "text-highlight-color") != NULL;
+    style->has_cellbg_color = attribute(tag, "cellbg-color") != NULL;
+    style->has_cell_text_highlight_color =
+        attribute(tag, "cell-text-highlight-color") != NULL;
+    style->has_border_color = attribute(tag, "border-color") != NULL;
+    style->has_selection_bgcolor = attribute(tag, "selection-bgcolor") != NULL;
+    if (!parse_integer(p, tag, "padding", 0, 0, 0, 256, &style->padding) ||
+        !parse_integer(p, tag, "border-width", 1, 0, 0, 16, &style->border_width)) {
+        return 0;
+    }
+    style->has_padding = attribute(tag, "padding") != NULL;
+    style->has_border_width = attribute(tag, "border-width") != NULL;
+    if (style->has_border_width && !style->has_border_color) {
+        style->border_color = 0x808080u;
+        style->has_border_color = 1;
+    }
+    value = attribute(tag, "text-align");
+    if (value != NULL) {
+        style->has_text_align = 1;
+        if (!strcmp(value, "left")) style->text_align = STYLE_ALIGN_LEFT;
+        else if (!strcmp(value, "center")) style->text_align = STYLE_ALIGN_CENTER;
+        else if (!strcmp(value, "right")) style->text_align = STYLE_ALIGN_RIGHT;
+        else { fail(p, "text-align must be left, center, or right"); return 0; }
+    }
+    value = attribute(tag, "vertical-align");
+    if (value != NULL) {
+        style->has_vertical_align = 1;
+        if (!strcmp(value, "top")) style->vertical_align = STYLE_VALIGN_TOP;
+        else if (!strcmp(value, "middle") || !strcmp(value, "center"))
+            style->vertical_align = STYLE_VALIGN_MIDDLE;
+        else if (!strcmp(value, "bottom")) style->vertical_align = STYLE_VALIGN_BOTTOM;
+        else { fail(p, "vertical-align must be top, middle, or bottom"); return 0; }
+    }
+    value = attribute(tag, "font-weight");
+    if (value != NULL) {
+        style->has_font_weight = 1;
+        if (!strcmp(value, "normal") || !strcmp(value, "400"))
+            style->font_weight = STYLE_WEIGHT_NORMAL;
+        else if (!strcmp(value, "bold") || !strcmp(value, "700"))
+            style->font_weight = STYLE_WEIGHT_BOLD;
+        else { fail(p, "font-weight must be normal, bold, 400, or 700"); return 0; }
+    }
+    value = attribute(tag, "font-family");
+    if (value != NULL) {
+        if (strcmp(value, "system") && strcmp(value, "bitmap") && strcmp(value, "vga")) {
+            fail(p, "font-family currently supports system, bitmap, or vga"); return 0;
+        }
+        strcpy(style->font_family, value);
+    }
+    value = attribute(tag, "table-layout");
+    if (value != NULL) {
+        style->has_table_layout = 1;
+        if (!strcmp(value, "auto")) style->table_layout = STYLE_TABLE_AUTO;
+        else if (!strcmp(value, "fixed")) style->table_layout = STYLE_TABLE_FIXED;
+        else { fail(p, "table-layout must be auto or fixed"); return 0; }
+    }
+    value = attribute(tag, "border-collapse");
+    if (value != NULL) {
+        style->has_border_collapse = 1;
+        if (!strcmp(value, "separate")) style->border_collapse = STYLE_COLLAPSE_SEPARATE;
+        else if (!strcmp(value, "collapse")) style->border_collapse = STYLE_COLLAPSE_COLLAPSE;
+        else { fail(p, "border-collapse must be separate or collapse"); return 0; }
+    }
+    value = attribute(tag, "border-spacing");
+    if (value != NULL) {
+        char *end;
+        long first, second;
+        if (*value == '\0') { fail(p, "border-spacing cannot be empty"); return 0; }
+        errno = 0; first = strtol(value, &end, 10);
+        if (errno == ERANGE || end == value || first < 0 || first > 128) {
+            fail(p, "border-spacing must contain one or two integers in 0..128");
+            return 0;
+        }
+        while (xml_space((unsigned char)*end)) end++;
+        if (*end == '\0') second = first;
+        else {
+            const char *second_start = end;
+            errno = 0; second = strtol(second_start, &end, 10);
+            if (errno == ERANGE || end == second_start || second < 0 || second > 128) {
+                fail(p, "border-spacing must contain one or two integers in 0..128");
+                return 0;
+            }
+            while (xml_space((unsigned char)*end)) end++;
+            if (*end != '\0') {
+                fail(p, "border-spacing must contain one or two integers in 0..128");
+                return 0;
+            }
+        }
+        style->border_spacing = (int)first;
+        style->border_spacing_y = (int)second;
+        style->has_border_spacing = 1;
+    }
+    value = attribute(tag, "bgimage");
+    if (value != NULL) {
+        if (value[0] == '\0' || strlen(value) >= sizeof(style->bgimage)) {
+            fail(p, "bgimage must be a nonempty PNG path under %u bytes",
+                (unsigned int)sizeof(style->bgimage)); return 0;
+        }
+        strcpy(style->bgimage, value);
+    }
+    return 1;
 }
 
 static int c_identifier(const char *s)
@@ -545,14 +764,14 @@ static int radio_group_id(const Layout *layout, const char *name)
 static int add_widget(Parser *p, Layout *layout, WidgetKind kind,
     const Tag *tag, int parent)
 {
-    static const char *const rect_attrs[] = { "x", "y", "width", "height", "color" };
-    static const char *const label_attrs[] = { "id", "x", "y", "width", "height", "color", "text" };
-    static const char *const button_attrs[] = { "id", "x", "y", "width", "height", "text", "onclick" };
-    static const char *const checkbox_attrs[] = { "id", "x", "y", "width", "height", "text", "checked", "onclick", "onchange" };
-    static const char *const radio_attrs[] = { "id", "x", "y", "width", "height", "text", "checked", "group", "onclick", "onchange" };
-    static const char *const field_attrs[] = { "id", "x", "y", "width", "height", "text", "max", "onchange" };
-    static const char *const list_attrs[] = { "id", "x", "y", "width", "height" };
-    static const char *const combo_attrs[] = { "id", "x", "y", "width" };
+    static const char *const rect_attrs[] = { "x", "y", "width", "height", "color", "row", "column", "rowspan", "colspan" };
+    static const char *const label_attrs[] = { "id", "x", "y", "width", "height", "color", "text", "row", "column", "rowspan", "colspan" };
+    static const char *const button_attrs[] = { "id", "x", "y", "width", "height", "text", "onclick", "row", "column", "rowspan", "colspan" };
+    static const char *const checkbox_attrs[] = { "id", "x", "y", "width", "height", "text", "checked", "onclick", "onchange", "row", "column", "rowspan", "colspan" };
+    static const char *const radio_attrs[] = { "id", "x", "y", "width", "height", "text", "checked", "group", "onclick", "onchange", "row", "column", "rowspan", "colspan" };
+    static const char *const field_attrs[] = { "id", "x", "y", "width", "height", "text", "max", "onchange", "row", "column", "rowspan", "colspan" };
+    static const char *const list_attrs[] = { "id", "x", "y", "width", "height", "row", "column", "rowspan", "colspan" };
+    static const char *const combo_attrs[] = { "id", "x", "y", "width", "row", "column", "rowspan", "colspan" };
     const char *const *allowed = NULL; size_t allowed_count = 0;
     const char *id = NULL, *text = NULL, *onclick = NULL, *onchange = NULL, *group = NULL;
     Widget *w; int fill_width = 0, fill_height = 0, width_required = 0;
@@ -574,11 +793,14 @@ static int add_widget(Parser *p, Layout *layout, WidgetKind kind,
         return 0;
     }
     if (parent >= 0 && layout->nodes[parent].kind != NODE_VBOX &&
-        layout->nodes[parent].kind != NODE_HBOX) {
-        fail(p, "widgets may only be placed inside VBox or HBox");
+        layout->nodes[parent].kind != NODE_HBOX &&
+        layout->nodes[parent].kind != NODE_GRID &&
+        layout->nodes[parent].kind != NODE_TABLE_CELL) {
+        fail(p, "widgets must be placed in a VBox, HBox, Grid, or Table Cell");
         return 0;
     }
     w = &layout->widgets[layout->count]; memset(w, 0, sizeof(*w)); w->kind = kind;
+    if (!parse_style(p, tag, &w->style)) { return 0; }
     if (kind != W_RECT) {
         id = required_attr(p, tag, "id");
         if (id == NULL) { return 0; }
@@ -634,8 +856,11 @@ static int add_widget(Parser *p, Layout *layout, WidgetKind kind,
         kind == W_TEXT_FIELD || kind == W_LIST_BOX ||
         (kind == W_LABEL && parent >= 0);
     if (kind == W_COMBO_BOX) {
-        if (!parse_dimension(p, tag, "width", 1, 0, 1024, parent >= 0,
-            &w->width, &fill_width)) { return 0; }
+        if (parent >= 0 && (layout->nodes[parent].kind == NODE_GRID ||
+            layout->nodes[parent].kind == NODE_TABLE_CELL) &&
+            attribute(tag, "width") == NULL) { fill_width = 1; }
+        else if (!parse_dimension(p, tag, "width", 1, 0, 1024,
+            parent >= 0, &w->width, &fill_width)) { return 0; }
         w->height = 24;
     } else if (kind == W_LABEL && parent < 0) {
         if (!parse_dimension(p, tag, "width", 0, 0, 1024, 0,
@@ -643,15 +868,26 @@ static int add_widget(Parser *p, Layout *layout, WidgetKind kind,
             !parse_dimension(p, tag, "height", 0, 16, 768, 0,
                 &w->height, &fill_height)) { return 0; }
     } else if (width_required || height_required) {
-        if (!parse_dimension(p, tag, "width", width_required, 0, 1024,
-                parent >= 0, &w->width, &fill_width) ||
-            !parse_dimension(p, tag, "height", height_required, 0, 768,
+        int default_fill = parent >= 0 &&
+            (layout->nodes[parent].kind == NODE_GRID ||
+             layout->nodes[parent].kind == NODE_TABLE_CELL);
+        if (default_fill && attribute(tag, "width") == NULL) fill_width = 1;
+        else if (!parse_dimension(p, tag, "width", width_required, 0, 1024,
+                parent >= 0, &w->width, &fill_width)) { return 0; }
+        if (default_fill && attribute(tag, "height") == NULL) fill_height = 1;
+        else if (!parse_dimension(p, tag, "height", height_required, 0, 768,
                 parent >= 0, &w->height, &fill_height)) { return 0; }
     }
     if (!parse_integer(p, tag, "x", 0, parent < 0, 0, 1024, &w->x) ||
         !parse_integer(p, tag, "y", 0, parent < 0, 0, 768, &w->y)) { return 0; }
     if (kind == W_RECT || kind == W_LABEL) {
         if (!parse_color(p, tag, "color", 1, 0, &w->color)) { return 0; }
+        if (kind == W_LABEL && w->style.has_text_color)
+            w->color = w->style.text_color;
+        if (kind == W_RECT && w->style.has_bgcolor)
+            w->color = w->style.bgcolor;
+        else if (kind == W_RECT && w->style.has_cellbg_color)
+            w->color = w->style.cellbg_color;
     }
     if (kind == W_LABEL || button_widget_kind(kind) || kind == W_TEXT_FIELD) {
         text = attribute(tag, "text");
@@ -660,6 +896,10 @@ static int add_widget(Parser *p, Layout *layout, WidgetKind kind,
         if (strlen(text) >= sizeof(w->text)) { fail(p, "text on widget '%s' is too long", w->id); return 0; }
         if (kind == W_TEXT_FIELD && !text_is_single_line(text)) { fail(p, "TextField '%s' text must be single-line", w->id); return 0; }
         strcpy(w->text, text);
+    }
+    if (kind == W_LABEL && parent < 0) {
+        if (w->width == 0) w->width = (int)strlen(w->text) * 8;
+        if (w->height == 0) w->height = 16;
     }
     if (kind == W_TEXT_FIELD) {
         if (!parse_integer(p, tag, "max", 80, 0, 2, 1024, &w->max)) { return 0; }
@@ -674,6 +914,9 @@ static int add_widget(Parser *p, Layout *layout, WidgetKind kind,
         fill_width, fill_height);
     if (node_index < 0) { return 0; }
     w->node_index = node_index;
+    if (parent >= 0 &&
+        !parse_grid_placement(p, layout, tag, parent,
+            &layout->nodes[node_index])) { return 0; }
     layout->count++;
     return 1;
 }
@@ -686,7 +929,8 @@ static int parse_container(Parser *p, Layout *layout, const Tag *tag,
     int parent, int depth)
 {
     static const char *const attrs[] = {
-        "x", "y", "width", "height", "spacing", "padding"
+        "x", "y", "width", "height", "spacing", "padding",
+        "row", "column", "rowspan", "colspan"
     };
     LayoutNodeKind kind;
     int x, y, width, height, spacing, padding, node;
@@ -708,25 +952,325 @@ static int parse_container(Parser *p, Layout *layout, const Tag *tag,
         return 0;
     }
     if (parent >= 0 && layout->nodes[parent].kind != NODE_VBOX &&
-        layout->nodes[parent].kind != NODE_HBOX) {
-        fail(p, "layout containers may only be nested in VBox or HBox");
+        layout->nodes[parent].kind != NODE_HBOX &&
+        layout->nodes[parent].kind != NODE_GRID &&
+        layout->nodes[parent].kind != NODE_TABLE_CELL) {
+        fail(p, "layout containers must be inside a layout container, Grid, or Table Cell");
         return 0;
     }
     if (!attr_allowed(p, tag, attrs, sizeof(attrs) / sizeof(attrs[0]))) { return 0; }
     if (!parse_integer(p, tag, "x", 0, parent < 0, 0, 1024, &x) ||
-        !parse_integer(p, tag, "y", 0, parent < 0, 0, 768, &y) ||
-        !parse_dimension(p, tag, "width", 1, 0, 1024, parent >= 0,
-            &width, &fill_width) ||
-        !parse_dimension(p, tag, "height", 1, 0, 768, parent >= 0,
-            &height, &fill_height) ||
-        !parse_integer(p, tag, "spacing", 0, 0, 0, 256, &spacing) ||
+        !parse_integer(p, tag, "y", 0, parent < 0, 0, 768, &y)) { return 0; }
+    if (parent >= 0 && (layout->nodes[parent].kind == NODE_GRID ||
+        layout->nodes[parent].kind == NODE_TABLE_CELL)) {
+        if (attribute(tag, "width") == NULL) fill_width = 1;
+        else if (!parse_dimension(p, tag, "width", 1, 0, 1024, 1,
+            &width, &fill_width)) { return 0; }
+        if (attribute(tag, "height") == NULL) fill_height = 1;
+        else if (!parse_dimension(p, tag, "height", 1, 0, 768, 1,
+            &height, &fill_height)) { return 0; }
+    } else if (!parse_dimension(p, tag, "width", 1, 0, 1024,
+        parent >= 0, &width, &fill_width) ||
+        !parse_dimension(p, tag, "height", 1, 0, 768,
+        parent >= 0, &height, &fill_height)) { return 0; }
+    if (!parse_integer(p, tag, "spacing", 0, 0, 0, 256, &spacing) ||
         !parse_integer(p, tag, "padding", 0, 0, 0, 256, &padding)) { return 0; }
     kind = !strcmp(tag->name, "VBox") ? NODE_VBOX : NODE_HBOX;
     node = add_layout_node(p, layout, kind, parent, -1, x, y, width, height,
         spacing, padding, fill_width, fill_height);
     if (node < 0) { return 0; }
+    if (!parse_style(p, tag, &layout->nodes[node].style)) { return 0; }
+    if (layout->nodes[node].style.has_padding) {
+        layout->nodes[node].padding = layout->nodes[node].style.padding;
+    }
+    if (parent >= 0 && !parse_grid_placement(p, layout, tag, parent,
+        &layout->nodes[node])) { return 0; }
     layout->container_count++;
     return parse_layout_children(p, layout, node, tag->name, depth + 1);
+}
+
+static int parse_grid(Parser *p, Layout *layout, const Tag *tag, int parent,
+    int depth)
+{
+    static const char *const attrs[] = {
+        "x", "y", "width", "height", "rows", "columns", "row-gap",
+        "column-gap", "padding", "row", "column", "rowspan", "colspan"
+    };
+    int x, y, width, height, rows, columns, row_gap, column_gap, padding;
+    int fill_width = 0, fill_height = 0, node;
+    if (tag->self_closing) { fail(p, "<Grid> must contain placed children"); return 0; }
+    if (depth >= MAX_LAYOUT_DEPTH) {
+        fail(p, "layout container nesting exceeds %d levels", MAX_LAYOUT_DEPTH);
+        return 0;
+    }
+    if (layout->container_count >= MAX_CONTAINERS) {
+        fail(p, "layout exceeds %d layout containers", MAX_CONTAINERS);
+        return 0;
+    }
+    if (parent >= 0 && layout->nodes[parent].kind != NODE_VBOX &&
+        layout->nodes[parent].kind != NODE_HBOX &&
+        layout->nodes[parent].kind != NODE_GRID &&
+        layout->nodes[parent].kind != NODE_TABLE_CELL) {
+        fail(p, "Grid must be inside a layout container or Table Cell");
+        return 0;
+    }
+    if (parent >= 0 && (attribute(tag, "x") != NULL || attribute(tag, "y") != NULL)) {
+        fail(p, "nested Grid is positioned by its parent; omit x and y");
+        return 0;
+    }
+    if (!attr_allowed(p, tag, attrs, sizeof(attrs) / sizeof(attrs[0])) ||
+        !parse_integer(p, tag, "x", 0, parent < 0, 0, 1024, &x) ||
+        !parse_integer(p, tag, "y", 0, parent < 0, 0, 768, &y)) { return 0; }
+    if (parent >= 0 && (layout->nodes[parent].kind == NODE_GRID ||
+        layout->nodes[parent].kind == NODE_TABLE_CELL)) {
+        if (attribute(tag, "width") == NULL) fill_width = 1;
+        else if (!parse_dimension(p, tag, "width", 1, 0, 1024, 1,
+            &width, &fill_width)) { return 0; }
+        if (attribute(tag, "height") == NULL) fill_height = 1;
+        else if (!parse_dimension(p, tag, "height", 1, 0, 768, 1,
+            &height, &fill_height)) { return 0; }
+    } else if (!parse_dimension(p, tag, "width", 1, 0, 1024,
+            parent >= 0, &width, &fill_width) ||
+        !parse_dimension(p, tag, "height", 1, 0, 768,
+            parent >= 0, &height, &fill_height)) { return 0; }
+    if (!parse_integer(p, tag, "rows", 0, 1, 1, MAX_GRID_TRACKS, &rows) ||
+        !parse_integer(p, tag, "columns", 0, 1, 1, MAX_GRID_TRACKS, &columns) ||
+        !parse_integer(p, tag, "row-gap", 0, 0, 0, 256, &row_gap) ||
+        !parse_integer(p, tag, "column-gap", 0, 0, 0, 256, &column_gap) ||
+        !parse_integer(p, tag, "padding", 0, 0, 0, 256, &padding)) { return 0; }
+    node = add_layout_node(p, layout, NODE_GRID, parent, -1, x, y, width,
+        height, 0, padding, fill_width, fill_height);
+    if (node < 0) { return 0; }
+    if (!parse_style(p, tag, &layout->nodes[node].style)) { return 0; }
+    if (layout->nodes[node].style.has_padding) {
+        layout->nodes[node].padding = layout->nodes[node].style.padding;
+    }
+    layout->nodes[node].rows = rows;
+    layout->nodes[node].columns = columns;
+    layout->nodes[node].row_gap = row_gap;
+    layout->nodes[node].column_gap = column_gap;
+    if (parent >= 0 && !parse_grid_placement(p, layout, tag, parent,
+        &layout->nodes[node])) { return 0; }
+    layout->container_count++;
+    return parse_layout_children(p, layout, node, "Grid", depth + 1);
+}
+
+static int parse_table_cell(Parser *p, Layout *layout, int row_node,
+    const Tag *tag, int depth)
+{
+    static const char *const attrs[] = { "header" };
+    int node, header = 0, first_child;
+    if (!attr_allowed(p, tag, attrs, sizeof(attrs) / sizeof(attrs[0])) ||
+        !parse_boolean(p, tag, "header", 0, &header)) { return 0; }
+    if (layout->table_cells >= MAX_TABLE_CELLS) {
+        fail(p, "layout exceeds %d Table cells", MAX_TABLE_CELLS);
+        return 0;
+    }
+    node = add_layout_node(p, layout, NODE_TABLE_CELL, row_node, -1,
+        0, 0, 0, 0, 0, 0, 0, 0);
+    if (node < 0) { return 0; }
+    if (!parse_style(p, tag, &layout->nodes[node].style)) { return 0; }
+    layout->nodes[node].header = header;
+    if (layout->nodes[node].style.has_padding)
+        layout->nodes[node].padding = layout->nodes[node].style.padding;
+    layout->table_cells++;
+    if (!tag->self_closing &&
+        !parse_layout_children(p, layout, node, "Cell", depth + 1)) { return 0; }
+    first_child = layout->nodes[node].first_child;
+    if (first_child >= 0 && layout->nodes[first_child].next_sibling >= 0) {
+        fail(p, "each Table Cell may contain at most one widget or nested container");
+        return 0;
+    }
+    return 1;
+}
+
+static int parse_table_row(Parser *p, Layout *layout, int table_node,
+    const Tag *tag, int depth)
+{
+    int node, cells = 0;
+    if (!attr_allowed(p, tag, NULL, 0)) {
+        if (!p->error[0]) fail(p, "<Row> must contain Table Cells");
+        return 0;
+    }
+    if (tag->self_closing) {
+        fail(p, "<Row> must have no attributes and must contain Table Cells");
+        return 0;
+    }
+    if (layout->table_rows >= MAX_TABLE_ROWS) {
+        fail(p, "layout exceeds %d Table rows", MAX_TABLE_ROWS);
+        return 0;
+    }
+    node = add_layout_node(p, layout, NODE_TABLE_ROW, table_node, -1,
+        0, 0, 0, 0, 0, 0, 0, 0);
+    if (node < 0) { return 0; }
+    if (!parse_style(p, tag, &layout->nodes[node].style)) { return 0; }
+    layout->table_rows++;
+    for (;;) {
+        Tag child;
+        skip_misc(p);
+        if (p->error[0]) { return 0; }
+        if (at_end(p)) { fail(p, "missing </Row>"); return 0; }
+        if (starts_with(p, "</")) {
+            char close_name[NAME_CAP];
+            take(p); take(p);
+            if (!read_name(p, close_name, sizeof(close_name))) { return 0; }
+            skip_space(p);
+            if (take(p) != '>') { fail(p, "expected '>' after closing tag"); return 0; }
+            if (strcmp(close_name, "Row")) {
+                fail(p, "expected </Row>, found </%s>", close_name);
+                return 0;
+            }
+            break;
+        }
+        if (peek(p) != '<') {
+            if (!xml_space(peek(p))) { fail(p, "Table rows may only contain Cell elements"); return 0; }
+            take(p); continue;
+        }
+        if (!parse_tag(p, &child)) { return 0; }
+        if (strcmp(child.name, "Cell")) {
+            fail(p, "<Row> may only contain <Cell> elements");
+            return 0;
+        }
+        if (cells >= MAX_GRID_TRACKS) {
+            fail(p, "Table row exceeds %d columns", MAX_GRID_TRACKS);
+            return 0;
+        }
+        if (!parse_table_cell(p, layout, node, &child, depth + 1)) { return 0; }
+        layout->nodes[layout->nodes[node].last_child].column = cells;
+        cells++;
+    }
+    if (cells != layout->nodes[table_node].columns) {
+        fail(p, "Table Row contains %d Cells; Table requires %d", cells,
+            layout->nodes[table_node].columns);
+        return 0;
+    }
+    return 1;
+}
+
+static int parse_table(Parser *p, Layout *layout, const Tag *tag, int parent,
+    int depth)
+{
+    static const char *const attrs[] = {
+        "x", "y", "width", "height", "rows", "columns", "row-gap",
+        "column-gap", "padding", "background", "header-bg", "border-color",
+        "row", "column", "rowspan", "colspan"
+    };
+    int x, y, width, height, rows, columns, row_gap, column_gap, padding;
+    int fill_width = 0, fill_height = 0, node, found_rows = 0;
+    if (tag->self_closing) { fail(p, "<Table> must contain Row elements"); return 0; }
+    if (depth >= MAX_LAYOUT_DEPTH) {
+        fail(p, "layout container nesting exceeds %d levels", MAX_LAYOUT_DEPTH);
+        return 0;
+    }
+    if (layout->container_count >= MAX_CONTAINERS) {
+        fail(p, "layout exceeds %d layout containers", MAX_CONTAINERS);
+        return 0;
+    }
+    if (parent >= 0 && layout->nodes[parent].kind != NODE_VBOX &&
+        layout->nodes[parent].kind != NODE_HBOX &&
+        layout->nodes[parent].kind != NODE_GRID &&
+        layout->nodes[parent].kind != NODE_TABLE_CELL) {
+        fail(p, "Table must be inside a layout container, Grid, or Table Cell");
+        return 0;
+    }
+    if (parent >= 0 && (attribute(tag, "x") != NULL || attribute(tag, "y") != NULL)) {
+        fail(p, "nested Table is positioned by its parent; omit x and y");
+        return 0;
+    }
+    if (!attr_allowed(p, tag, attrs, sizeof(attrs) / sizeof(attrs[0])) ||
+        !parse_integer(p, tag, "x", 0, parent < 0, 0, 1024, &x) ||
+        !parse_integer(p, tag, "y", 0, parent < 0, 0, 768, &y)) { return 0; }
+    if (parent >= 0 && (layout->nodes[parent].kind == NODE_GRID ||
+        layout->nodes[parent].kind == NODE_TABLE_CELL)) {
+        if (attribute(tag, "width") == NULL) fill_width = 1;
+        else if (!parse_dimension(p, tag, "width", 1, 0, 1024, 1,
+            &width, &fill_width)) { return 0; }
+        if (attribute(tag, "height") == NULL) fill_height = 1;
+        else if (!parse_dimension(p, tag, "height", 1, 0, 768, 1,
+            &height, &fill_height)) { return 0; }
+    } else if (!parse_dimension(p, tag, "width", 1, 0, 1024,
+            parent >= 0, &width, &fill_width) ||
+        !parse_dimension(p, tag, "height", 1, 0, 768,
+            parent >= 0, &height, &fill_height)) { return 0; }
+    if (!parse_integer(p, tag, "rows", 0, 1, 1, MAX_TABLE_ROWS, &rows) ||
+        !parse_integer(p, tag, "columns", 0, 1, 1, MAX_GRID_TRACKS, &columns) ||
+        !parse_integer(p, tag, "row-gap", 0, 0, 0, 256, &row_gap) ||
+        !parse_integer(p, tag, "column-gap", 0, 0, 0, 256, &column_gap) ||
+        !parse_integer(p, tag, "padding", 4, 0, 0, 256, &padding)) { return 0; }
+    if (rows * columns > MAX_TABLE_CELLS) {
+        fail(p, "Table exceeds %d total cells", MAX_TABLE_CELLS);
+        return 0;
+    }
+    node = add_layout_node(p, layout, NODE_TABLE, parent, -1, x, y, width,
+        height, 0, padding, fill_width, fill_height);
+    if (node < 0) { return 0; }
+    if (!parse_style(p, tag, &layout->nodes[node].style)) { return 0; }
+    if (layout->nodes[node].style.has_padding) {
+        layout->nodes[node].padding = layout->nodes[node].style.padding;
+    }
+    layout->nodes[node].rows = rows;
+    layout->nodes[node].columns = columns;
+    layout->nodes[node].row_gap = row_gap;
+    layout->nodes[node].column_gap = column_gap;
+    if (layout->nodes[node].style.has_border_spacing) {
+        layout->nodes[node].column_gap = layout->nodes[node].style.border_spacing;
+        layout->nodes[node].row_gap = layout->nodes[node].style.border_spacing_y;
+    }
+    if (layout->nodes[node].style.border_collapse == STYLE_COLLAPSE_COLLAPSE) {
+        layout->nodes[node].column_gap = 0;
+        layout->nodes[node].row_gap = 0;
+    }
+    if (!parse_color(p, tag, "background", 0, 0xffffffu,
+        &layout->nodes[node].color) ||
+        !parse_color(p, tag, "header-bg", 0, 0xd8dde6u,
+        &layout->nodes[node].header_color) ||
+        !parse_color(p, tag, "border-color", 0, 0x808080u,
+        &layout->nodes[node].border_color)) { return 0; }
+    if (layout->nodes[node].style.has_bgcolor)
+        layout->nodes[node].color = layout->nodes[node].style.bgcolor;
+    if (layout->nodes[node].style.has_border_color)
+        layout->nodes[node].border_color = layout->nodes[node].style.border_color;
+    if (parent >= 0 && !parse_grid_placement(p, layout, tag, parent,
+        &layout->nodes[node])) { return 0; }
+    layout->container_count++;
+    for (;;) {
+        Tag child;
+        skip_misc(p);
+        if (p->error[0]) { return 0; }
+        if (at_end(p)) { fail(p, "missing </Table>"); return 0; }
+        if (starts_with(p, "</")) {
+            char close_name[NAME_CAP];
+            take(p); take(p);
+            if (!read_name(p, close_name, sizeof(close_name))) { return 0; }
+            skip_space(p);
+            if (take(p) != '>') { fail(p, "expected '>' after closing tag"); return 0; }
+            if (strcmp(close_name, "Table")) {
+                fail(p, "expected </Table>, found </%s>", close_name);
+                return 0;
+            }
+            break;
+        }
+        if (peek(p) != '<') {
+            if (!xml_space(peek(p))) { fail(p, "Table may only contain Row elements"); return 0; }
+            take(p); continue;
+        }
+        if (!parse_tag(p, &child)) { return 0; }
+        if (strcmp(child.name, "Row")) {
+            fail(p, "<Table> may only contain <Row> elements");
+            return 0;
+        }
+        if (found_rows >= rows) {
+            fail(p, "Table contains more rows than its rows attribute");
+            return 0;
+        }
+        if (!parse_table_row(p, layout, node, &child, depth + 1)) { return 0; }
+        found_rows++;
+    }
+    if (found_rows != rows) {
+        fail(p, "Table contains %d Rows; its rows attribute is %d", found_rows, rows);
+        return 0;
+    }
+    return 1;
 }
 
 static int parse_layout_children(Parser *p, Layout *layout, int parent,
@@ -769,6 +1313,10 @@ static int parse_layout_children(Parser *p, Layout *layout, int parent,
             if (!parse_function(p, layout, &tag)) { return 0; }
         } else if (!strcmp(tag.name, "VBox") || !strcmp(tag.name, "HBox")) {
             if (!parse_container(p, layout, &tag, parent, depth)) { return 0; }
+        } else if (!strcmp(tag.name, "Grid")) {
+            if (!parse_grid(p, layout, &tag, parent, depth)) { return 0; }
+        } else if (!strcmp(tag.name, "Table")) {
+            if (!parse_table(p, layout, &tag, parent, depth)) { return 0; }
         } else {
             WidgetKind kind;
             if (!tag.self_closing) {
@@ -793,6 +1341,238 @@ static int parse_layout_children(Parser *p, Layout *layout, int parent,
 }
 
 static int resolve_layout_node(Parser *p, Layout *layout, int index,
+    int depth);
+
+static int apply_node_bounds(Layout *layout, int node_index)
+{
+    const LayoutNode *node = &layout->nodes[node_index];
+    if (node->kind == NODE_WIDGET) {
+        Widget *widget = &layout->widgets[node->widget_index];
+        widget->x = node->x;
+        widget->y = node->y;
+        widget->width = node->width;
+        widget->height = node->height;
+    }
+    return 1;
+}
+
+static int resolve_grid(Parser *p, Layout *layout, int index, int depth)
+{
+    LayoutNode *grid = &layout->nodes[index];
+    unsigned char occupied[MAX_GRID_TRACKS][MAX_GRID_TRACKS] = {{ 0 }};
+    int inner_width = grid->width - 2 * grid->padding;
+    int inner_height = grid->height - 2 * grid->padding;
+    int track_width, track_height, width_remainder, height_remainder;
+    int available_width, available_height, child, row, column;
+    if (depth > MAX_LAYOUT_DEPTH) {
+        fail(p, "layout container nesting exceeds %d levels", MAX_LAYOUT_DEPTH);
+        return 0;
+    }
+    if (inner_width <= 0 || inner_height <= 0) {
+        fail(p, "Grid is too small for its padding");
+        return 0;
+    }
+    available_width = inner_width - (grid->columns - 1) * grid->column_gap;
+    available_height = inner_height - (grid->rows - 1) * grid->row_gap;
+    if (available_width < grid->columns || available_height < grid->rows) {
+        fail(p, "Grid gaps leave no positive size for every row and column");
+        return 0;
+    }
+    track_width = available_width / grid->columns;
+    track_height = available_height / grid->rows;
+    width_remainder = available_width % grid->columns;
+    height_remainder = available_height % grid->rows;
+    for (child = grid->first_child; child >= 0;
+        child = layout->nodes[child].next_sibling) {
+        LayoutNode *item = &layout->nodes[child];
+        int end_row = item->row + item->rowspan;
+        int end_column = item->column + item->colspan;
+        int cell_x, cell_y, cell_width = 0, cell_height = 0;
+        if (item->row < 0 || item->column < 0 || item->rowspan < 1 ||
+            item->colspan < 1 || end_row > grid->rows ||
+            end_column > grid->columns) {
+            fail(p, "Grid child row/column span lies outside the declared tracks");
+            return 0;
+        }
+        for (row = item->row; row < end_row; row++) {
+            for (column = item->column; column < end_column; column++) {
+                if (occupied[row][column]) {
+                    fail(p, "Grid children overlap at row %d, column %d", row, column);
+                    return 0;
+                }
+                occupied[row][column] = 1;
+            }
+        }
+        cell_x = grid->x + grid->padding;
+        for (column = 0; column < item->column; column++)
+            cell_x += track_width + (column < width_remainder ? 1 : 0) + grid->column_gap;
+        for (column = item->column; column < end_column; column++)
+            cell_width += track_width + (column < width_remainder ? 1 : 0) +
+                (column + 1 < end_column ? grid->column_gap : 0);
+        cell_y = grid->y + grid->padding;
+        for (row = 0; row < item->row; row++)
+            cell_y += track_height + (row < height_remainder ? 1 : 0) + grid->row_gap;
+        for (row = item->row; row < end_row; row++)
+            cell_height += track_height + (row < height_remainder ? 1 : 0) +
+                (row + 1 < end_row ? grid->row_gap : 0);
+        if (item->fill_width) item->width = cell_width;
+        if (item->fill_height) item->height = cell_height;
+        if (item->width <= 0 || item->height <= 0 ||
+            item->width > cell_width || item->height > cell_height) {
+            fail(p, "Grid child is larger than its row/column span");
+            return 0;
+        }
+        item->x = cell_x;
+        item->y = cell_y;
+        apply_node_bounds(layout, child);
+        if (!resolve_layout_node(p, layout, child, depth + 1)) return 0;
+    }
+    return 1;
+}
+
+static int resolve_table_cell(Parser *p, Layout *layout, int index, int depth)
+{
+    LayoutNode *cell = &layout->nodes[index];
+    int child = cell->first_child;
+    int inner_width = cell->width - 2 * cell->padding;
+    int inner_height = cell->height - 2 * cell->padding;
+    LayoutNode *item;
+    if (child < 0) return 1;
+    if (inner_width <= 0 || inner_height <= 0) {
+        fail(p, "Table Cell is too small for its padding");
+        return 0;
+    }
+    item = &layout->nodes[child];
+    if (item->fill_width) item->width = inner_width;
+    if (item->fill_height) item->height = inner_height;
+    if (item->width <= 0 || item->height <= 0 ||
+        item->width > inner_width || item->height > inner_height) {
+        fail(p, "Table Cell child is larger than its padded cell");
+        return 0;
+    }
+    item->x = cell->x + cell->padding;
+    item->y = cell->y + cell->padding;
+    apply_node_bounds(layout, child);
+    return resolve_layout_node(p, layout, child, depth + 1);
+}
+
+static int measure_node_min_width(const Layout *layout, int index)
+{
+    const LayoutNode *node = &layout->nodes[index];
+    int child;
+    int width = 0;
+    if (node->kind == NODE_WIDGET) {
+        const Widget *widget = &layout->widgets[node->widget_index];
+        if (widget->kind == W_RECT) width = widget->width;
+        else if (widget->kind == W_LABEL || button_widget_kind(widget->kind))
+            width = (int)strlen(widget->text) * 8 + 12;
+        else if (widget->kind == W_TEXT_FIELD) width = 48;
+        else if (widget->kind == W_COMBO_BOX) width = 40;
+        else width = 24;
+        if (widget->style.has_padding) width += 2 * widget->style.padding;
+        if (widget->width > width) width = widget->width;
+        return width;
+    }
+    if (node->kind == NODE_HBOX) width = node->padding * 2;
+    else width = node->padding * 2;
+    for (child = node->first_child; child >= 0;
+        child = layout->nodes[child].next_sibling) {
+        int child_width = measure_node_min_width(layout, child);
+        if (node->kind == NODE_HBOX) width += child_width;
+        else if (child_width > width) width = child_width;
+    }
+    if (node->kind == NODE_HBOX && node->first_child >= 0) {
+        int count = 0;
+        for (child = node->first_child; child >= 0;
+            child = layout->nodes[child].next_sibling) count++;
+        width += (count - 1) * node->spacing;
+    }
+    if (node->width > width) width = node->width;
+    return width < 1 ? 1 : width;
+}
+
+static int resolve_table(Parser *p, Layout *layout, int index, int depth)
+{
+    LayoutNode *table = &layout->nodes[index];
+    int available_width = table->width - (table->columns - 1) * table->column_gap;
+    int available_height = table->height - (table->rows - 1) * table->row_gap;
+    int cell_width, cell_height, width_remainder, height_remainder;
+    int column_width[MAX_GRID_TRACKS];
+    int row_index = 0, row_node;
+    if (depth > MAX_LAYOUT_DEPTH) {
+        fail(p, "layout container nesting exceeds %d levels", MAX_LAYOUT_DEPTH);
+        return 0;
+    }
+    if (available_width < table->columns || available_height < table->rows) {
+        fail(p, "Table gaps leave no positive size for every cell");
+        return 0;
+    }
+    if (table->style.has_table_layout && table->style.table_layout == STYLE_TABLE_AUTO) {
+        int minimum[MAX_GRID_TRACKS];
+        int total_minimum = 0;
+        int remainder;
+        int column;
+        for (column = 0; column < table->columns; column++) minimum[column] = 1;
+        for (row_node = table->first_child; row_node >= 0;
+            row_node = layout->nodes[row_node].next_sibling) {
+            int cell_node;
+            for (cell_node = layout->nodes[row_node].first_child; cell_node >= 0;
+                cell_node = layout->nodes[cell_node].next_sibling) {
+                const LayoutNode *cell = &layout->nodes[cell_node];
+                int cell_padding = cell->style.has_padding ? cell->style.padding : table->padding;
+                int preferred = cell->first_child < 0 ? 1 :
+                    measure_node_min_width(layout, cell->first_child) + 2 * cell_padding;
+                if (preferred > minimum[cell->column]) minimum[cell->column] = preferred;
+            }
+        }
+        for (column = 0; column < table->columns; column++) total_minimum += minimum[column];
+        if (total_minimum > available_width) {
+            fail(p, "Table content needs %d pixels but its width provides %d", total_minimum, available_width);
+            return 0;
+        }
+        remainder = available_width - total_minimum;
+        for (column = 0; column < table->columns; column++) {
+            int extra = (column + 1 == table->columns) ? remainder :
+                ((available_width - total_minimum) * minimum[column]) / total_minimum;
+            column_width[column] = minimum[column] + extra;
+            remainder -= extra;
+        }
+    } else {
+        cell_width = available_width / table->columns;
+        width_remainder = available_width % table->columns;
+        for (row_node = 0; row_node < table->columns; row_node++)
+            column_width[row_node] = cell_width + (row_node < width_remainder ? 1 : 0);
+    }
+    cell_height = available_height / table->rows;
+    height_remainder = available_height % table->rows;
+    for (row_node = table->first_child; row_node >= 0;
+        row_node = layout->nodes[row_node].next_sibling, row_index++) {
+        LayoutNode *row = &layout->nodes[row_node];
+        int column_index = 0, cell_node;
+        row->x = table->x;
+        row->y = table->y + row_index * (cell_height + table->row_gap) +
+            (row_index < height_remainder ? row_index : height_remainder);
+        row->width = table->width;
+        row->height = cell_height + (row_index < height_remainder ? 1 : 0);
+        for (cell_node = row->first_child; cell_node >= 0;
+            cell_node = layout->nodes[cell_node].next_sibling, column_index++) {
+            LayoutNode *cell = &layout->nodes[cell_node];
+            int cell_x = table->x;
+            int col;
+            for (col = 0; col < column_index; col++)
+                cell_x += column_width[col] + table->column_gap;
+            cell->x = cell_x;
+            cell->y = row->y;
+            cell->width = column_width[column_index];
+            cell->height = row->height;
+            if (!cell->style.has_padding) cell->padding = table->padding;
+            if (!resolve_table_cell(p, layout, cell_node, depth + 1)) return 0;
+        }
+    }
+    return 1;
+}
+
+static int resolve_layout_node(Parser *p, Layout *layout, int index,
     int depth)
 {
     LayoutNode *container = &layout->nodes[index];
@@ -803,6 +1583,13 @@ static int resolve_layout_node(Parser *p, Layout *layout, int index,
         return 0;
     }
     if (container->kind == NODE_WIDGET) { return 1; }
+    if (container->kind == NODE_GRID) return resolve_grid(p, layout, index, depth);
+    if (container->kind == NODE_TABLE) return resolve_table(p, layout, index, depth);
+    if (container->kind == NODE_TABLE_CELL) return resolve_table_cell(p, layout, index, depth);
+    if (container->kind != NODE_VBOX && container->kind != NODE_HBOX) {
+        fail(p, "internal layout contains a Table Row outside Table resolution");
+        return 0;
+    }
     vertical = container->kind == NODE_VBOX;
     inner_width = container->width - 2 * container->padding;
     inner_height = container->height - 2 * container->padding;
@@ -1339,6 +2126,7 @@ static int parse_layout(Parser *p, Layout *layout)
     if (strcmp(tag.name, "Window")) { fail(p, "root element must be <Window>"); return 0; }
     if (tag.self_closing) { fail(p, "<Window> must contain a layout"); return 0; }
     if (!attr_allowed(p, &tag, window_attrs, sizeof(window_attrs)/sizeof(window_attrs[0]))) { return 0; }
+    if (!parse_style(p, &tag, &layout->style)) { return 0; }
     title = required_attr(p, &tag, "title");
     if (title == NULL || strlen(title) == 0 || strlen(title) > 31 || !text_is_single_line(title)) {
         if (!p->error[0]) { fail(p, "Window title must contain 1..31 single-line bytes (Merlin SDK limit)"); }
@@ -1356,9 +2144,25 @@ static int parse_layout(Parser *p, Layout *layout)
     if (!parse_integer(p, &tag, "width", 0, 1, 64, 1024, &layout->width) ||
         !parse_integer(p, &tag, "height", 0, 1, 48, 768, &layout->height) ||
         !parse_color(p, &tag, "bg", 0, 0xc0c0c0u, &layout->bg)) { return 0; }
+    if (layout->style.has_bgcolor) layout->bg = layout->style.bgcolor;
+    else if (layout->style.has_cellbg_color) layout->bg = layout->style.cellbg_color;
     layout->root_first_child = -1;
     layout->root_last_child = -1;
     if (!parse_layout_children(p, layout, -1, "Window", 0)) { return 0; }
+    if (layout->style.has_padding) {
+        int child;
+        for (child = layout->root_first_child; child >= 0;
+            child = layout->nodes[child].next_sibling) {
+            LayoutNode *item = &layout->nodes[child];
+            item->x += layout->style.padding;
+            item->y += layout->style.padding;
+            if (item->x + item->width + layout->style.padding > layout->width ||
+                item->y + item->height + layout->style.padding > layout->height) {
+                fail(p, "Window padding moves a top-level item outside the client area");
+                return 0;
+            }
+        }
+    }
     closed = 1;
     if (p->error[0]) { return 0; }
     skip_misc(p);
@@ -1366,6 +2170,217 @@ static int parse_layout(Parser *p, Layout *layout)
     if (!at_end(p)) { fail(p, "content after </Window>"); return 0; }
     if (!closed || !resolve_layout(p, layout)) { return 0; }
     return validate_actions(p, layout);
+}
+
+static void inherit_text_style(UiStyle *to, const UiStyle *from)
+{
+    if (!to->has_text_color && from->has_text_color) {
+        to->text_color = from->text_color;
+        to->has_text_color = 1;
+    }
+    if (!to->has_text_highlight_color && from->has_text_highlight_color) {
+        to->text_highlight_color = from->text_highlight_color;
+        to->has_text_highlight_color = 1;
+    }
+    if (!to->has_cell_text_highlight_color && from->has_cell_text_highlight_color) {
+        to->cell_text_highlight_color = from->cell_text_highlight_color;
+        to->has_cell_text_highlight_color = 1;
+    }
+    if (!to->has_cellbg_color && from->has_cellbg_color) {
+        to->cellbg_color = from->cellbg_color;
+        to->has_cellbg_color = 1;
+    }
+    if (!to->has_selection_bgcolor && from->has_selection_bgcolor) {
+        to->selection_bgcolor = from->selection_bgcolor;
+        to->has_selection_bgcolor = 1;
+    }
+    if (!to->has_text_align && from->has_text_align) {
+        to->text_align = from->text_align; to->has_text_align = 1;
+    }
+    if (!to->has_vertical_align && from->has_vertical_align) {
+        to->vertical_align = from->vertical_align; to->has_vertical_align = 1;
+    }
+    if (!to->has_font_weight && from->has_font_weight) {
+        to->font_weight = from->font_weight; to->has_font_weight = 1;
+    }
+    if (to->font_family[0] == '\0' && from->font_family[0] != '\0')
+        strcpy(to->font_family, from->font_family);
+}
+
+static void inherit_layout_text(Layout *layout, int node_index,
+    const UiStyle *parent_style)
+{
+    LayoutNode *node = &layout->nodes[node_index];
+    UiStyle effective = node->style;
+    int child;
+    inherit_text_style(&effective, parent_style);
+    if (node->kind == NODE_TABLE_CELL && !node->style.has_bgcolor) {
+        const LayoutNode *row = &layout->nodes[node->parent];
+        const LayoutNode *table = &layout->nodes[row->parent];
+        if (node->style.has_cellbg_color) {
+            node->style.bgcolor = node->style.cellbg_color;
+            node->style.has_bgcolor = 1;
+        } else if (row->style.has_bgcolor) {
+            node->style.bgcolor = row->style.bgcolor;
+            node->style.has_bgcolor = 1;
+        } else if (parent_style->has_cellbg_color) {
+            node->style.bgcolor = parent_style->cellbg_color;
+            node->style.has_bgcolor = 1;
+        } else if (node->header) {
+            node->style.bgcolor = table->header_color;
+            node->style.has_bgcolor = 1;
+        } else {
+            node->style.bgcolor = table->color;
+            node->style.has_bgcolor = 1;
+        }
+        if (node->style.bgimage[0] == '\0' && row->style.bgimage[0] != '\0') {
+            strcpy(node->style.bgimage, row->style.bgimage);
+            node->style.image_index = -1;
+        }
+        effective.bgcolor = node->style.bgcolor;
+        effective.has_bgcolor = 1;
+    }
+    if (node->kind == NODE_WIDGET) {
+        Widget *widget = &layout->widgets[node->widget_index];
+        UiStyle widget_style = widget->style;
+        inherit_text_style(&widget_style, &effective);
+        widget->style = widget_style;
+        return;
+    }
+    for (child = node->first_child; child >= 0;
+        child = layout->nodes[child].next_sibling) {
+        inherit_layout_text(layout, child, &effective);
+    }
+}
+
+static void apply_table_styles(Layout *layout)
+{
+    int node;
+    for (node = layout->root_first_child; node >= 0;
+        node = layout->nodes[node].next_sibling)
+        inherit_layout_text(layout, node, &layout->style);
+}
+
+static int make_asset_path(const char *input, const char *relative,
+    char *output, size_t capacity)
+{
+    const char *slash_a = strrchr(input, '/');
+    const char *slash_b = strrchr(input, '\\');
+    const char *slash = slash_a;
+    size_t directory_length;
+    if (relative[0] == '/' || relative[0] == '\\' ||
+        (isalpha((unsigned char)relative[0]) && relative[1] == ':')) {
+        if (strlen(relative) >= capacity) return 0;
+        strcpy(output, relative);
+        return 1;
+    }
+    if (slash_b != NULL && (slash == NULL || slash_b > slash)) slash = slash_b;
+    directory_length = slash == NULL ? 0 : (size_t)(slash - input + 1);
+    if (directory_length + strlen(relative) >= capacity) return 0;
+    if (directory_length != 0) memcpy(output, input, directory_length);
+    strcpy(output + directory_length, relative);
+    return 1;
+}
+
+static int load_style_asset(Layout *layout, UiStyle *style, const char *input,
+    int width, int height)
+{
+    char path[PATH_CAP];
+    unsigned char *decoded = NULL;
+    unsigned source_width = 0, source_height = 0;
+    unsigned error;
+    size_t pixels, i;
+    int asset_index;
+    if (style->bgimage[0] == '\0') return 1;
+    if (width <= 0 || height <= 0 || (unsigned long long)width * height > MAX_IMAGE_PIXELS) {
+        fprintf(stderr, "xml2code: bgimage target must be 1..%u pixels\n",
+            (unsigned int)MAX_IMAGE_PIXELS);
+        return 0;
+    }
+    if (!make_asset_path(input, style->bgimage, path, sizeof(path))) {
+        fprintf(stderr, "xml2code: bgimage path is too long\n"); return 0;
+    }
+    for (asset_index = 0; asset_index < layout->image_count; asset_index++) {
+        ImageAsset *asset = &layout->images[asset_index];
+        if (asset->width == (unsigned int)width && asset->height == (unsigned int)height &&
+            !strcmp(asset->path, path)) {
+            style->image_index = asset_index; return 1;
+        }
+    }
+    if (layout->image_count >= MAX_IMAGES) {
+        fprintf(stderr, "xml2code: layout exceeds %d embedded PNG assets\n", MAX_IMAGES);
+        return 0;
+    }
+    error = lodepng_decode32_file(&decoded, &source_width, &source_height, path);
+    if (error != 0 || decoded == NULL || source_width == 0 || source_height == 0 ||
+        (unsigned long long)source_width * source_height > 16777216ull) {
+        fprintf(stderr, "xml2code: cannot decode bgimage '%s' (PNG error %u)\n",
+            path, error);
+        free(decoded); return 0;
+    }
+    pixels = (size_t)width * (size_t)height;
+    if (layout->total_image_pixels + pixels > MAX_TOTAL_IMAGE_PIXELS) {
+        fprintf(stderr, "xml2code: embedded PNGs exceed %u total pixels\n",
+            (unsigned int)MAX_TOTAL_IMAGE_PIXELS);
+        free(decoded); return 0;
+    }
+    layout->images[layout->image_count].pixels =
+        (unsigned int *)malloc(pixels * sizeof(unsigned int));
+    if (layout->images[layout->image_count].pixels == NULL) {
+        fprintf(stderr, "xml2code: out of memory embedding bgimage '%s'\n", path);
+        free(decoded); return 0;
+    }
+    for (i = 0; i < pixels; i++) {
+        unsigned x = (unsigned)(i % (size_t)width);
+        unsigned y = (unsigned)(i / (size_t)width);
+        unsigned sx = (unsigned)(((unsigned long long)x * source_width) / (unsigned)width);
+        unsigned sy = (unsigned)(((unsigned long long)y * source_height) / (unsigned)height);
+        size_t source = ((size_t)sy * source_width + sx) * 4;
+        unsigned alpha = decoded[source + 3];
+        unsigned base = style->has_bgcolor ? style->bgcolor : layout->bg;
+        unsigned br = (base >> 16) & 255, bg = (base >> 8) & 255, bb = base & 255;
+        unsigned r = (decoded[source] * alpha + br * (255 - alpha) + 127) / 255;
+        unsigned g = (decoded[source + 1] * alpha + bg * (255 - alpha) + 127) / 255;
+        unsigned b = (decoded[source + 2] * alpha + bb * (255 - alpha) + 127) / 255;
+        layout->images[layout->image_count].pixels[i] = (r << 16) | (g << 8) | b;
+    }
+    free(decoded);
+    if (strlen(path) >= sizeof(layout->images[0].path)) {
+        fprintf(stderr, "xml2code: bgimage path is too long\n");
+        free(layout->images[layout->image_count].pixels);
+        layout->images[layout->image_count].pixels = NULL;
+        return 0;
+    }
+    strcpy(layout->images[layout->image_count].path, path);
+    layout->images[layout->image_count].width = (unsigned int)width;
+    layout->images[layout->image_count].height = (unsigned int)height;
+    style->image_index = layout->image_count++;
+    layout->total_image_pixels += pixels;
+    return 1;
+}
+
+static int load_layout_images(Layout *layout, const char *input)
+{
+    int i;
+    if (!load_style_asset(layout, &layout->style, input,
+        layout->width, layout->height)) return 0;
+    for (i = 0; i < layout->node_count; i++) {
+        LayoutNode *node = &layout->nodes[i];
+        if (!load_style_asset(layout, &node->style, input,
+            node->width, node->height)) return 0;
+    }
+    for (i = 0; i < layout->count; i++) {
+        Widget *widget = &layout->widgets[i];
+        if (!load_style_asset(layout, &widget->style, input,
+            widget->width, widget->height)) return 0;
+    }
+    return 1;
+}
+
+static void free_layout_images(Layout *layout)
+{
+    int i;
+    for (i = 0; i < layout->image_count; i++) free(layout->images[i].pixels);
 }
 
 static void c_string(FILE *out, const char *s)
@@ -1419,6 +2434,108 @@ static int make_prefix(const char *stem, char *out, size_t cap)
     }
     out[prefix + n] = '\0';
     return 1;
+}
+
+static void emit_image_assets(FILE *out, const Layout *layout)
+{
+    int image;
+    for (image = 0; image < layout->image_count; image++) {
+        const ImageAsset *asset = &layout->images[image];
+        size_t count = (size_t)asset->width * asset->height;
+        size_t pixel;
+        fprintf(out, "static const unsigned int xml2code_bgimage_%d[%lu] = {\n",
+            image, (unsigned long)count);
+        for (pixel = 0; pixel < count; pixel++) {
+            if (pixel % 8 == 0) fputs("    ", out);
+            fprintf(out, "0x%06Xu,%s", asset->pixels[pixel],
+                pixel % 8 == 7 || pixel + 1 == count ? "\n" : " ");
+        }
+        fputs("};\n\n", out);
+    }
+}
+
+static int is_control(const Widget *w);
+
+static int style_for_control(const UiStyle *style)
+{
+    return style->has_bgcolor || style->has_text_color ||
+        style->has_text_highlight_color || style->has_cellbg_color ||
+        style->has_cell_text_highlight_color || style->has_selection_bgcolor ||
+        style->has_border_color || style->has_text_align ||
+        style->has_vertical_align || style->font_weight == STYLE_WEIGHT_BOLD ||
+        style->has_padding || style->has_border_width || style->image_index >= 0;
+}
+
+static void emit_control_style(FILE *out, const Widget *widget)
+{
+    const UiStyle *style = &widget->style;
+    unsigned int flags = 0;
+    if (!style_for_control(style) || !is_control(widget)) return;
+    if (style->has_bgcolor) flags |= 1u;
+    if (style->has_text_color) flags |= 2u;
+    if (style->has_text_highlight_color) flags |= 4u;
+    if (style->has_cellbg_color) flags |= 8u;
+    if (style->has_cell_text_highlight_color) flags |= 16u;
+    if (style->has_border_color) flags |= 32u;
+    if (style->has_selection_bgcolor) flags |= 64u;
+    if (style->has_text_align) flags |= 128u;
+    if (style->has_vertical_align) flags |= 256u;
+    if (style->font_weight == STYLE_WEIGHT_BOLD) flags |= 512u;
+    if (style->has_padding) flags |= 1024u;
+    if (style->has_border_width) flags |= 2048u;
+    if (style->image_index >= 0) flags |= 4096u;
+    fprintf(out, "    { MerlinUIStyle xml_style_%s; memset(&xml_style_%s, 0, sizeof(xml_style_%s));\n",
+        widget->id, widget->id, widget->id);
+    fprintf(out, "      xml_style_%s.flags = %uu;\n", widget->id, flags);
+    if (style->has_bgcolor) fprintf(out, "      xml_style_%s.bgcolor = 0x%06Xu;\n", widget->id, style->bgcolor);
+    if (style->has_text_color) fprintf(out, "      xml_style_%s.text_color = 0x%06Xu;\n", widget->id, style->text_color);
+    if (style->has_text_highlight_color) fprintf(out, "      xml_style_%s.text_highlight_color = 0x%06Xu;\n", widget->id, style->text_highlight_color);
+    if (style->has_cellbg_color) fprintf(out, "      xml_style_%s.cellbg_color = 0x%06Xu;\n", widget->id, style->cellbg_color);
+    if (style->has_cell_text_highlight_color) fprintf(out, "      xml_style_%s.cell_text_highlight_color = 0x%06Xu;\n", widget->id, style->cell_text_highlight_color);
+    if (style->has_border_color) fprintf(out, "      xml_style_%s.border_color = 0x%06Xu;\n", widget->id, style->border_color);
+    if (style->has_selection_bgcolor) fprintf(out, "      xml_style_%s.selection_bgcolor = 0x%06Xu;\n", widget->id, style->selection_bgcolor);
+    if (style->has_text_align) fprintf(out, "      xml_style_%s.text_align = %d;\n", widget->id, style->text_align);
+    if (style->has_vertical_align) fprintf(out, "      xml_style_%s.vertical_align = %d;\n", widget->id, style->vertical_align);
+    if (style->font_weight == STYLE_WEIGHT_BOLD) fprintf(out, "      xml_style_%s.font_weight = MERLIN_FONT_WEIGHT_BOLD;\n", widget->id);
+    if (style->has_padding) fprintf(out, "      xml_style_%s.padding = %d;\n", widget->id, style->padding);
+    if (style->has_border_width) fprintf(out, "      xml_style_%s.border_width = %d;\n", widget->id, style->border_width);
+    if (style->image_index >= 0) {
+        fprintf(out, "      xml_style_%s.bgimage = xml2code_bgimage_%d; xml_style_%s.image_width = %d; xml_style_%s.image_height = %d;\n",
+            widget->id, style->image_index, widget->id, widget->width,
+            widget->id, widget->height);
+    }
+    if (button_widget_kind(widget->kind))
+        fprintf(out, "      if (merlin_gui_button_set_style(&ui->button_%s, &xml_style_%s) < 0) goto fail; }\n",
+            widget->id, widget->id);
+    else if (widget->kind == W_TEXT_FIELD)
+        fprintf(out, "      if (TextFieldSetStyle(ui->textfield_%s, &xml_style_%s) < 0) goto fail; }\n",
+            widget->id, widget->id);
+    else if (widget->kind == W_LIST_BOX)
+        fprintf(out, "      if (ListBoxSetStyle(ui->listbox_%s, &xml_style_%s) < 0) goto fail; }\n",
+            widget->id, widget->id);
+    else if (widget->kind == W_COMBO_BOX)
+        fprintf(out, "      if (ComboBoxSetStyle(ui->combobox_%s, &xml_style_%s) < 0) goto fail; }\n",
+            widget->id, widget->id);
+}
+
+static void emit_border(FILE *out, int x, int y, int width, int height,
+    const UiStyle *style)
+{
+    int thickness;
+    if (!style->has_border_color || width <= 0 || height <= 0) return;
+    thickness = style->has_border_width ? style->border_width : 1;
+    if (thickness <= 0) return;
+    fprintf(out, "    { int xml2code_edge; for (xml2code_edge = 0; xml2code_edge < %d && xml2code_edge * 2 < %d && xml2code_edge * 2 < %d; xml2code_edge++) {\n"
+        "        if (merlin_gui_draw_line(%d + xml2code_edge, %d + xml2code_edge, %d - 1 - xml2code_edge, %d + xml2code_edge, 0x%06Xu) < 0 ||\n"
+        "            merlin_gui_draw_line(%d + xml2code_edge, %d + xml2code_edge, %d + xml2code_edge, %d - 1 - xml2code_edge, 0x%06Xu) < 0 ||\n"
+        "            merlin_gui_draw_line(%d + xml2code_edge, %d - 1 - xml2code_edge, %d - 1 - xml2code_edge, %d - 1 - xml2code_edge, 0x%06Xu) < 0 ||\n"
+        "            merlin_gui_draw_line(%d - 1 - xml2code_edge, %d + xml2code_edge, %d - 1 - xml2code_edge, %d - 1 - xml2code_edge, 0x%06Xu) < 0) return -1;\n"
+        "    } }\n",
+        thickness, width, height,
+        x, y, x + width, y, style->border_color,
+        x, y, x, y + height, style->border_color,
+        x, y + height, x + width, y + height, style->border_color,
+        x + width, y, x + width, y + height, style->border_color);
 }
 
 static int is_text_or_button(const Widget *w)
@@ -1547,6 +2664,7 @@ static void emit_source_preamble(FILE *out, const Layout *layout,
     int i;
     if (mode != MODE_DIRECT) fprintf(out, "/* Generated by xml2code from the layout; no runtime XML parsing. */\n#include \"%s\"\n\n", header_name);
     else fputs("/* Generated by xml2code from the layout; no runtime XML parsing. */\n#include \"merlin.h\"\n\n", out);
+    emit_image_assets(out, layout);
     if (mode != MODE_SPLIT) emit_struct(out, layout, prefix);
     emit_weak_callbacks(out, layout);
     emit_value_binding_helpers(out, layout, prefix);
@@ -1600,6 +2718,7 @@ static void emit_init(FILE *out, const Layout *layout, const char *prefix,
             fprintf(out, "    ui->combobox_%s = NewComboBox(%d, %d, %d);\n    if (ui->combobox_%s == 0 || UIAddComboBox(ui->context, ui->combobox_%s) < 0) goto fail;\n",
                 w->id, w->x, w->y, w->width, w->id, w->id);
         }
+        emit_control_style(out, w);
     }
     fputs("    ui->initialized = 1;\n", out);
     if (mode == MODE_SPLIT) {
@@ -1624,14 +2743,109 @@ static void emit_draw(FILE *out, const Layout *layout, const char *prefix,
 {
     int i; int has_controls = 0;
     fprintf(out, "static int %s_ui_draw_internal(%sUI *ui)\n{\n    if (ui == 0 || !ui->initialized) return -1;\n", prefix, prefix);
-    fprintf(out, "    if (merlin_gui_fill_rect(0, 0, %d, %d, 0x%06Xu) < 0) return -1;\n",
-        layout->width, layout->height, layout->bg);
+    if (layout->style.image_index >= 0) {
+        fprintf(out, "    if (merlin_gui_draw_pixels(0, 0, %d, %d, xml2code_bgimage_%d) < 0) return -1;\n",
+            layout->width, layout->height, layout->style.image_index);
+    } else {
+        fprintf(out, "    if (merlin_gui_fill_rect(0, 0, %d, %d, 0x%06Xu) < 0) return -1;\n",
+            layout->width, layout->height, layout->bg);
+    }
+    emit_border(out, 0, 0, layout->width, layout->height, &layout->style);
+    for (i = 0; i < layout->node_count; i++) {
+        const LayoutNode *node = &layout->nodes[i];
+        if (node->kind == NODE_TABLE) {
+            fprintf(out, "    if (merlin_gui_fill_rect(%d, %d, %d, %d, 0x%06Xu) < 0) return -1;\n",
+                node->x, node->y, node->width, node->height, node->color);
+        } else if (node->kind != NODE_WIDGET &&
+            (node->style.has_bgcolor || node->style.has_cellbg_color)) {
+            fprintf(out, "    if (merlin_gui_fill_rect(%d, %d, %d, %d, 0x%06Xu) < 0) return -1;\n",
+                node->x, node->y, node->width, node->height,
+                node->style.has_bgcolor ? node->style.bgcolor : node->style.cellbg_color);
+        }
+        if (node->kind != NODE_WIDGET && node->style.image_index >= 0) {
+            fprintf(out, "    if (merlin_gui_draw_pixels(%d, %d, %d, %d, xml2code_bgimage_%d) < 0) return -1;\n",
+                node->x, node->y, node->width, node->height,
+                node->style.image_index);
+        }
+        if (node->kind != NODE_WIDGET && node->style.has_border_color) {
+            int width = node->style.has_border_width ? node->style.border_width : 1;
+            int edge;
+            for (edge = 0; edge < width; edge++) {
+                fprintf(out, "    if (merlin_gui_draw_line(%d, %d, %d, %d, 0x%06Xu) < 0 || merlin_gui_draw_line(%d, %d, %d, %d, 0x%06Xu) < 0 || merlin_gui_draw_line(%d, %d, %d, %d, 0x%06Xu) < 0 || merlin_gui_draw_line(%d, %d, %d, %d, 0x%06Xu) < 0) return -1;\n",
+                    node->x + edge, node->y + edge, node->x + node->width - 1 - edge, node->y + edge, node->style.border_color,
+                    node->x + edge, node->y + edge, node->x + edge, node->y + node->height - 1 - edge, node->style.border_color,
+                    node->x + edge, node->y + node->height - 1 - edge, node->x + node->width - 1 - edge, node->y + node->height - 1 - edge, node->style.border_color,
+                    node->x + node->width - 1 - edge, node->y + edge, node->x + node->width - 1 - edge, node->y + node->height - 1 - edge, node->style.border_color);
+            }
+        }
+    }
+    for (i = 0; i < layout->node_count; i++) {
+        const LayoutNode *cell = &layout->nodes[i];
+        if (cell->kind == NODE_TABLE_CELL) {
+            const LayoutNode *row = &layout->nodes[cell->parent];
+            const LayoutNode *table = &layout->nodes[row->parent];
+            unsigned int background = cell->style.has_bgcolor ? cell->style.bgcolor :
+                (cell->header ? table->header_color : table->color);
+            UiStyle cell_border = cell->style;
+            if (!cell_border.has_border_color) {
+                cell_border.has_border_color = 1;
+                cell_border.border_color = table->border_color;
+            }
+            if (!cell_border.has_border_width && table->style.has_border_width) {
+                cell_border.has_border_width = 1;
+                cell_border.border_width = table->style.border_width;
+            }
+            fprintf(out, "    if (merlin_gui_fill_rect(%d, %d, %d, %d, 0x%06Xu) < 0) return -1;\n",
+                cell->x, cell->y, cell->width, cell->height, background);
+            emit_border(out, cell->x, cell->y, cell->width, cell->height,
+                &cell_border);
+            if (cell->style.image_index >= 0)
+                fprintf(out, "    if (merlin_gui_draw_pixels(%d, %d, %d, %d, xml2code_bgimage_%d) < 0) return -1;\n",
+                    cell->x, cell->y, cell->width, cell->height,
+                    cell->style.image_index);
+        }
+    }
     for (i = 0; i < layout->count; i++) {
         const Widget *w = &layout->widgets[i];
-        if (w->kind == W_RECT)
-            fprintf(out, "    if (merlin_gui_fill_rect(%d, %d, %d, %d, 0x%06Xu) < 0) return -1;\n", w->x, w->y, w->width, w->height, w->color);
-        else if (w->kind == W_LABEL)
-            fprintf(out, "    if (merlin_gui_draw_text(%d, %d, 0x%06Xu, ui->text_%s) < 0) return -1;\n", w->x, w->y, w->color, w->id);
+        if (w->kind == W_RECT) {
+            if (w->style.image_index >= 0)
+                fprintf(out, "    if (merlin_gui_draw_pixels(%d, %d, %d, %d, xml2code_bgimage_%d) < 0) return -1;\n",
+                    w->x, w->y, w->width, w->height, w->style.image_index);
+            else
+                fprintf(out, "    if (merlin_gui_fill_rect(%d, %d, %d, %d, 0x%06Xu) < 0) return -1;\n", w->x, w->y, w->width, w->height, w->color);
+            emit_border(out, w->x, w->y, w->width, w->height, &w->style);
+        } else if (w->kind == W_LABEL) {
+            int padding = w->style.has_padding ? w->style.padding : 0;
+            int label_width = w->width > 0 ? w->width : (int)strlen(w->text) * 8;
+            int label_height = w->height > 0 ? w->height : 16;
+            int text_x = w->x + padding;
+            int text_y = w->y + padding + (label_height - 2 * padding - 16) / 2;
+            unsigned int color = w->style.has_text_color ? w->style.text_color : w->color;
+            if (w->style.image_index >= 0)
+                fprintf(out, "    if (merlin_gui_draw_pixels(%d, %d, %d, %d, xml2code_bgimage_%d) < 0) return -1;\n",
+                    w->x, w->y, w->width, w->height, w->style.image_index);
+            else if (w->style.has_bgcolor || w->style.has_cellbg_color)
+                fprintf(out, "    if (merlin_gui_fill_rect(%d, %d, %d, %d, 0x%06Xu) < 0) return -1;\n",
+                    w->x, w->y, w->width, w->height,
+                    w->style.has_bgcolor ? w->style.bgcolor : w->style.cellbg_color);
+            if (w->style.has_text_align) {
+                if (w->style.text_align == STYLE_ALIGN_CENTER)
+                    text_x += (label_width - 2 * padding - (int)strlen(w->text) * 8) / 2;
+                else if (w->style.text_align == STYLE_ALIGN_RIGHT)
+                    text_x += label_width - 2 * padding - (int)strlen(w->text) * 8;
+            }
+            if (w->style.has_vertical_align) {
+                if (w->style.vertical_align == STYLE_VALIGN_TOP) text_y = w->y + padding;
+                else if (w->style.vertical_align == STYLE_VALIGN_BOTTOM)
+                    text_y = w->y + label_height - padding - 16;
+            }
+            fprintf(out, "    if (merlin_gui_draw_text(%d, %d, 0x%06Xu, ui->text_%s) < 0) return -1;\n",
+                text_x, text_y, color, w->id);
+            if (w->style.font_weight == STYLE_WEIGHT_BOLD)
+                fprintf(out, "    if (merlin_gui_draw_text(%d, %d, 0x%06Xu, ui->text_%s) < 0) return -1;\n",
+                    text_x + 1, text_y, color, w->id);
+            emit_border(out, w->x, w->y, label_width, label_height, &w->style);
+        }
         if (is_control(w)) { has_controls = 1; }
     }
     if (has_controls) fputs("    return UIDraw(ui->context);\n", out);
@@ -2025,6 +3239,12 @@ int main(int argc, char **argv)
         fprintf(stderr, "xml2code: %s\n", parser.error[0] ? parser.error : "invalid XML layout");
         free(xml); return 1;
     }
+    apply_table_styles(&layout);
+    if (!load_layout_images(&layout, input)) {
+        free_layout_images(&layout);
+        free(xml);
+        return 1;
+    }
     if (outarg != NULL) {
         if (strlen(outarg) >= sizeof(stem)) { fprintf(stderr, "xml2code: output stem is too long\n"); free(xml); return 2; }
         strcpy(stem, outarg);
@@ -2061,6 +3281,7 @@ int main(int argc, char **argv)
         }
         printf("Generated %s and %s\n", header_path, source_path);
     }
+    free_layout_images(&layout);
     free(xml);
     return 0;
 }

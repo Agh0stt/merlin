@@ -24,6 +24,13 @@ int demo_ui_set_sunset_checked(int checked);
 int demo_ui_set_classic(const char *text);
 int demo_ui_get_classic_checked(void);
 int demo_ui_set_classic_checked(int checked);
+int demo_ui_set_table_name_heading(const char *text);
+int demo_ui_set_table_type_heading(const char *text);
+int demo_ui_set_table_sample_name(const char *text);
+int demo_ui_set_table_sample_type(const char *text);
+int demo_ui_set_grid_cell_a(const char *text);
+int demo_ui_set_grid_cell_b(const char *text);
+int demo_ui_set_grid_span(const char *text);
 void on_name_click(void);
 void on_name_change(void);
 void on_hello_click(void);
@@ -40,5 +47,7 @@ void on_sunset_click(void);
 void on_sunset_change(void);
 void on_classic_click(void);
 void on_classic_change(void);
+void on_grid_span_click(void);
+void on_grid_span_change(void);
 
 #endif

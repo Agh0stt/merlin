@@ -1,20 +1,36 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<Window title="XML2Code Demo" width="640" height="420" bg="0xF2F4F8" onload="init">
+<Window title="XML2Code Demo" width="640" height="420" bg="0xF2F4F8" onload="init" text-color="0x202020" font-family="system">
   <Rect x="0" y="0" width="640" height="52" color="0x26344A" />
-  <Label id="heading" x="22" y="16" color="0xFFFFFF" text="Merlin XML UI" />
+  <Label id="heading" x="22" y="16" width="320" height="24" color="0xFFFFFF" text-color="0xFFFFFF" font-weight="bold" vertical-align="middle" text="Merlin XML UI" />
+  <Rect x="572" y="3" width="48" height="48" color="0x26344A" bgcolor="0x26344A" bgimage="../../../assets/icons/gnome/folder.png" border-color="0xFFFFFF" />
   <Label id="status" x="24" y="76" color="0x303030" text="Type in the field to see MXML value binding." />
   <HBox x="24" y="116" width="572" height="34" spacing="8">
-    <TextField id="name" width="240" height="30" text="Merlin" max="64" onchange="update_greeting" />
-    <Button id="hello" width="fill" height="34" text="Say hello" />
-    <Button id="xml_action" width="fill" height="34" text="XML action" onclick="greet" />
+    <TextField id="name" width="240" height="30" text="Merlin" max="64" onchange="update_greeting" bgcolor="0xFFFFFF" text-color="0x172235" padding="7" border-color="0x708090" />
+    <Button id="hello" width="fill" height="34" text="Say hello" bgcolor="0xBF600C" text-color="0xFFFFFF" font-weight="bold" text-align="center" border-color="0x875B09" />
+    <Button id="xml_action" width="fill" height="34" text="XML action" onclick="greet" bgcolor="0xF57900" text-color="0xFFFFFF" font-weight="bold" border-color="0x875B09" />
   </HBox>
-  <ListBox id="items" x="24" y="174" width="250" height="174" />
-  <ComboBox id="theme" x="310" y="174" width="200" />
+  <ListBox id="items" x="24" y="174" width="250" height="174" bgcolor="0xFFFDF8" text-color="0x303030" cellbg-color="0xFCE94F" text-highlight-color="0xFFFFFF" selection-bgcolor="0x875B09" border-color="0x875B09" />
+  <ComboBox id="theme" x="310" y="174" width="200" bgcolor="0xFFFDF8" text-color="0x303030" selection-bgcolor="0xBF600C" text-highlight-color="0xFFFFFF" border-color="0x875B09" />
   <CheckBox id="notifications" x="310" y="220" width="290" height="30" text="Enable notifications" checked="true" onchange="update_preferences" />
   <VBox x="310" y="258" width="290" height="66" spacing="6">
     <RadioButton id="sunset" width="fill" height="fill" text="Sunset theme" group="appearance" checked="true" onchange="update_preferences" />
     <RadioButton id="classic" width="fill" height="fill" text="Classic theme" group="appearance" onchange="update_preferences" />
   </VBox>
+  <Table x="24" y="354" width="250" height="60" rows="2" columns="2" padding="5" background="0xFFFFFF" header-bg="0xD8DDE6" border-color="0x875B09" border-width="1" border-collapse="separate" border-spacing="3" table-layout="auto" cellbg-color="0xFFF7E0" text-align="center" vertical-align="middle" text-color="0x303030" cell-text-highlight-color="0xFFFFFF">
+    <Row font-weight="bold" bgcolor="0xF0B143">
+      <Cell header="true"><Label id="table_name_heading" color="0x202020" text="Name" /></Cell>
+      <Cell header="true"><Label id="table_type_heading" color="0x202020" text="Type" /></Cell>
+    </Row>
+    <Row>
+      <Cell><Label id="table_sample_name" color="0x202020" text="MXML" /></Cell>
+      <Cell><Label id="table_sample_type" color="0x202020" text="Layout" /></Cell>
+    </Row>
+  </Table>
+  <Grid x="310" y="354" width="286" height="60" rows="2" columns="2" row-gap="4" column-gap="8" padding="2">
+    <Label id="grid_cell_a" row="0" column="0" color="0x202020" text="Grid 0,0" />
+    <Label id="grid_cell_b" row="0" column="1" color="0x202020" text="Grid 0,1" />
+    <Button id="grid_span" row="1" column="0" colspan="2" width="fill" height="fill" text="Grid span" />
+  </Grid>
   <function func-name="greet" parameters="">
     <call func-name="show_greeting"></call>
   </function>

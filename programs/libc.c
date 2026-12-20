@@ -664,6 +664,23 @@ int merlin_gui_button_init(NewButton *button, int x, int y,
     button->armed = 0;
     button->hovered = 0;
     button->group = 0;
+    memset(&button->style, 0, sizeof(button->style));
+    return 0;
+}
+
+int merlin_gui_button_set_style(NewButton *button,
+    const MerlinUIStyle *style)
+{
+    if (button == 0 || style == 0 || style->padding < 0 ||
+        style->padding > 256 || style->border_width < 0 ||
+        style->border_width > 16 ||
+        ((style->flags & MERLIN_STYLE_BGIMAGE) != 0 &&
+         (style->bgimage == 0 || style->image_width != button->width ||
+          style->image_height != button->height))) {
+        return -1;
+    }
+    button->style = *style;
+    button->flags |= MERLIN_BUTTON_STYLED;
     return 0;
 }
 
@@ -818,6 +835,10 @@ int merlin_gui_new_button(NewButton *button)
     int held;
     int checked;
     int hover;
+    int inner_width;
+    int inner_height;
+    int styled;
+    unsigned int base_color;
     unsigned int label_length;
     unsigned int label_width;
 
@@ -831,6 +852,7 @@ int merlin_gui_new_button(NewButton *button)
     if (label_length > 256) { return -1; }
     label_width = label_length * 8;
     extended = (button->flags & MERLIN_BUTTON_EXTENDED) != 0;
+    styled = (button->flags & MERLIN_BUTTON_STYLED) != 0;
     disabled = (button->flags & MERLIN_BUTTON_DISABLED) != 0;
     held = button->pressed != 0;
     checked = 0;
@@ -848,9 +870,21 @@ int merlin_gui_new_button(NewButton *button)
         held = 0;
     }
 
-    result = merlin_gui_fill_rect(button->x, button->y,
-        button->width, button->height,
-        disabled ? 0xD0D0D0 : (hover ? 0xDDEAF7 : 0xC0C0C0));
+    base_color = disabled ? 0xD0D0D0 : (hover ? 0xDDEAF7 : 0xC0C0C0);
+    if (styled && (button->style.flags & MERLIN_STYLE_SELECTION_BGCOLOR) && checked)
+        base_color = button->style.selection_bgcolor;
+    if (styled && (button->style.flags & MERLIN_STYLE_BGCOLOR))
+        base_color = button->style.bgcolor;
+    else if (styled && (button->style.flags & MERLIN_STYLE_CELLBG_COLOR))
+        base_color = button->style.cellbg_color;
+    if (styled && (button->style.flags & MERLIN_STYLE_BGIMAGE)) {
+        result = merlin_gui_draw_pixels(button->x, button->y,
+            button->style.image_width, button->style.image_height,
+            button->style.bgimage);
+    } else {
+        result = merlin_gui_fill_rect(button->x, button->y,
+            button->width, button->height, base_color);
+    }
     if (result < 0) { return result; }
 
     if (held || (checked && (extended &&
@@ -885,13 +919,35 @@ int merlin_gui_new_button(NewButton *button)
             button->y, 1, button->height, 0x000000);
     }
 
-    text_y = button->y + (button->height - 16) / 2;
+    inner_width = button->width - 2 * ((styled && (button->style.flags & MERLIN_STYLE_PADDING)) ?
+        button->style.padding : 4);
+    inner_height = button->height - 2 * ((styled && (button->style.flags & MERLIN_STYLE_PADDING)) ?
+        button->style.padding : 2);
+    if (inner_width < 1) inner_width = 1;
+    if (inner_height < 1) inner_height = 1;
+    text_y = button->y + ((styled && (button->style.flags & MERLIN_STYLE_PADDING)) ?
+        button->style.padding : 2) + (inner_height - 16) / 2;
+    if (styled && (button->style.flags & MERLIN_STYLE_VERTICAL_ALIGN)) {
+        if (button->style.vertical_align == MERLIN_VERTICAL_ALIGN_TOP)
+            text_y = button->y + ((styled && (button->style.flags & MERLIN_STYLE_PADDING)) ? button->style.padding : 2);
+        else if (button->style.vertical_align == MERLIN_VERTICAL_ALIGN_BOTTOM)
+            text_y = button->y + button->height - ((styled && (button->style.flags & MERLIN_STYLE_PADDING)) ? button->style.padding : 2) - 16;
+    }
     if ((button->flags & MERLIN_BUTTON_MERLIN_LOGO) != 0) {
         merlin_button_draw_logo(button->x + 3,
             button->y + (button->height - 16) / 2);
         text_x = button->x + 23;
     } else {
-        text_x = button->x + (button->width - (int)label_width) / 2;
+        text_x = button->x + ((styled && (button->style.flags & MERLIN_STYLE_PADDING)) ?
+            button->style.padding : 4);
+        if (styled && (button->style.flags & MERLIN_STYLE_TEXT_ALIGN)) {
+            if (button->style.text_align == MERLIN_TEXT_ALIGN_CENTER)
+                text_x += (inner_width - (int)label_width) / 2;
+            else if (button->style.text_align == MERLIN_TEXT_ALIGN_RIGHT)
+                text_x += inner_width - (int)label_width;
+        } else {
+            text_x += (inner_width - (int)label_width) / 2;
+        }
     }
     if (extended && (button->type == MERLIN_BUTTON_TYPE_CHECKBOX ||
         button->type == MERLIN_BUTTON_TYPE_RADIO)) {
@@ -924,7 +980,39 @@ int merlin_gui_new_button(NewButton *button)
         }
         text_x = mark_x + 18;
     }
-    return merlin_gui_draw_text(text_x, text_y, text_color, button->label);
+    if (styled && (button->style.flags & MERLIN_STYLE_TEXT_COLOR)) {
+        text_color = (int)button->style.text_color;
+    }
+    if (styled && checked && (button->style.flags & MERLIN_STYLE_TEXT_HIGHLIGHT_COLOR))
+        text_color = (int)button->style.text_highlight_color;
+    else if (styled && checked && (button->style.flags & MERLIN_STYLE_CELL_TEXT_HIGHLIGHT_COLOR))
+        text_color = (int)button->style.cell_text_highlight_color;
+    if (disabled) text_color = 0x777777;
+    if (styled && (button->style.flags & MERLIN_STYLE_BORDER_COLOR)) {
+        int edge;
+        int border = (styled && (button->style.flags & MERLIN_STYLE_BORDER_WIDTH)) ?
+            button->style.border_width : 1;
+        for (edge = 0; edge < border; edge++) {
+            merlin_gui_draw_line(button->x + edge, button->y + edge,
+                button->x + button->width - 1 - edge, button->y + edge,
+                button->style.border_color);
+            merlin_gui_draw_line(button->x + edge, button->y + edge,
+                button->x + edge, button->y + button->height - 1 - edge,
+                button->style.border_color);
+            merlin_gui_draw_line(button->x + edge, button->y + button->height - 1 - edge,
+                button->x + button->width - 1 - edge, button->y + button->height - 1 - edge,
+                button->style.border_color);
+            merlin_gui_draw_line(button->x + button->width - 1 - edge, button->y + edge,
+                button->x + button->width - 1 - edge, button->y + button->height - 1 - edge,
+                button->style.border_color);
+        }
+    }
+    result = merlin_gui_draw_text(text_x, text_y, text_color, button->label);
+    if (result < 0) return result;
+    if (styled && (button->style.flags & MERLIN_STYLE_FONT_BOLD)) {
+        return merlin_gui_draw_text(text_x + 1, text_y, text_color, button->label);
+    }
+    return 0;
 }
 
 int merlin_gui_button_event(NewButton *button,

@@ -68,6 +68,55 @@ typedef struct merlin_window_event {
     unsigned int dropped_events;
 } merlin_window_event;
 
+/* Optional, additive retained-control styling.  A zero flags field keeps the
+ * original Merlin widget appearance and behavior. Pixel images are RGB32
+ * arrays generated into the application by xml2code (no runtime asset I/O). */
+typedef struct MerlinUIStyle {
+    unsigned int flags;
+    unsigned int bgcolor;
+    unsigned int text_color;
+    unsigned int text_highlight_color;
+    unsigned int cellbg_color;
+    unsigned int cell_text_highlight_color;
+    unsigned int border_color;
+    unsigned int selection_bgcolor;
+    int text_align;
+    int vertical_align;
+    int font_weight;
+    int padding;
+    int border_width;
+    int image_width;
+    int image_height;
+    const unsigned int *bgimage;
+} MerlinUIStyle;
+
+enum {
+    MERLIN_STYLE_BGCOLOR = 1u,
+    MERLIN_STYLE_TEXT_COLOR = 2u,
+    MERLIN_STYLE_TEXT_HIGHLIGHT_COLOR = 4u,
+    MERLIN_STYLE_CELLBG_COLOR = 8u,
+    MERLIN_STYLE_CELL_TEXT_HIGHLIGHT_COLOR = 16u,
+    MERLIN_STYLE_BORDER_COLOR = 32u,
+    MERLIN_STYLE_SELECTION_BGCOLOR = 64u,
+    MERLIN_STYLE_TEXT_ALIGN = 128u,
+    MERLIN_STYLE_VERTICAL_ALIGN = 256u,
+    MERLIN_STYLE_FONT_BOLD = 512u,
+    MERLIN_STYLE_PADDING = 1024u,
+    MERLIN_STYLE_BORDER_WIDTH = 2048u,
+    MERLIN_STYLE_BGIMAGE = 4096u
+};
+
+enum {
+    MERLIN_TEXT_ALIGN_LEFT = 0,
+    MERLIN_TEXT_ALIGN_CENTER = 1,
+    MERLIN_TEXT_ALIGN_RIGHT = 2,
+    MERLIN_VERTICAL_ALIGN_TOP = 0,
+    MERLIN_VERTICAL_ALIGN_MIDDLE = 1,
+    MERLIN_VERTICAL_ALIGN_BOTTOM = 2,
+    MERLIN_FONT_WEIGHT_NORMAL = 0,
+    MERLIN_FONT_WEIGHT_BOLD = 1
+};
+
 /*
  * NewButton keeps its original seven fields and click behavior. Call
  * merlin_gui_button_init() to enable the additive type/state API: push,
@@ -89,12 +138,14 @@ typedef struct NewButton {
     int armed;
     int hovered;
     int group;
+    MerlinUIStyle style;
 } NewButton;
 
 enum {
     MERLIN_BUTTON_MERLIN_LOGO = 1,
     MERLIN_BUTTON_DISABLED = 2,
-    MERLIN_BUTTON_NONCLICKABLE = 4
+    MERLIN_BUTTON_NONCLICKABLE = 4,
+    MERLIN_BUTTON_STYLED = 8
 };
 #define MERLIN_BUTTON_EXTENDED 0x80000000u
 
@@ -183,6 +234,8 @@ int merlin_gui_draw_text(int x, int y, unsigned int color,
     const char *text);
 int merlin_gui_button_init(NewButton *button, int x, int y,
     int width, int height, const char *label, unsigned int flags);
+int merlin_gui_button_set_style(NewButton *button,
+    const MerlinUIStyle *style);
 int merlin_gui_button_set_type(NewButton *button, int type, int group);
 int merlin_gui_button_set_enabled(NewButton *button, int enabled);
 int merlin_gui_button_set_clickable(NewButton *button, int clickable);
@@ -287,6 +340,7 @@ int TextFieldSetReadOnly(MerlinTextField *field, int read_only);
 int TextFieldSetEnabled(MerlinTextField *field, int enabled);
 int TextFieldSetBounds(MerlinTextField *field, int x, int y,
     int width, int height);
+int TextFieldSetStyle(MerlinTextField *field, const MerlinUIStyle *style);
 int TextFieldDraw(MerlinTextField *field);
 void TextFieldDestroy(MerlinTextField *field);
 
@@ -300,6 +354,7 @@ int ListBoxGetSelectedValue(const MerlinListBox *list, int *value);
 int ListBoxSetEnabled(MerlinListBox *list, int enabled);
 int ListBoxSetBounds(MerlinListBox *list, int x, int y,
     int width, int height);
+int ListBoxSetStyle(MerlinListBox *list, const MerlinUIStyle *style);
 int ListBoxScroll(MerlinListBox *list, int rows);
 int ListBoxDraw(MerlinListBox *list);
 void ListBoxDestroy(MerlinListBox *list);
@@ -313,6 +368,7 @@ int ComboBoxGetSelectedIndex(const MerlinComboBox *combo);
 int ComboBoxGetSelectedValue(const MerlinComboBox *combo, int *value);
 int ComboBoxSetEnabled(MerlinComboBox *combo, int enabled);
 int ComboBoxSetBounds(MerlinComboBox *combo, int x, int y, int width);
+int ComboBoxSetStyle(MerlinComboBox *combo, const MerlinUIStyle *style);
 int ComboBoxDraw(MerlinComboBox *combo);
 void ComboBoxDestroy(MerlinComboBox *combo);
 

@@ -40,8 +40,8 @@ all-iso: all
 .PHONY: xml2code
 xml2code: tools/xml2code
 
-tools/xml2code: tools/xml2code.c
-	$(HOSTCC) -std=c99 -O2 -Wall -Wextra -Wpedantic -o $@ $<
+tools/xml2code: tools/xml2code.c programs/lodepng.c programs/lodepng.h
+	$(HOSTCC) -std=c99 -O2 -Wall -Wextra -Wpedantic -o $@ tools/xml2code.c programs/lodepng.c
 
 .PHONY: install-xml2code-demo
 install-xml2code-demo: programs/xml2code_demo.xf
