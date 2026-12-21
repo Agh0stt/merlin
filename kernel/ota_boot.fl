@@ -11,6 +11,7 @@ import "kstd"
 
 extern func ata_read_sector(lba: int, buffer: int) -> void
 extern func ata_write_sector(lba: int, buffer: int) -> void
+extern func ata_identify(buffer: int) -> void
 
 const OTA_BOOT_SLOT_CAPACITY: int = 4194304
 const OTA_BOOT_CONFIG_SLOT: int = 3
@@ -30,6 +31,14 @@ g_ota_boot_cluster_bytes: int = 0
 g_ota_boot_sector_buffer: int = 0
 g_ota_boot_found_cluster: int = 0
 g_ota_boot_found_size: int = 0
+g_ota_boot_recovery: int = 0
+g_ota_boot_active: int = 0
+g_ota_boot_kernel_size: int = 0
+g_ota_boot_trial: int = 0
+g_ota_boot_previous: int = 0
+g_ota_boot_previous_kernel_size: int = 0
+g_ota_boot_tries: int = 0
+g_ota_boot_trial_active: bool = false
 
 func ota_boot_u16(buffer: int, offset: int) -> int {
     return __peekb(buffer + offset) | (__peekb(buffer + offset + 1) << 8)
@@ -67,7 +76,20 @@ func ota_boot_init() -> bool {
     if (g_ota_boot_initialized) { return g_ota_boot_valid }
     g_ota_boot_initialized = true
     g_ota_boot_valid = false
-    if (g_fs_disk_sectors <= 0) { return false }
+    disk_sectors: int = g_fs_disk_sectors
+    if (disk_sectors <= 0) {
+        identify_buffer: int = kmalloc(512)
+        if (identify_buffer == 0) { return false }
+        ata_identify(identify_buffer)
+        if (g_ata_status != 0) {
+            capabilities: int = __peek(identify_buffer + 98)
+            if ((capabilities & 0x0200) != 0) {
+                disk_sectors = __peek(identify_buffer + 120)
+            }
+        }
+        kfree(identify_buffer)
+    }
+    if (disk_sectors <= 0) { return false }
     g_ota_boot_sector_buffer = kmalloc(512)
     if (g_ota_boot_sector_buffer == 0) { return false }
 
@@ -82,8 +104,8 @@ func ota_boot_init() -> bool {
         if (part_type == 0x06 or part_type == 0x0E) {
             part_start: int = __peek(entry + 8)
             part_length: int = __peek(entry + 12)
-            if (part_start <= 0 or part_length <= 0 or part_start > g_fs_disk_sectors or
-                part_length > g_fs_disk_sectors - part_start) { return false }
+            if (part_start <= 0 or part_length <= 0 or part_start > disk_sectors or
+                part_length > disk_sectors - part_start) { return false }
             g_ota_boot_start = part_start
             g_ota_boot_length = part_length
             break
@@ -259,6 +281,29 @@ func ota_boot_text_contains(buffer: int, length: int, text: int) -> bool {
     return ota_boot_text_find(buffer, length, text) >= 0
 }
 
+func ota_boot_parse_decimal(buffer: int, length: int, marker: int,
+    maximum: int) -> int {
+    marker_length: int = kstrlen(marker)
+    scan: int = ota_boot_text_find(buffer, length, marker)
+    if (scan < 0) { return -1 }
+    pos: int = scan + marker_length
+    value: int = 0
+    digits: int = 0
+    while (pos < length) {
+        digit: int = __peekb(buffer + pos)
+        if (digit < 48 or digit > 57) { break }
+        if (value > maximum / 10 or
+            (value == maximum / 10 and digit - 48 > maximum % 10)) {
+            return -1
+        }
+        value = value * 10 + digit - 48
+        digits += 1
+        pos += 1
+    }
+    if (digits == 0) { return -1 }
+    return value
+}
+
 func ota_boot_get_state() -> int {
     if (not ota_boot_find_file(OTA_BOOT_CONFIG_SLOT)) { return -1 }
     buffer: int = kmalloc(512)
@@ -282,26 +327,44 @@ func ota_boot_get_state() -> int {
         kfree(buffer)
         return -1
     }
-    marker_length: int = kstrlen("set merlin_kernel_size=")
-    scan: int = ota_boot_text_find(buffer, 512,
-        "set merlin_kernel_size=")
-    found_size: bool = false
-    if (scan >= 0) {
-        pos: int = scan + marker_length
-        while (pos < 512) {
-            digit: int = __peekb(buffer + pos)
-            if (digit < 48 or digit > 57) { break }
-            if (kernel_size > 419430) {
-                kfree(buffer)
-                return -1
-            }
-            kernel_size = kernel_size * 10 + digit - 48
-            pos += 1
+    kernel_size = ota_boot_parse_decimal(buffer, 512,
+        "set merlin_kernel_size=", OTA_BOOT_SLOT_CAPACITY)
+    trial: int = 0
+    previous: int = active
+    previous_kernel_size: int = kernel_size
+    tries: int = 0
+    if (ota_boot_text_contains(buffer, 512, "set merlin_trial=1")) {
+        trial = 1
+        if (ota_boot_text_contains(buffer, 512, "set merlin_previous=B")) {
+            previous = 1
+        } elif (not ota_boot_text_contains(buffer, 512,
+            "set merlin_previous=A")) {
+            kfree(buffer)
+            return -1
         }
-        found_size = kernel_size > 0 and kernel_size <= OTA_BOOT_SLOT_CAPACITY
+        tries = ota_boot_parse_decimal(buffer, 512,
+            "set merlin_tries=", 2)
+        previous_kernel_size = ota_boot_parse_decimal(buffer, 512,
+            "set merlin_previous_size=", OTA_BOOT_SLOT_CAPACITY)
+        if (tries < 0 or previous_kernel_size <= 0 or previous == active or
+            recovery == 1) {
+            kfree(buffer)
+            return -1
+        }
+    } elif (not ota_boot_text_contains(buffer, 512, "set merlin_trial=0") and
+        ota_boot_text_find(buffer, 512, "set merlin_trial=") >= 0) {
+        kfree(buffer)
+        return -1
     }
     kfree(buffer)
-    if (not found_size) { return -1 }
+    if (kernel_size <= 0 or kernel_size > OTA_BOOT_SLOT_CAPACITY) { return -1 }
+    g_ota_boot_recovery = recovery
+    g_ota_boot_active = active
+    g_ota_boot_kernel_size = kernel_size
+    g_ota_boot_trial = trial
+    g_ota_boot_previous = previous
+    g_ota_boot_previous_kernel_size = previous_kernel_size
+    g_ota_boot_tries = tries
     return kernel_size * 4 + active * 2 + recovery
 }
 
@@ -339,9 +402,15 @@ func ota_boot_append_decimal(buffer: int, offset: int, value: int) -> int {
     return offset + i
 }
 
-func ota_boot_set_state(recovery: int, active: int, kernel_size: int) -> int {
+func ota_boot_write_state(recovery: int, active: int, kernel_size: int,
+    trial: int, previous: int, previous_kernel_size: int, tries: int) -> int {
     if ((recovery != 0 and recovery != 1) or (active != 0 and active != 1) or
+        (trial != 0 and trial != 1) or (previous != 0 and previous != 1) or
+        (trial == 1 and previous == active) or
+        tries < 0 or tries > 2 or (trial == 0 and tries != 0) or
         kernel_size <= 0 or kernel_size > OTA_BOOT_SLOT_CAPACITY or
+        previous_kernel_size <= 0 or
+        previous_kernel_size > OTA_BOOT_SLOT_CAPACITY or
         not ota_boot_find_file(OTA_BOOT_CONFIG_SLOT)) { return -1 }
     buffer: int = kmalloc(512)
     if (buffer == 0) { return -1 }
@@ -383,10 +452,110 @@ func ota_boot_set_state(recovery: int, active: int, kernel_size: int) -> int {
         kfree(buffer)
         return -1
     }
+    __pokeb(buffer + pos, 10)
+    pos += 1
+    pos = ota_boot_append_text(buffer, pos, "set merlin_previous_size=")
+    if (pos < 0 or pos >= 512) {
+        kfree(buffer)
+        return -1
+    }
+    pos = ota_boot_append_decimal(buffer, pos, previous_kernel_size)
+    if (pos < 0 or pos >= 512) {
+        kfree(buffer)
+        return -1
+    }
+    __pokeb(buffer + pos, 10)
+    pos += 1
+    pos = ota_boot_append_text(buffer, pos, "set merlin_trial=")
+    if (pos < 0 or pos >= 512) {
+        kfree(buffer)
+        return -1
+    }
+    __pokeb(buffer + pos, 48 + trial)
+    pos += 1
+    __pokeb(buffer + pos, 10)
+    pos += 1
+    pos = ota_boot_append_text(buffer, pos, "set merlin_previous=")
+    if (pos < 0 or pos >= 512) {
+        kfree(buffer)
+        return -1
+    }
+    __pokeb(buffer + pos, 65 + previous)
+    pos += 1
+    __pokeb(buffer + pos, 10)
+    pos += 1
+    pos = ota_boot_append_text(buffer, pos, "set merlin_tries=")
+    if (pos < 0 or pos >= 512) {
+        kfree(buffer)
+        return -1
+    }
+    pos = ota_boot_append_decimal(buffer, pos, tries)
+    if (pos < 0 or pos >= 512) {
+        kfree(buffer)
+        return -1
+    }
     result: int = ota_boot_transfer(OTA_BOOT_CONFIG_SLOT, 0, buffer, 512, true)
     kfree(buffer)
     if (result != 512) { return -1 }
+    g_ota_boot_recovery = recovery
+    g_ota_boot_active = active
+    g_ota_boot_kernel_size = kernel_size
+    g_ota_boot_trial = trial
+    g_ota_boot_previous = previous
+    g_ota_boot_previous_kernel_size = previous_kernel_size
+    g_ota_boot_tries = tries
     return 0
+}
+
+func ota_boot_set_state(recovery: int, active: int, kernel_size: int) -> int {
+    return ota_boot_write_state(recovery, active, kernel_size, 0, active,
+        kernel_size, 0)
+}
+
+func ota_boot_trial_begin(previous: int, active: int, kernel_size: int,
+    previous_kernel_size: int, attempts: int) -> int {
+    if (previous == active or attempts < 1 or attempts > 2) { return -1 }
+    return ota_boot_write_state(0, active, kernel_size, 1, previous,
+        previous_kernel_size, attempts)
+}
+
+func ota_boot_trial_enter() -> int {
+    state: int = ota_boot_get_state()
+    if (state < 0) { return -1 }
+    if (g_ota_boot_trial == 0) { return 0 }
+    if (g_ota_boot_tries > 0) {
+        if (ota_boot_write_state(0, g_ota_boot_active,
+            g_ota_boot_kernel_size, 1, g_ota_boot_previous,
+            g_ota_boot_previous_kernel_size, g_ota_boot_tries - 1) < 0) {
+            return -1
+        }
+        g_ota_boot_trial_active = true
+        return 1
+    }
+    if (ota_boot_write_state(1, g_ota_boot_previous,
+        g_ota_boot_previous_kernel_size, 0, g_ota_boot_previous,
+        g_ota_boot_previous_kernel_size, 0) < 0) {
+        return -1
+    }
+    g_ota_boot_trial_active = false
+    return 2
+}
+
+func ota_boot_trial_mark_good() -> bool {
+    if (not g_ota_boot_trial_active) { return true }
+    state: int = ota_boot_get_state()
+    if (state < 0 or g_ota_boot_trial == 0) { return false }
+    if (ota_boot_write_state(0, g_ota_boot_active,
+        g_ota_boot_kernel_size, 0, g_ota_boot_active,
+        g_ota_boot_kernel_size, 0) < 0) {
+        return false
+    }
+    g_ota_boot_trial_active = false
+    if (g_fs_mounted) {
+        fs_remove("/system/ota/backup.pack", false)
+        fs_remove("/system/ota/update.xz", false)
+    }
+    return true
 }
 
 func ota_boot_kernel_read(slot: int, offset: int, buffer: int, length: int) -> int {

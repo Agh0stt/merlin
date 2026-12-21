@@ -1536,6 +1536,10 @@ func syscall_ota_boot_request(user_request: int) -> int {
     } elif (operation == 2) {
         result = ota_boot_set_state(__peek(request + 24),
             __peek(request + 28), __peek(request + 32))
+    } elif (operation == 5) {
+        result = ota_boot_trial_begin(__peek(request + 8),
+            __peek(request + 28), __peek(request + 32),
+            __peek(request + 12), __peek(request + 20))
     } elif (operation == 3 or operation == 4) {
         slot: int = __peek(request + 8)
         offset: int = __peek(request + 12)

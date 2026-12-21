@@ -440,6 +440,12 @@ int merlin_fd_stat(int fd, merlin_fd_info *info);
 int merlin_ota_boot_state(void);
 int merlin_ota_boot_set_state(int recovery_pending, int active_slot,
     unsigned int kernel_size);
+/* Mark a newly installed kernel as a trial slot. `previous_slot` is restored
+ * automatically if the trial kernel fails to reach a ready graphical shell
+ * within `attempts` boots (currently bounded to 1 or 2). */
+int merlin_ota_boot_trial_begin(int previous_slot, int active_slot,
+    unsigned int previous_kernel_size, unsigned int kernel_size,
+    unsigned int attempts);
 int merlin_ota_boot_read(int slot, unsigned int offset, void *buffer,
     unsigned int length);
 int merlin_ota_boot_write(int slot, unsigned int offset,

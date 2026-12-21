@@ -38,6 +38,20 @@ extern func paging_init() -> void
 func kernel_boot(mb_magic: int, mb_info: int, recovery_mode: bool) -> void {
     g_ota_recovery_mode = recovery_mode
     kheap_init()
+
+    # Count the trial boot before other kernel subsystems run. If both
+    # permitted boots fail before a ready desktop, request recovery with the
+    # previous kernel slot selected.
+    if (not g_ota_recovery_mode) {
+        ota_trial_result: int = ota_boot_trial_enter()
+        if (ota_trial_result == 2) {
+            vga_set_color(0x0C)
+            vga_print("[!!] OTA trial did not reach a ready shell; restoring previous kernel slot\n")
+            __outb(0x64, 0xFE)
+            while (true) { __hlt() }
+        }
+    }
+
     serial_init()
     vga_clear()
     interrupts_init()
@@ -303,6 +317,9 @@ func kernel_boot(mb_magic: int, mb_info: int, recovery_mode: bool) -> void {
     # The boot context becomes PID 0, the scheduler's idle task. Its
     # identity-mapped stack remains valid in every process directory.
     task_start_scheduler()
+    if (g_graphics_ready and task_shell_ready()) {
+        ota_boot_trial_mark_good()
+    }
     while (true) {
         syscall_desktop_service()
         if (not g_ota_recovery_mode) { graphics_service() }

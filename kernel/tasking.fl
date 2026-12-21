@@ -571,6 +571,11 @@ func task_create_shell() -> bool {
     return task_publish_process(slot, true) == 1
 }
 
+func task_shell_ready() -> bool {
+    slot: int = task_pid_slot(1)
+    return slot > 0 and task_get(slot, g_task_off_state) == 3
+}
+
 func task_process_init() -> bool {
     g_task_off_pid = 0
     g_task_off_parent = 4

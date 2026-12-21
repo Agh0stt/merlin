@@ -1258,6 +1258,27 @@ int merlin_ota_boot_set_state(int recovery_pending, int active_slot,
     return merlin_ota_call(&request);
 }
 
+int merlin_ota_boot_trial_begin(int previous_slot, int active_slot,
+    unsigned int previous_kernel_size, unsigned int kernel_size,
+    unsigned int attempts)
+{
+    merlin_ota_request request;
+    if ((previous_slot != 0 && previous_slot != 1) ||
+        (active_slot != 0 && active_slot != 1) ||
+        previous_slot == active_slot || previous_kernel_size == 0 ||
+        kernel_size == 0 ||
+        attempts == 0 || attempts > 2) { return -1; }
+    memset(&request, 0, sizeof(request));
+    request.size = sizeof(request);
+    request.operation = 5;
+    request.slot = previous_slot;
+    request.offset = previous_kernel_size;
+    request.length = attempts;
+    request.active_slot = active_slot;
+    request.kernel_size = kernel_size;
+    return merlin_ota_call(&request);
+}
+
 static int merlin_ota_slot_transfer(unsigned int operation, int slot,
     unsigned int offset, void *buffer, unsigned int length)
 {

@@ -74,7 +74,11 @@ def write_boot_volume(image, kernel: bytes, recovery_kernel: bytes,
     ]
     cfg = ("set merlin_recovery=0\n"
            "set merlin_active=A\n"
-           f"set merlin_kernel_size={len(kernel)}\n").encode("ascii")
+           f"set merlin_kernel_size={len(kernel)}\n"
+           "set merlin_trial=0\n"
+           "set merlin_previous=A\n"
+           f"set merlin_previous_size={len(kernel)}\n"
+           "set merlin_tries=0\n").encode("ascii")
     files.append((b"BOOTCFG TXT", cfg, b"BOOTCFG TXT"))
 
     fat = bytearray(fat_sectors * SECTOR)

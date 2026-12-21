@@ -542,7 +542,10 @@ static int write_target(const char *path, const void *data,
     return merlin_fd_close(fd) == 0;
 }
 
-static int rollback_backup(void)
+static void fail_screen(const char *title, const char *detail,
+    const char *footer);
+
+static int rollback_backup(int restore_pending)
 {
     unsigned char header[12];
     unsigned char record[5];
@@ -572,6 +575,20 @@ static int rollback_backup(void)
         }
         path[length] = '\0';
         if (!target_path_valid(path)) { ok = 0; break; }
+        if (!restore_pending && strcmp(path, OTA_PENDING_PATH) == 0 &&
+            remaining != 0xFFFFFFFFu) {
+            while (remaining > 0) {
+                unsigned int amount = remaining > sizeof(buffer) ?
+                    sizeof(buffer) : remaining;
+                int got = merlin_fd_read(fd, buffer, amount);
+                if (got <= 0 || (unsigned int)got > amount) {
+                    ok = 0;
+                    break;
+                }
+                remaining -= (unsigned int)got;
+            }
+            continue;
+        }
         if (remaining == 0xFFFFFFFFu) {
             if (merlin_fs_type(path) == 1 && merlin_fs_remove(path, 0) != 1) {
                 ok = 0;
@@ -596,6 +613,71 @@ static int rollback_backup(void)
     }
     merlin_fd_close(fd);
     return ok;
+}
+
+static int update_is_complete(void)
+{
+    char pending[320];
+    char value[8];
+    merlin_fd_info info;
+    unsigned int total = 0;
+    int fd = merlin_fd_open(OTA_PENDING_PATH, MERLIN_FD_READ);
+    if (fd < 0 || merlin_fd_stat(fd, &info) < 0 ||
+        info.size_bytes == 0 || info.size_bytes >= sizeof(pending)) {
+        if (fd >= 0) { merlin_fd_close(fd); }
+        return 0;
+    }
+    while (total < info.size_bytes) {
+        unsigned int amount = info.size_bytes - total;
+        int got;
+        if (amount > 128u) { amount = 128u; }
+        got = merlin_fd_read(fd, pending + total, amount);
+        if (got <= 0 || (unsigned int)got > amount) {
+            merlin_fd_close(fd);
+            return 0;
+        }
+        total += (unsigned int)got;
+    }
+    merlin_fd_close(fd);
+    pending[total] = '\0';
+    return field_value(pending, "pending=", value, sizeof(value)) &&
+        strcmp(value, "false") == 0;
+}
+
+static int restore_failed_trial(void)
+{
+    static const unsigned char pending_done[] = "pending=false\npackage=\n";
+    int state = merlin_ota_boot_state();
+    unsigned int active_slot;
+    unsigned int kernel_size;
+    if (state < 0 || (state & 1) == 0 || !update_is_complete() ||
+        merlin_fs_type(OTA_BACKUP_PATH) != 1) { return 0; }
+    active_slot = ((unsigned int)state >> 1) & 1u;
+    kernel_size = (unsigned int)state >> 2;
+    draw_screen("Restoring the previous MerlinOS system...", 20,
+        "The trial kernel did not reach a ready desktop.", 0);
+    if (!rollback_backup(0)) {
+        fail_screen("CRITICAL: Automatic rollback incomplete (ERR_ROLLBACK).",
+            "Some previous system files could not be restored.",
+            "Halted safely. Inspect /system/ota/backup.pack before rebooting.");
+        return 1;
+    }
+    if (!write_target(OTA_PENDING_PATH, pending_done,
+        sizeof(pending_done) - 1) || merlin_ota_boot_set_state(0,
+        (int)active_slot, kernel_size) < 0) {
+        fail_screen("CRITICAL: Automatic rollback incomplete (ERR_ROLLBACK).",
+            "Previous files were restored, but boot state could not be saved.",
+            "Keep this disk attached and inspect /system/ota/backup.pack.");
+        return 1;
+    }
+    merlin_fs_remove(OTA_BACKUP_PATH, 0);
+    merlin_fs_remove(OTA_PACKAGE_PATH, 0);
+    merlin_fs_remove(OTA_STAGE_PATH, 0);
+    draw_screen("Rollback complete. Rebooting the previous MerlinOS...", 100,
+        "The previous kernel and system files are active again.", 0);
+    merlin_sleep_ms(1500);
+    merlin_reboot();
+    for (;;) { merlin_sleep_ms(1000); }
 }
 
 static int apply_file(const ota_file *file, unsigned int index,
@@ -659,6 +741,7 @@ int main(void)
 
     memset(files, 0, sizeof(files));
     load_update_version();
+    if (restore_failed_trial()) { return 1; }
     draw_screen("Verifying update package integrity...", 10,
         "A verified download is staged on this disk.", 0);
     stage_fd = merlin_fd_open(OTA_PACKAGE_PATH, MERLIN_FD_READ);
@@ -772,10 +855,10 @@ int main(void)
     merlin_fd_close(stage_fd);
     if (update_ok && !write_target(OTA_PENDING_PATH,
         pending_done, sizeof(pending_done) - 1)) { update_ok = 0; }
-    if (update_ok && merlin_ota_boot_set_state(0, (int)new_slot,
-        kernel_size) < 0) { update_ok = 0; }
+    if (update_ok && merlin_ota_boot_trial_begin((int)active_slot,
+        (int)new_slot, old_kernel_size, kernel_size, 2u) < 0) { update_ok = 0; }
     if (!update_ok) {
-        int restored = rollback_backup();
+        int restored = rollback_backup(1);
         merlin_ota_boot_set_state(1, (int)active_slot, old_kernel_size);
         if (restored) {
             fail_screen("Update Failed: A system write failed (ERR_WRITE_FAIL).",
@@ -791,7 +874,6 @@ int main(void)
     draw_screen("Finalizing configuration & cleaning up...", 95,
         "The new kernel slot is selected; old slot is preserved.", 0);
     merlin_fs_remove(OTA_STAGE_PATH, 0);
-    merlin_fs_remove(OTA_BACKUP_PATH, 0);
     draw_screen("Update complete! Rebooting into the new MerlinOS version...",
         100, "The previous kernel remains available as slot fallback.", 0);
     merlin_sleep_ms(1500);
