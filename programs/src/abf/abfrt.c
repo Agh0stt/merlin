@@ -146,9 +146,9 @@ static int load_abf(VM *v,const char *path)
 }
 #ifdef MERLINOS
 static uint32_t abf_source_hash(const char *path)
-{FILE *f=fopen(path,"rb");if(!f)return 0;uint32_t h=2166136261u;unsigned char b[4096];size_t n;while((n=fread(b,1,sizeof b,f))!=0)for(size_t i=0;i<n;i++){h^=b[i];h*=16777619u;}fclose(f);return h;}
+{FILE *f=fopen(path,"rb");if(!f)return 0;uint32_t h=2166136261u;const unsigned char *abi=(const unsigned char*)ABF_AOT_CACHE_ABI;for(size_t i=0;i<sizeof(ABF_AOT_CACHE_ABI)-1;i++){h^=abi[i];h*=16777619u;}unsigned char b[4096];size_t n;while((n=fread(b,1,sizeof b,f))!=0)for(size_t i=0;i<n;i++){h^=b[i];h*=16777619u;}fclose(f);return h;}
 static int abf_cache_paths(const char *input,char *image,size_t image_cap,char *stamp,size_t stamp_cap)
-{const char *base=input;for(const char *p=input;*p;p++)if(*p=='/'||*p=='\\')base=p+1;if(!*base)return 0;int n=snprintf(image,image_cap,"/var/cache/aot/%s.xf",base);if(n<=0||(size_t)n>=image_cap)return 0;n=snprintf(stamp,stamp_cap,"%s.hash",image);return n>0&&(size_t)n<stamp_cap;}
+{const char *base=input;for(const char *p=input;*p;p++)if(*p=='/'||*p=='\\')base=p+1;if(!*base)return 0;int n=snprintf(image,image_cap,"/var/cache/aot/%s.xf",base);if(n<=0||(size_t)n>=image_cap)return 0;size_t len=(size_t)n;if(len<3||strcmp(image+len-3,".xf")||len-3+2>=stamp_cap)return 0;memcpy(stamp,image,len-3);stamp[len-3]='.';stamp[len-2]='h';stamp[len-1]=0;return 1;}
 static int abf_cached_image_matches(const char *input,const char *image,const char *stamp)
 {uint32_t hash=abf_source_hash(input);if(!hash||merlin_fs_type(image)!=1||merlin_fs_type(stamp)!=1)return 0;FILE *f=fopen(stamp,"rb");if(!f)return 0;char text[32];size_t n=fread(text,1,sizeof text-1,f);fclose(f);text[n]=0;unsigned long old=0;return sscanf(text,"%lx",&old)==1&&(uint32_t)old==hash;}
 static int try_aot(const char *input,int *status)

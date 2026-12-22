@@ -60,8 +60,11 @@ engine, preserving FBC's traps, checked heap objects, and import behavior. On
 MerlinOS it first asks `/bin/acabfp.xf` to produce or run a current native cache;
 when the native backend cannot compile an instruction, `abfrt` executes the
 validated ABF in the VM instead. The cache path is
-`/var/cache/aot/<basename>.abf.xf`, with a sidecar FNV-1a content stamp. A stale
-stamp is never used to run a cached image.
+`/var/cache/aot/<basename>.abf.xf`, with a short `.h` sidecar containing the
+FNV-1a content stamp (kept short to fit MerlinFS path limits). The hash also
+includes the ACABFP cache ABI version, so compiler fixes invalidate old native
+images even when the ABF input is unchanged. A stale stamp is never used to run
+a cached image.
 
 `ACABFP` emits an MRLN v1 i386 executable (not a bytecode wrapper). Its native
 backend handles branches, direct calls, locals and globals, i32 and i64

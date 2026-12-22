@@ -11,6 +11,7 @@
 #define ABF_INSN_SIZE 16u
 #define ABF_NO_REG UINT16_C(0xffff)
 #define ABF_MAX_FILE_SIZE (256u * 1024u * 1024u)
+#define ABF_AOT_CACHE_ABI "MerlinOS-ACABFP-native-cache-v2"
 
 /* ABF v1 retains FBC's checked metadata sections and replaces CODE with
  * fixed-size, register-based instructions. Branch targets are instruction

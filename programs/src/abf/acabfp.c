@@ -250,7 +250,7 @@ bad:fprintf(stderr,"ACABFP: function %u, FBC offset %lu, opcode 0x%02x could not
 }
 static int append_print_helper(Native *n,size_t *helper_off)
 {
-    *helper_off=n->code.n;const unsigned char p[]={0x55,0x89,0xe5,0x53,0x51,0x8b,0x5d,0x08,0x31,0xc9,0x80,0x3c,0x0b,0x00,0x74,0x03,0x41,0xeb,0xf6,0xb8,0x03,0x00,0x00,0x00,0xcd,0x80,0xbb,0x0a,0x00,0x00,0x00,0xb8,0x01,0x00,0x00,0x00,0xcd,0x80,0x59,0x5b,0xc9,0xc3};return emit(&n->code,p,sizeof p);
+    *helper_off=n->code.n;const unsigned char p[]={0x55,0x89,0xe5,0x53,0x51,0x8b,0x5d,0x08,0x31,0xc9,0x80,0x3c,0x0b,0x00,0x74,0x03,0x41,0xeb,0xf7,0xb8,0x03,0x00,0x00,0x00,0xcd,0x80,0xbb,0x0a,0x00,0x00,0x00,0xb8,0x01,0x00,0x00,0x00,0xcd,0x80,0x59,0x5b,0xc9,0xc3};return emit(&n->code,p,sizeof p);
 }
 static int compile_native(VM *v,Native *n)
 {
@@ -266,11 +266,11 @@ static int compile_native(VM *v,Native *n)
        constants. The checked FBC string table remains the single source. */
     while(n->data.n&7u)if(!e8(&n->data,0))return 0;unsigned global_data=(unsigned)n->data.n;if(v->nglobals>(SIZE_MAX/8)||!code_need(&n->data,(size_t)v->nglobals*8))return 0;memset(n->data.p+n->data.n,0,(size_t)v->nglobals*8);n->data.n+=(size_t)v->nglobals*8;
     for(unsigned i=0;i<v->nstrings;i++){if(n->data.n>UINT_MAX)return 0;n->str_off[i]=(unsigned)n->data.n;if(v->strings[i].n>SIZE_MAX-n->data.n-1||!emit(&n->data,v->strings[i].p,v->strings[i].n)||!e8(&n->data,0))return 0;}
-    for(unsigned i=0;i<v->nglobals;i++){Global *g=&v->globals[i];if(g->init==FBC_NO_INDEX)continue;Constant *c=&v->constants[g->init];uint64_t bits=0;if(c->kind==6){unsigned sid=rd32(c->data);bits=UINT64_C(0x40000000)+(uint64_t)n->code.n+global_data+(uint64_t)v->nglobals*8+n->str_off[sid];}else if(c->len)memcpy(&bits,c->data,c->len);abf_wr32(n->data.p+global_data+i*8,(uint32_t)bits);abf_wr32(n->data.p+global_data+i*8+4,(uint32_t)(bits>>32));}
     size_t data_abs=n->code.n;
+    for(unsigned i=0;i<v->nglobals;i++){Global *g=&v->globals[i];if(g->init==FBC_NO_INDEX)continue;Constant *c=&v->constants[g->init];uint64_t bits=0;if(c->kind==6){unsigned sid=rd32(c->data);if(sid>=v->nstrings)return 0;bits=UINT64_C(0x40000000)+(uint64_t)data_abs+n->str_off[sid];}else if(c->len)memcpy(&bits,c->data,c->len);abf_wr32(n->data.p+global_data+i*8,(uint32_t)bits);abf_wr32(n->data.p+global_data+i*8+4,(uint32_t)(bits>>32));}
     /* Resolve direct calls and absolute data references. Branches are resolved
        at the end of their function while its FBC-to-native offset map exists. */
-    for(size_t i=0;i<n->nr;i++){Reloc *r=&n->rel[i];if(r->kind==REL_FUNC){if(r->id>=v->nfuncs)return 0;int64_t delta=(int64_t)n->fn[r->id].code_off-(int64_t)(r->at+4);abf_wr32(n->code.p+r->at,(uint32_t)(int32_t)delta);}else if(r->kind==REL_PRINT){if(!have_print)return 0;int64_t delta=(int64_t)print_off-(int64_t)(r->at+4);abf_wr32(n->code.p+r->at,(uint32_t)(int32_t)delta);}else if(r->kind==REL_DIVMOD){if(!have_divmod)return 0;int64_t delta=(int64_t)divmod_off-(int64_t)(r->at+4);abf_wr32(n->code.p+r->at,(uint32_t)(int32_t)delta);}else if(r->kind==REL_STRING){if(r->id>=v->nstrings)return 0;uint64_t addr=UINT64_C(0x40000000)+data_abs+global_data+(uint64_t)v->nglobals*8+n->str_off[r->id]+r->add;if(addr>UINT32_MAX)return 0;abf_wr32(n->code.p+r->at,(uint32_t)addr);}else if(r->kind==REL_GLOBAL){if(r->id>=v->nglobals)return 0;uint64_t addr=UINT64_C(0x40000000)+data_abs+global_data+(uint64_t)r->id*8+r->add;if(addr>UINT32_MAX)return 0;abf_wr32(n->code.p+r->at,(uint32_t)addr);}else if(r->kind==REL_BOUND){if(r->id>=4)return 0;uint64_t addr=UINT64_C(0x40000000)+data_abs+(uint64_t)r->id*8+r->add;if(addr>UINT32_MAX)return 0;abf_wr32(n->code.p+r->at,(uint32_t)addr);}}
+    for(size_t i=0;i<n->nr;i++){Reloc *r=&n->rel[i];if(r->kind==REL_FUNC){if(r->id>=v->nfuncs)return 0;int64_t delta=(int64_t)n->fn[r->id].code_off-(int64_t)(r->at+4);abf_wr32(n->code.p+r->at,(uint32_t)(int32_t)delta);}else if(r->kind==REL_PRINT){if(!have_print)return 0;int64_t delta=(int64_t)print_off-(int64_t)(r->at+4);abf_wr32(n->code.p+r->at,(uint32_t)(int32_t)delta);}else if(r->kind==REL_DIVMOD){if(!have_divmod)return 0;int64_t delta=(int64_t)divmod_off-(int64_t)(r->at+4);abf_wr32(n->code.p+r->at,(uint32_t)(int32_t)delta);}else if(r->kind==REL_STRING){if(r->id>=v->nstrings)return 0;uint64_t addr=UINT64_C(0x40000000)+data_abs+n->str_off[r->id]+r->add;if(addr>UINT32_MAX)return 0;abf_wr32(n->code.p+r->at,(uint32_t)addr);}else if(r->kind==REL_GLOBAL){if(r->id>=v->nglobals)return 0;uint64_t addr=UINT64_C(0x40000000)+data_abs+global_data+(uint64_t)r->id*8+r->add;if(addr>UINT32_MAX)return 0;abf_wr32(n->code.p+r->at,(uint32_t)addr);}else if(r->kind==REL_BOUND){if(r->id>=4)return 0;uint64_t addr=UINT64_C(0x40000000)+data_abs+(uint64_t)r->id*8+r->add;if(addr>UINT32_MAX)return 0;abf_wr32(n->code.p+r->at,(uint32_t)addr);}}
     if(data_abs+n->data.n>1024u*1024u)return 0;return 1;
 }
 
@@ -279,11 +279,17 @@ static int write_xf(const char *path,Native *n)
     size_t image=n->code.n+n->data.n;if(image==0||image>1024u*1024u)return 0;FILE *f=fopen(path,"wb");if(!f){perror(path);return 0;}unsigned char h[28]={0};memcpy(h,"MRLN",4);abf_wr32(h+4,1);abf_wr32(h+8,28);abf_wr32(h+12,(unsigned)image);abf_wr32(h+16,0);abf_wr32(h+20,0);abf_wr32(h+24,65536);int ok=fwrite(h,1,sizeof h,f)==sizeof h&&fwrite(n->code.p,1,n->code.n,f)==n->code.n&&fwrite(n->data.p,1,n->data.n,f)==n->data.n;if(fclose(f))ok=0;if(!ok){remove(path);return 0;}printf("ACABFP: native Merlin i386 image written to %s (%lu bytes)\n",path,(unsigned long)(sizeof h+image));return 1;
 }
 static uint32_t file_hash(const char *path)
-{FILE *f=fopen(path,"rb");if(!f)return 0;uint32_t h=2166136261u;unsigned char b[4096];size_t n;while((n=fread(b,1,sizeof b,f))!=0)for(size_t i=0;i<n;i++){h^=b[i];h*=16777619u;}fclose(f);return h;}
+{FILE *f=fopen(path,"rb");if(!f)return 0;uint32_t h=2166136261u;const unsigned char *abi=(const unsigned char*)ABF_AOT_CACHE_ABI;for(size_t i=0;i<sizeof(ABF_AOT_CACHE_ABI)-1;i++){h^=abi[i];h*=16777619u;}unsigned char b[4096];size_t n;while((n=fread(b,1,sizeof b,f))!=0)for(size_t i=0;i<n;i++){h^=b[i];h*=16777619u;}fclose(f);return h;}
 static int cache_path(const char *input,char *out,size_t cap)
 {const char *base=input;for(const char *p=input;*p;p++)if(*p=='/'||*p=='\\')base=p+1;if(!*base)return 0;int n=snprintf(out,cap,"/var/cache/aot/%s.xf",base);return n>0&&(size_t)n<cap;}
 static int stamp_path(const char *cache,char *out,size_t cap)
-{int n=snprintf(out,cap,"%s.hash",cache);return n>0&&(size_t)n<cap;}
+{
+    size_t n=strlen(cache);
+    /* MerlinFS caps complete paths at 31 bytes. Replacing the .xf suffix
+       keeps the sidecar inside that limit for every cache name that fits. */
+    if(n<3||strcmp(cache+n-3,".xf")||n-3+2>=cap)return 0;
+    memcpy(out,cache,n-3);out[n-3]='.';out[n-2]='h';out[n-1]=0;return 1;
+}
 #ifdef MERLINOS
 static int cache_matches(const char *cache,uint32_t hash)
 {char stamp[160],text[32];if(!stamp_path(cache,stamp,sizeof stamp)||merlin_fs_type(cache)!=1||merlin_fs_type(stamp)!=1)return 0;FILE *f=fopen(stamp,"rb");if(!f)return 0;size_t n=fread(text,1,sizeof text-1,f);fclose(f);text[n]=0;unsigned long old=0;return sscanf(text,"%lx",&old)==1&&(uint32_t)old==hash;}
