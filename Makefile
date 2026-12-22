@@ -634,6 +634,11 @@ install-all-apps-mfs: build
 	python3 tools/mfsput.py --replace --name /bin/hello.fbc "$(DISK_IMAGE)" build/fbc/hello.fbc; \
 	python3 tools/mfsput.py --replace --name /home/hello.abf "$(DISK_IMAGE)" build/abf/hello.abf; \
 	python3 tools/mfsput.py --replace --name /bin/hello.abf "$(DISK_IMAGE)" build/abf/hello.abf; \
+	python3 tools/mfsput.py --replace --name /home/hello "$(DISK_IMAGE)" programs/hello.xf; \
+	python3 tools/mfsput.py --replace --name /home/hello.xf "$(DISK_IMAGE)" programs/hello.xf; \
+	python3 tools/mfsput.py --replace --name /home/hello-fbc "$(DISK_IMAGE)" build/fbc/hello.fbc; \
+	python3 tools/mfsput.py --replace --name /home/hello-abf "$(DISK_IMAGE)" build/abf/hello.abf; \
+	python3 tools/mfsput.py --replace --name /home/hello-xins "$(DISK_IMAGE)" programs/installer_demo.xins; \
 	python3 tools/mfsput.py --replace --name /home/ecc_gui.c "$(DISK_IMAGE)" programs/src/ecc/gui.c; \
 	for support in $(INSTALL_LINK_SUPPORT); do \
 		python3 tools/mfsput.py --replace --name "/ld/$$support" "$(DISK_IMAGE)" "programs/$$support"; \

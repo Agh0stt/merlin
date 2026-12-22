@@ -849,8 +849,6 @@ func main() -> void {
         argc: int = 0
         parse_pos: int = cmd_start
         args_valid: bool = true
-        fbc_runtime: [int] = [47,98,105,110,47,102,108,118,109,46,120,102,0]
-        abf_runtime: [int] = [47,98,105,110,47,97,98,102,114,116,46,120,102,0]
         while (parse_pos < command_end) {
             parse_pos = user_skip_spaces(line, command_end, parse_pos)
             if (parse_pos >= command_end) { break }
@@ -874,40 +872,6 @@ func main() -> void {
         if (not args_valid or argc == 0) {
             user_puts("invalid command or too many arguments\n")
             continue
-        }
-        runtime_mode: int = 0
-        if (cmd_len >= 4 and line[cmd_end - 4] == 46 and
-            line[cmd_end - 3] == 102 and line[cmd_end - 2] == 98 and
-            line[cmd_end - 1] == 99) {
-            runtime_mode = 1
-        } elif (cmd_len >= 4 and line[cmd_end - 4] == 46 and
-            line[cmd_end - 3] == 97 and line[cmd_end - 2] == 98 and
-            line[cmd_end - 1] == 102) {
-            runtime_mode = 2
-        }
-        if (runtime_mode != 0) {
-            runtime_words: int = 13
-            if (runtime_mode == 2) { runtime_words = 14 }
-            if (argc >= 16 or flat_words + runtime_words > 192) {
-                user_puts("too many arguments for bytecode runtime\n")
-                continue
-            }
-            move_i: int = flat_words
-            while (move_i > 0) {
-                argv_flat[move_i + runtime_words - 1] = argv_flat[move_i - 1]
-                move_i -= 1
-            }
-            runtime_i: int = 0
-            while (runtime_i < runtime_words) {
-                if (runtime_mode == 1) {
-                    argv_flat[runtime_i] = fbc_runtime[runtime_i]
-                } else {
-                    argv_flat[runtime_i] = abf_runtime[runtime_i]
-                }
-                runtime_i += 1
-            }
-            flat_words += runtime_words
-            argc += 1
         }
         foreground: int = 0
         if (not background) { foreground = 1 }

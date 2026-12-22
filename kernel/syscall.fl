@@ -868,6 +868,84 @@ func syscall_dynamic_symbol(name_ptr: int, name_len: int, handle: int) -> int {
     return result
 }
 
+func syscall_program_file_exists(path: int) -> bool {
+    if (path == 0 or not fs_ensure_mounted()) { return false }
+    g_fs_io_error = false
+    return fs_find(path) and not g_fs_found_is_dir
+}
+
+func syscall_program_format(path: int) -> int {
+    if (path == 0 or not fs_ensure_mounted()) { return 0 }
+    g_fs_io_error = false
+    if (not fs_find(path) or g_fs_found_is_dir or g_fs_found_size < 4) { return 0 }
+    header: int = kmalloc(4)
+    if (header == 0) { return 0 }
+    read_len: int = fs_read(path, header, 4)
+    format: int = 0
+    if (read_len == 4) {
+        if (__peekb(header) == 77 and __peekb(header + 1) == 82 and
+            __peekb(header + 2) == 76 and __peekb(header + 3) == 78) {
+            format = 1
+        } elif (__peekb(header) == 88 and __peekb(header + 1) == 73 and
+            __peekb(header + 2) == 78 and __peekb(header + 3) == 83) {
+            format = 2
+        } elif (__peekb(header) == 70 and __peekb(header + 1) == 66 and
+            __peekb(header + 2) == 67 and __peekb(header + 3) == 0) {
+            format = 3
+        } elif (__peekb(header) == 65 and __peekb(header + 1) == 66 and
+            __peekb(header + 2) == 70 and __peekb(header + 3) == 0) {
+            format = 4
+        }
+    }
+    kfree(header)
+    return format
+}
+
+func syscall_build_bin_program_path(requested: int, requested_len: int,
+    suffix_kind: int) -> int {
+    suffix_len: int = 0
+    if (suffix_kind == 1) { suffix_len = 3 }
+    elif (suffix_kind == 2) { suffix_len = 5 }
+    elif (suffix_kind == 3 or suffix_kind == 4) { suffix_len = 4 }
+    path_len: int = 5 + requested_len + suffix_len
+    if (path_len > 31) { return 0 }
+    path: int = kmalloc(path_len + 1)
+    if (path == 0) { return 0 }
+    __pokeb(path, 47)
+    __pokeb(path + 1, 98)
+    __pokeb(path + 2, 105)
+    __pokeb(path + 3, 110)
+    __pokeb(path + 4, 47)
+    i: int = 0
+    while (i < requested_len) {
+        __pokeb(path + 5 + i, __peekb(requested + i))
+        i += 1
+    }
+    if (suffix_kind == 1) {
+        __pokeb(path + 5 + requested_len, 46)
+        __pokeb(path + 6 + requested_len, 120)
+        __pokeb(path + 7 + requested_len, 102)
+    } elif (suffix_kind == 2) {
+        __pokeb(path + 5 + requested_len, 46)
+        __pokeb(path + 6 + requested_len, 120)
+        __pokeb(path + 7 + requested_len, 105)
+        __pokeb(path + 8 + requested_len, 110)
+        __pokeb(path + 9 + requested_len, 115)
+    } elif (suffix_kind == 3) {
+        __pokeb(path + 5 + requested_len, 46)
+        __pokeb(path + 6 + requested_len, 97)
+        __pokeb(path + 7 + requested_len, 98)
+        __pokeb(path + 8 + requested_len, 102)
+    } elif (suffix_kind == 4) {
+        __pokeb(path + 5 + requested_len, 46)
+        __pokeb(path + 6 + requested_len, 102)
+        __pokeb(path + 7 + requested_len, 98)
+        __pokeb(path + 8 + requested_len, 99)
+    }
+    __pokeb(path + path_len, 0)
+    return path
+}
+
 func syscall_resolve_program_path(requested: int) -> int {
     requested_len: int = kstrlen(requested)
     if (requested_len < 1 or requested_len > 127) { return 0 }
@@ -895,7 +973,24 @@ func syscall_resolve_program_path(requested: int) -> int {
             __peekb(path + path_len - 3) == 105 and
             __peekb(path + path_len - 2) == 110 and
             __peekb(path + path_len - 1) == 115
-        if (path_len < 4 or path_len > 31 or (not is_xf and not is_xins)) {
+        is_abf: bool = path_len >= 4 and
+            __peekb(path + path_len - 4) == 46 and
+            __peekb(path + path_len - 3) == 97 and
+            __peekb(path + path_len - 2) == 98 and
+            __peekb(path + path_len - 1) == 102
+        is_fbc: bool = path_len >= 4 and
+            __peekb(path + path_len - 4) == 46 and
+            __peekb(path + path_len - 3) == 102 and
+            __peekb(path + path_len - 2) == 98 and
+            __peekb(path + path_len - 1) == 99
+        basename_has_dot: bool = false
+        dot_scan: int = path_len - 1
+        while (dot_scan >= 0 and __peekb(path + dot_scan) != 47) {
+            if (__peekb(path + dot_scan) == 46) { basename_has_dot = true }
+            dot_scan -= 1
+        }
+        if (path_len < 2 or path_len > 31 or
+            (basename_has_dot and not is_xf and not is_xins and not is_abf and not is_fbc)) {
             kfree(path)
             return 0
         }
@@ -912,29 +1007,42 @@ func syscall_resolve_program_path(requested: int) -> int {
         __peekb(requested + requested_len - 3) == 105 and
         __peekb(requested + requested_len - 2) == 110 and
         __peekb(requested + requested_len - 1) == 115
-    suffix_len: int = 3
-    if (has_suffix or has_xins_suffix) { suffix_len = 0 }
-    path_len = 5 + requested_len + suffix_len
-    if (path_len > 31) { return 0 }
-    path = kmalloc(path_len + 1)
-    if (path == 0) { return 0 }
-    __pokeb(path, 47)
-    __pokeb(path + 1, 98)
-    __pokeb(path + 2, 105)
-    __pokeb(path + 3, 110)
-    __pokeb(path + 4, 47)
+    has_abf_suffix: bool = requested_len >= 4 and
+        __peekb(requested + requested_len - 4) == 46 and
+        __peekb(requested + requested_len - 3) == 97 and
+        __peekb(requested + requested_len - 2) == 98 and
+        __peekb(requested + requested_len - 1) == 102
+    has_fbc_suffix: bool = requested_len >= 4 and
+        __peekb(requested + requested_len - 4) == 46 and
+        __peekb(requested + requested_len - 3) == 102 and
+        __peekb(requested + requested_len - 2) == 98 and
+        __peekb(requested + requested_len - 1) == 99
+    if (has_suffix or has_xins_suffix or has_abf_suffix or has_fbc_suffix) {
+        return syscall_build_bin_program_path(requested, requested_len, 0)
+    }
+
+    basename_has_dot: bool = false
     i = 0
     while (i < requested_len) {
-        __pokeb(path + 5 + i, __peekb(requested + i))
+        if (__peekb(requested + i) == 46) { basename_has_dot = true }
         i += 1
     }
-    if (suffix_len != 0) {
-        __pokeb(path + 5 + requested_len, 46)
-        __pokeb(path + 6 + requested_len, 120)
-        __pokeb(path + 7 + requested_len, 102)
+    if (not basename_has_dot) {
+        path = syscall_build_bin_program_path(requested, requested_len, 0)
+        if (path != 0) {
+            if (syscall_program_file_exists(path)) { return path }
+            kfree(path)
+        }
+        candidate_kind: int = 1
+        while (candidate_kind <= 4) {
+            path = syscall_build_bin_program_path(requested, requested_len, candidate_kind)
+            if (path == 0) { return 0 }
+            if (syscall_program_file_exists(path)) { return path }
+            kfree(path)
+            candidate_kind += 1
+        }
     }
-    __pokeb(path + path_len, 0)
-    return path
+    return syscall_build_bin_program_path(requested, requested_len, 1)
 }
 
 func syscall_flat_args_valid(flat: int, words: int, argc: int) -> bool {
@@ -1197,6 +1305,53 @@ func syscall_flat_first_name(flat: int) -> int {
     return name
 }
 
+func syscall_wrap_bytecode_args(flat: int, words: int, first_len: int,
+    program_path: int, format: int, new_words: int) -> int {
+    if (flat == 0 or program_path == 0 or (format != 3 and format != 4) or
+        first_len < 1 or words <= first_len or new_words < 2 or new_words > 512) {
+        return 0
+    }
+    wrapped: int = kmalloc(new_words * 4)
+    if (wrapped == 0) { return 0 }
+    out: int = 0
+    fbc_runtime: [int] = [47,98,105,110,47,102,108,118,109,46,120,102]
+    abf_runtime: [int] = [47,98,105,110,47,97,98,102,114,116,46,120,102]
+    runtime_len: int = 12
+    if (format == 4) { runtime_len = 13 }
+    i: int = 0
+    while (i < runtime_len) {
+        if (format == 3) {
+            __poke(wrapped + out * 4, fbc_runtime[i])
+        } else {
+            __poke(wrapped + out * 4, abf_runtime[i])
+        }
+        out += 1
+        i += 1
+    }
+    __poke(wrapped + out * 4, 0)
+    out += 1
+    path_len: int = kstrlen(program_path)
+    i = 0
+    while (i < path_len) {
+        __poke(wrapped + out * 4, __peekb(program_path + i))
+        out += 1
+        i += 1
+    }
+    __poke(wrapped + out * 4, 0)
+    out += 1
+    i = first_len + 1
+    while (i < words and out < new_words) {
+        __poke(wrapped + out * 4, __peek(flat + i * 4))
+        out += 1
+        i += 1
+    }
+    if (out != new_words) {
+        kfree(wrapped)
+        return 0
+    }
+    return wrapped
+}
+
 func syscall_process_spawn(user_array: int, words: int, argc: int, foreground: bool) -> int {
     flat: int = syscall_user_flat_args(user_array, words, argc)
     if (flat == 0) { return -3 }
@@ -1211,15 +1366,54 @@ func syscall_process_spawn(user_array: int, words: int, argc: int, foreground: b
         kfree(flat)
         return -3
     }
+    load_flat: int = flat
+    load_words: int = words
+    load_argc: int = argc
+    wrapped_flat: int = 0
+    file_format: int = syscall_program_format(path)
+    if (file_format == 3 or file_format == 4) {
+        first_len: int = kstrlen(name)
+        tail_words: int = words - first_len - 1
+        runtime_len: int = 12
+        if (file_format == 4) { runtime_len = 13 }
+        path_len: int = kstrlen(path)
+        wrapped_words: int = runtime_len + 1 + path_len + 1 + tail_words
+        if (argc >= 16 or wrapped_words > 512) {
+            kfree(path)
+            kfree(name)
+            kfree(flat)
+            return -3
+        }
+        wrapped_flat = syscall_wrap_bytecode_args(flat, words, first_len,
+            path, file_format, wrapped_words)
+        if (wrapped_flat == 0) {
+            kfree(path)
+            kfree(name)
+            kfree(flat)
+            return -1
+        }
+        load_flat = wrapped_flat
+        load_words = wrapped_words
+        load_argc = argc + 1
+    }
     slot: int = task_prepare_process(task_current_pid(), name)
     kfree(name)
     if (slot < 1) {
         kfree(path)
+        if (wrapped_flat != 0) { kfree(wrapped_flat) }
         kfree(flat)
         return -1
     }
-    load_result: int = syscall_process_load_xf(slot, path, flat, words, argc)
+    load_result: int = 0
+    if (file_format == 3) {
+        load_result = syscall_process_load_xf(slot, "/bin/flvm.xf", load_flat, load_words, load_argc)
+    } elif (file_format == 4) {
+        load_result = syscall_process_load_xf(slot, "/bin/abfrt.xf", load_flat, load_words, load_argc)
+    } else {
+        load_result = syscall_process_load_xf(slot, path, load_flat, load_words, load_argc)
+    }
     kfree(path)
+    if (wrapped_flat != 0) { kfree(wrapped_flat) }
     kfree(flat)
     if (load_result < 0) {
         task_abort_process(slot)
@@ -1289,15 +1483,54 @@ func syscall_spawn_program_mode(program: int, argument: int, parent_pid: int,
         kfree(flat)
         return -1
     }
+    load_flat: int = flat
+    load_words: int = words
+    load_argc: int = argc
+    wrapped_flat: int = 0
+    file_format: int = syscall_program_format(path)
+    if (file_format == 3 or file_format == 4) {
+        first_len: int = kstrlen(name)
+        tail_words: int = words - first_len - 1
+        runtime_len: int = 12
+        if (file_format == 4) { runtime_len = 13 }
+        path_len: int = kstrlen(path)
+        wrapped_words: int = runtime_len + 1 + path_len + 1 + tail_words
+        if (argc >= 16 or wrapped_words > 512) {
+            kfree(path)
+            kfree(name)
+            kfree(flat)
+            return -1
+        }
+        wrapped_flat = syscall_wrap_bytecode_args(flat, words, first_len,
+            path, file_format, wrapped_words)
+        if (wrapped_flat == 0) {
+            kfree(path)
+            kfree(name)
+            kfree(flat)
+            return -1
+        }
+        load_flat = wrapped_flat
+        load_words = wrapped_words
+        load_argc = argc + 1
+    }
     slot: int = task_prepare_process(parent_pid, name)
     if (slot < 1) {
         kfree(path)
+        if (wrapped_flat != 0) { kfree(wrapped_flat) }
         kfree(name)
         kfree(flat)
         return -1
     }
-    load_result: int = syscall_process_load_xf(slot, path, flat, words, argc)
+    load_result: int = 0
+    if (file_format == 3) {
+        load_result = syscall_process_load_xf(slot, "/bin/flvm.xf", load_flat, load_words, load_argc)
+    } elif (file_format == 4) {
+        load_result = syscall_process_load_xf(slot, "/bin/abfrt.xf", load_flat, load_words, load_argc)
+    } else {
+        load_result = syscall_process_load_xf(slot, path, load_flat, load_words, load_argc)
+    }
     kfree(path)
+    if (wrapped_flat != 0) { kfree(wrapped_flat) }
     kfree(name)
     kfree(flat)
     if (load_result < 0) {

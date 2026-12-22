@@ -1634,7 +1634,7 @@ user_parse_int:
 main:
     pushl %ebp
     movl %esp,%ebp
-    subl $448,%esp
+    subl $432,%esp
     pushl %esi
     pushl %edi
     pushl %ebx
@@ -8321,103 +8321,6 @@ main:
     movl %eax,-392(%ebp)
     movl $1,%eax
     movl %eax,-396(%ebp)
-    pushl $60
-    call _flr_alloc
-    addl $4,%esp
-    pushl %eax
-    movl $13,(%eax)
-    movl $13,4(%eax)
-    movl $47,%eax
-    movl (%esp),%ecx
-    movl %eax,8(%ecx)
-    movl $98,%eax
-    movl (%esp),%ecx
-    movl %eax,12(%ecx)
-    movl $105,%eax
-    movl (%esp),%ecx
-    movl %eax,16(%ecx)
-    movl $110,%eax
-    movl (%esp),%ecx
-    movl %eax,20(%ecx)
-    movl $47,%eax
-    movl (%esp),%ecx
-    movl %eax,24(%ecx)
-    movl $102,%eax
-    movl (%esp),%ecx
-    movl %eax,28(%ecx)
-    movl $108,%eax
-    movl (%esp),%ecx
-    movl %eax,32(%ecx)
-    movl $118,%eax
-    movl (%esp),%ecx
-    movl %eax,36(%ecx)
-    movl $109,%eax
-    movl (%esp),%ecx
-    movl %eax,40(%ecx)
-    movl $46,%eax
-    movl (%esp),%ecx
-    movl %eax,44(%ecx)
-    movl $120,%eax
-    movl (%esp),%ecx
-    movl %eax,48(%ecx)
-    movl $102,%eax
-    movl (%esp),%ecx
-    movl %eax,52(%ecx)
-    movl $0,%eax
-    movl (%esp),%ecx
-    movl %eax,56(%ecx)
-    popl %eax
-    movl %eax,-400(%ebp)
-    pushl $64
-    call _flr_alloc
-    addl $4,%esp
-    pushl %eax
-    movl $14,(%eax)
-    movl $14,4(%eax)
-    movl $47,%eax
-    movl (%esp),%ecx
-    movl %eax,8(%ecx)
-    movl $98,%eax
-    movl (%esp),%ecx
-    movl %eax,12(%ecx)
-    movl $105,%eax
-    movl (%esp),%ecx
-    movl %eax,16(%ecx)
-    movl $110,%eax
-    movl (%esp),%ecx
-    movl %eax,20(%ecx)
-    movl $47,%eax
-    movl (%esp),%ecx
-    movl %eax,24(%ecx)
-    movl $97,%eax
-    movl (%esp),%ecx
-    movl %eax,28(%ecx)
-    movl $98,%eax
-    movl (%esp),%ecx
-    movl %eax,32(%ecx)
-    movl $102,%eax
-    movl (%esp),%ecx
-    movl %eax,36(%ecx)
-    movl $114,%eax
-    movl (%esp),%ecx
-    movl %eax,40(%ecx)
-    movl $116,%eax
-    movl (%esp),%ecx
-    movl %eax,44(%ecx)
-    movl $46,%eax
-    movl (%esp),%ecx
-    movl %eax,48(%ecx)
-    movl $120,%eax
-    movl (%esp),%ecx
-    movl %eax,52(%ecx)
-    movl $102,%eax
-    movl (%esp),%ecx
-    movl %eax,56(%ecx)
-    movl $0,%eax
-    movl (%esp),%ecx
-    movl %eax,60(%ecx)
-    popl %eax
-    movl %eax,-404(%ebp)
 .Lwh368:
     movl -392(%ebp),%eax
     pushl %eax
@@ -8453,7 +8356,7 @@ main:
 .Lif371:
 .Lif370:
     movl -392(%ebp),%eax
-    movl %eax,-408(%ebp)
+    movl %eax,-400(%ebp)
 .Lwh372:
     movl -392(%ebp),%eax
     pushl %eax
@@ -8498,11 +8401,11 @@ main:
 .Lwh373:
     movl -392(%ebp),%eax
     pushl %eax
-    movl -408(%ebp),%eax
+    movl -400(%ebp),%eax
     movl %eax,%ecx
     popl %eax
     subl %ecx,%eax
-    movl %eax,-412(%ebp)
+    movl %eax,-404(%ebp)
     movl -388(%ebp),%eax
     pushl %eax
     movl $16,%eax
@@ -8515,7 +8418,7 @@ main:
     jnz .Lscs377
     movl -384(%ebp),%eax
     pushl %eax
-    movl -412(%ebp),%eax
+    movl -404(%ebp),%eax
     movl %eax,%ecx
     popl %eax
     addl %ecx,%eax
@@ -8547,11 +8450,11 @@ main:
 .Lif376:
 .Lif375:
     movl $0,%eax
-    movl %eax,-416(%ebp)
+    movl %eax,-408(%ebp)
 .Lwh378:
-    movl -416(%ebp),%eax
+    movl -408(%ebp),%eax
     pushl %eax
-    movl -412(%ebp),%eax
+    movl -404(%ebp),%eax
     movl %eax,%ecx
     popl %eax
     cmpl %ecx,%eax
@@ -8559,9 +8462,9 @@ main:
     movzbl %al,%eax
     testl %eax,%eax
     je .Lwh379
-    movl -408(%ebp),%eax
+    movl -400(%ebp),%eax
     pushl %eax
-    movl -416(%ebp),%eax
+    movl -408(%ebp),%eax
     movl %eax,%ecx
     popl %eax
     addl %ecx,%eax
@@ -8585,13 +8488,13 @@ main:
     popl %eax
     addl %ecx,%eax
     movl %eax,-384(%ebp)
-    movl -416(%ebp),%eax
+    movl -408(%ebp),%eax
     pushl %eax
     movl $1,%eax
     movl %eax,%ecx
     popl %eax
     addl %ecx,%eax
-    movl %eax,-416(%ebp)
+    movl %eax,-408(%ebp)
     jmp .Lwh378
 .Lwh379:
     movl $0,%eax
@@ -8651,464 +8554,19 @@ main:
 .Lif381:
 .Lif380:
     movl $0,%eax
-    movl %eax,-420(%ebp)
-    movl -80(%ebp),%eax
-    pushl %eax
-    movl $4,%eax
-    movl %eax,%ecx
-    popl %eax
-    cmpl %ecx,%eax
-    setge %al
-    movzbl %al,%eax
-    testl %eax,%eax
-    jz .Lscs388
-    movl -76(%ebp),%eax
-    pushl %eax
-    movl $4,%eax
-    movl %eax,%ecx
-    popl %eax
-    subl %ecx,%eax
-    pushl %eax
-    movl -20(%ebp),%eax
-    popl %ecx
-    leal 8(%eax,%ecx,4),%ecx
-    movl (%ecx),%eax
-    pushl %eax
-    movl $46,%eax
-    movl %eax,%ecx
-    popl %eax
-    cmpl %ecx,%eax
-    sete %al
-    movzbl %al,%eax
-    testl %eax,%eax
-    jz .Lscs388
-    movl $1,%eax
-    jmp .Lsce388
-.Lscs388:
-    movl $0,%eax
-.Lsce388:
-    testl %eax,%eax
-    jz .Lscs387
-    movl -76(%ebp),%eax
-    pushl %eax
-    movl $3,%eax
-    movl %eax,%ecx
-    popl %eax
-    subl %ecx,%eax
-    pushl %eax
-    movl -20(%ebp),%eax
-    popl %ecx
-    leal 8(%eax,%ecx,4),%ecx
-    movl (%ecx),%eax
-    pushl %eax
-    movl $102,%eax
-    movl %eax,%ecx
-    popl %eax
-    cmpl %ecx,%eax
-    sete %al
-    movzbl %al,%eax
-    testl %eax,%eax
-    jz .Lscs387
-    movl $1,%eax
-    jmp .Lsce387
-.Lscs387:
-    movl $0,%eax
-.Lsce387:
-    testl %eax,%eax
-    jz .Lscs386
-    movl -76(%ebp),%eax
-    pushl %eax
-    movl $2,%eax
-    movl %eax,%ecx
-    popl %eax
-    subl %ecx,%eax
-    pushl %eax
-    movl -20(%ebp),%eax
-    popl %ecx
-    leal 8(%eax,%ecx,4),%ecx
-    movl (%ecx),%eax
-    pushl %eax
-    movl $98,%eax
-    movl %eax,%ecx
-    popl %eax
-    cmpl %ecx,%eax
-    sete %al
-    movzbl %al,%eax
-    testl %eax,%eax
-    jz .Lscs386
-    movl $1,%eax
-    jmp .Lsce386
-.Lscs386:
-    movl $0,%eax
-.Lsce386:
-    testl %eax,%eax
-    jz .Lscs385
-    movl -76(%ebp),%eax
-    pushl %eax
-    movl $1,%eax
-    movl %eax,%ecx
-    popl %eax
-    subl %ecx,%eax
-    pushl %eax
-    movl -20(%ebp),%eax
-    popl %ecx
-    leal 8(%eax,%ecx,4),%ecx
-    movl (%ecx),%eax
-    pushl %eax
-    movl $99,%eax
-    movl %eax,%ecx
-    popl %eax
-    cmpl %ecx,%eax
-    sete %al
-    movzbl %al,%eax
-    testl %eax,%eax
-    jz .Lscs385
-    movl $1,%eax
-    jmp .Lsce385
-.Lscs385:
-    movl $0,%eax
-.Lsce385:
-    testl %eax,%eax
-    je .Lif384
-    movl $1,%eax
-    movl %eax,-420(%ebp)
-    jmp .Lif383
-.Lif384:
-    movl -80(%ebp),%eax
-    pushl %eax
-    movl $4,%eax
-    movl %eax,%ecx
-    popl %eax
-    cmpl %ecx,%eax
-    setge %al
-    movzbl %al,%eax
-    testl %eax,%eax
-    jz .Lscs393
-    movl -76(%ebp),%eax
-    pushl %eax
-    movl $4,%eax
-    movl %eax,%ecx
-    popl %eax
-    subl %ecx,%eax
-    pushl %eax
-    movl -20(%ebp),%eax
-    popl %ecx
-    leal 8(%eax,%ecx,4),%ecx
-    movl (%ecx),%eax
-    pushl %eax
-    movl $46,%eax
-    movl %eax,%ecx
-    popl %eax
-    cmpl %ecx,%eax
-    sete %al
-    movzbl %al,%eax
-    testl %eax,%eax
-    jz .Lscs393
-    movl $1,%eax
-    jmp .Lsce393
-.Lscs393:
-    movl $0,%eax
-.Lsce393:
-    testl %eax,%eax
-    jz .Lscs392
-    movl -76(%ebp),%eax
-    pushl %eax
-    movl $3,%eax
-    movl %eax,%ecx
-    popl %eax
-    subl %ecx,%eax
-    pushl %eax
-    movl -20(%ebp),%eax
-    popl %ecx
-    leal 8(%eax,%ecx,4),%ecx
-    movl (%ecx),%eax
-    pushl %eax
-    movl $97,%eax
-    movl %eax,%ecx
-    popl %eax
-    cmpl %ecx,%eax
-    sete %al
-    movzbl %al,%eax
-    testl %eax,%eax
-    jz .Lscs392
-    movl $1,%eax
-    jmp .Lsce392
-.Lscs392:
-    movl $0,%eax
-.Lsce392:
-    testl %eax,%eax
-    jz .Lscs391
-    movl -76(%ebp),%eax
-    pushl %eax
-    movl $2,%eax
-    movl %eax,%ecx
-    popl %eax
-    subl %ecx,%eax
-    pushl %eax
-    movl -20(%ebp),%eax
-    popl %ecx
-    leal 8(%eax,%ecx,4),%ecx
-    movl (%ecx),%eax
-    pushl %eax
-    movl $98,%eax
-    movl %eax,%ecx
-    popl %eax
-    cmpl %ecx,%eax
-    sete %al
-    movzbl %al,%eax
-    testl %eax,%eax
-    jz .Lscs391
-    movl $1,%eax
-    jmp .Lsce391
-.Lscs391:
-    movl $0,%eax
-.Lsce391:
-    testl %eax,%eax
-    jz .Lscs390
-    movl -76(%ebp),%eax
-    pushl %eax
-    movl $1,%eax
-    movl %eax,%ecx
-    popl %eax
-    subl %ecx,%eax
-    pushl %eax
-    movl -20(%ebp),%eax
-    popl %ecx
-    leal 8(%eax,%ecx,4),%ecx
-    movl (%ecx),%eax
-    pushl %eax
-    movl $102,%eax
-    movl %eax,%ecx
-    popl %eax
-    cmpl %ecx,%eax
-    sete %al
-    movzbl %al,%eax
-    testl %eax,%eax
-    jz .Lscs390
-    movl $1,%eax
-    jmp .Lsce390
-.Lscs390:
-    movl $0,%eax
-.Lsce390:
-    testl %eax,%eax
-    je .Lif389
-    movl $2,%eax
-    movl %eax,-420(%ebp)
-    jmp .Lif383
-.Lif389:
-.Lif383:
-    movl -420(%ebp),%eax
-    pushl %eax
-    movl $0,%eax
-    movl %eax,%ecx
-    popl %eax
-    cmpl %ecx,%eax
-    setne %al
-    movzbl %al,%eax
-    testl %eax,%eax
-    je .Lif395
-    movl $13,%eax
-    movl %eax,-424(%ebp)
-    movl -420(%ebp),%eax
-    pushl %eax
-    movl $2,%eax
-    movl %eax,%ecx
-    popl %eax
-    cmpl %ecx,%eax
-    sete %al
-    movzbl %al,%eax
-    testl %eax,%eax
-    je .Lif397
-    movl $14,%eax
-    movl %eax,-424(%ebp)
-    jmp .Lif396
-.Lif397:
-.Lif396:
-    movl -388(%ebp),%eax
-    pushl %eax
-    movl $16,%eax
-    movl %eax,%ecx
-    popl %eax
-    cmpl %ecx,%eax
-    setge %al
-    movzbl %al,%eax
-    testl %eax,%eax
-    jnz .Lscs400
-    movl -384(%ebp),%eax
-    pushl %eax
-    movl -424(%ebp),%eax
-    movl %eax,%ecx
-    popl %eax
-    addl %ecx,%eax
-    pushl %eax
-    movl $192,%eax
-    movl %eax,%ecx
-    popl %eax
-    cmpl %ecx,%eax
-    setg %al
-    movzbl %al,%eax
-    testl %eax,%eax
-    jnz .Lscs400
-    movl $0,%eax
-    jmp .Lsce400
-.Lscs400:
-    movl $1,%eax
-.Lsce400:
-    testl %eax,%eax
-    je .Lif399
-    leal .Lstr143,%eax
-    pushl %eax
-    call user_puts
-    addl $4,%esp
-    jmp .Lwh76
-    jmp .Lif398
-.Lif399:
-.Lif398:
-    movl -384(%ebp),%eax
-    movl %eax,-428(%ebp)
-.Lwh401:
-    movl -428(%ebp),%eax
-    pushl %eax
-    movl $0,%eax
-    movl %eax,%ecx
-    popl %eax
-    cmpl %ecx,%eax
-    setg %al
-    movzbl %al,%eax
-    testl %eax,%eax
-    je .Lwh402
-    movl -428(%ebp),%eax
-    pushl %eax
-    movl $1,%eax
-    movl %eax,%ecx
-    popl %eax
-    subl %ecx,%eax
-    pushl %eax
-    movl -44(%ebp),%eax
-    popl %ecx
-    leal 8(%eax,%ecx,4),%ecx
-    movl (%ecx),%eax
-    pushl %eax
-    movl -428(%ebp),%eax
-    pushl %eax
-    movl -424(%ebp),%eax
-    movl %eax,%ecx
-    popl %eax
-    addl %ecx,%eax
-    pushl %eax
-    movl $1,%eax
-    movl %eax,%ecx
-    popl %eax
-    subl %ecx,%eax
-    pushl %eax
-    movl -44(%ebp),%eax
-    popl %ecx
-    leal 8(%eax,%ecx,4),%ecx
-    popl %eax
-    movl %eax,(%ecx)
-    movl -428(%ebp),%eax
-    pushl %eax
-    movl $1,%eax
-    movl %eax,%ecx
-    popl %eax
-    subl %ecx,%eax
-    movl %eax,-428(%ebp)
-    jmp .Lwh401
-.Lwh402:
-    movl $0,%eax
-    movl %eax,-432(%ebp)
-.Lwh403:
-    movl -432(%ebp),%eax
-    pushl %eax
-    movl -424(%ebp),%eax
-    movl %eax,%ecx
-    popl %eax
-    cmpl %ecx,%eax
-    setl %al
-    movzbl %al,%eax
-    testl %eax,%eax
-    je .Lwh404
-    movl -420(%ebp),%eax
-    pushl %eax
-    movl $1,%eax
-    movl %eax,%ecx
-    popl %eax
-    cmpl %ecx,%eax
-    sete %al
-    movzbl %al,%eax
-    testl %eax,%eax
-    je .Lif406
-    movl -432(%ebp),%eax
-    pushl %eax
-    movl -400(%ebp),%eax
-    popl %ecx
-    leal 8(%eax,%ecx,4),%ecx
-    movl (%ecx),%eax
-    pushl %eax
-    movl -432(%ebp),%eax
-    pushl %eax
-    movl -44(%ebp),%eax
-    popl %ecx
-    leal 8(%eax,%ecx,4),%ecx
-    popl %eax
-    movl %eax,(%ecx)
-    jmp .Lif405
-.Lif406:
-    movl -432(%ebp),%eax
-    pushl %eax
-    movl -404(%ebp),%eax
-    popl %ecx
-    leal 8(%eax,%ecx,4),%ecx
-    movl (%ecx),%eax
-    pushl %eax
-    movl -432(%ebp),%eax
-    pushl %eax
-    movl -44(%ebp),%eax
-    popl %ecx
-    leal 8(%eax,%ecx,4),%ecx
-    popl %eax
-    movl %eax,(%ecx)
-.Lif405:
-    movl -432(%ebp),%eax
-    pushl %eax
-    movl $1,%eax
-    movl %eax,%ecx
-    popl %eax
-    addl %ecx,%eax
-    movl %eax,-432(%ebp)
-    jmp .Lwh403
-.Lwh404:
-    movl -384(%ebp),%eax
-    pushl %eax
-    movl -424(%ebp),%eax
-    movl %eax,%ecx
-    popl %eax
-    addl %ecx,%eax
-    movl %eax,-384(%ebp)
-    movl -388(%ebp),%eax
-    pushl %eax
-    movl $1,%eax
-    movl %eax,%ecx
-    popl %eax
-    addl %ecx,%eax
-    movl %eax,-388(%ebp)
-    jmp .Lif394
-.Lif395:
-.Lif394:
-    movl $0,%eax
-    movl %eax,-436(%ebp)
+    movl %eax,-412(%ebp)
     movl -380(%ebp),%eax
     testl %eax,%eax
     sete %al
     movzbl %al,%eax
     testl %eax,%eax
-    je .Lif408
+    je .Lif384
     movl $1,%eax
-    movl %eax,-436(%ebp)
-    jmp .Lif407
-.Lif408:
-.Lif407:
-    movl -436(%ebp),%eax
+    movl %eax,-412(%ebp)
+    jmp .Lif383
+.Lif384:
+.Lif383:
+    movl -412(%ebp),%eax
     pushl %eax
     movl -388(%ebp),%eax
     pushl %eax
@@ -9118,8 +8576,8 @@ main:
     pushl %eax
     call user_sys_spawn
     addl $16,%esp
-    movl %eax,-440(%ebp)
-    movl -440(%ebp),%eax
+    movl %eax,-416(%ebp)
+    movl -416(%ebp),%eax
     pushl %eax
     movl $2,%eax
     negl %eax
@@ -9129,14 +8587,14 @@ main:
     sete %al
     movzbl %al,%eax
     testl %eax,%eax
-    je .Lif410
-    leal .Lstr144,%eax
+    je .Lif386
+    leal .Lstr143,%eax
     pushl %eax
     call user_puts
     addl $4,%esp
-    jmp .Lif409
-.Lif410:
-    movl -440(%ebp),%eax
+    jmp .Lif385
+.Lif386:
+    movl -416(%ebp),%eax
     pushl %eax
     movl $3,%eax
     negl %eax
@@ -9146,14 +8604,14 @@ main:
     sete %al
     movzbl %al,%eax
     testl %eax,%eax
-    je .Lif411
-    leal .Lstr145,%eax
+    je .Lif387
+    leal .Lstr144,%eax
     pushl %eax
     call user_puts
     addl $4,%esp
-    jmp .Lif409
-.Lif411:
-    movl -440(%ebp),%eax
+    jmp .Lif385
+.Lif387:
+    movl -416(%ebp),%eax
     pushl %eax
     movl $4,%eax
     negl %eax
@@ -9163,14 +8621,14 @@ main:
     sete %al
     movzbl %al,%eax
     testl %eax,%eax
-    je .Lif412
-    leal .Lstr146,%eax
+    je .Lif388
+    leal .Lstr145,%eax
     pushl %eax
     call user_puts
     addl $4,%esp
-    jmp .Lif409
-.Lif412:
-    movl -440(%ebp),%eax
+    jmp .Lif385
+.Lif388:
+    movl -416(%ebp),%eax
     pushl %eax
     movl $5,%eax
     negl %eax
@@ -9180,14 +8638,14 @@ main:
     sete %al
     movzbl %al,%eax
     testl %eax,%eax
-    je .Lif413
-    leal .Lstr147,%eax
+    je .Lif389
+    leal .Lstr146,%eax
     pushl %eax
     call user_puts
     addl $4,%esp
-    jmp .Lif409
-.Lif413:
-    movl -440(%ebp),%eax
+    jmp .Lif385
+.Lif389:
+    movl -416(%ebp),%eax
     pushl %eax
     movl $0,%eax
     movl %eax,%ecx
@@ -9196,21 +8654,21 @@ main:
     setl %al
     movzbl %al,%eax
     testl %eax,%eax
-    je .Lif414
+    je .Lif390
+    leal .Lstr147,%eax
+    pushl %eax
+    call user_puts
+    addl $4,%esp
+    jmp .Lif385
+.Lif390:
+    movl -380(%ebp),%eax
+    testl %eax,%eax
+    je .Lif391
     leal .Lstr148,%eax
     pushl %eax
     call user_puts
     addl $4,%esp
-    jmp .Lif409
-.Lif414:
-    movl -380(%ebp),%eax
-    testl %eax,%eax
-    je .Lif415
-    leal .Lstr149,%eax
-    pushl %eax
-    call user_puts
-    addl $4,%esp
-    movl -440(%ebp),%eax
+    movl -416(%ebp),%eax
     pushl %eax
     call user_print_dec
     addl $4,%esp
@@ -9218,8 +8676,8 @@ main:
     pushl %eax
     call user_putc
     addl $4,%esp
-    jmp .Lif409
-.Lif415:
+    jmp .Lif385
+.Lif391:
     movl $0,%eax
     pushl %eax
     movl $0,%eax
@@ -9231,12 +8689,12 @@ main:
     movl %eax,(%ecx)
     movl -48(%ebp),%eax
     pushl %eax
-    movl -440(%ebp),%eax
+    movl -416(%ebp),%eax
     pushl %eax
     call user_sys_waitpid
     addl $8,%esp
-    movl %eax,-444(%ebp)
-    movl -444(%ebp),%eax
+    movl %eax,-420(%ebp)
+    movl -420(%ebp),%eax
     pushl %eax
     movl $0,%eax
     movl %eax,%ecx
@@ -9245,13 +8703,13 @@ main:
     setl %al
     movzbl %al,%eax
     testl %eax,%eax
-    je .Lif417
-    leal .Lstr150,%eax
+    je .Lif393
+    leal .Lstr149,%eax
     pushl %eax
     call user_puts
     addl $4,%esp
-    jmp .Lif416
-.Lif417:
+    jmp .Lif392
+.Lif393:
     movl $0,%eax
     pushl %eax
     movl -48(%ebp),%eax
@@ -9259,8 +8717,8 @@ main:
     leal 8(%eax,%ecx,4),%ecx
     movl (%ecx),%eax
     movl %eax,-40(%ebp)
-.Lif416:
-.Lif409:
+.Lif392:
+.Lif385:
     jmp .Lwh76
     jmp .Lwh76
 .Lwh77:
@@ -9561,20 +9019,18 @@ main:
 .Lstr142:
     .ascii "invalid command or too many arguments\n\0"
 .Lstr143:
-    .ascii "too many arguments for bytecode runtime\n\0"
-.Lstr144:
     .ascii "unknown command; type help\n\0"
-.Lstr145:
+.Lstr144:
     .ascii "invalid program path or argument list\n\0"
-.Lstr146:
+.Lstr145:
     .ascii "invalid .xf header or program size\n\0"
-.Lstr147:
+.Lstr146:
     .ascii "required .dl library or export was not found\n\0"
-.Lstr148:
+.Lstr147:
     .ascii "could not start program (memory or process table full)\n\0"
-.Lstr149:
+.Lstr148:
     .ascii "started pid \0"
-.Lstr150:
+.Lstr149:
     .ascii "waitpid failed\n\0"
 .Lfl_zero:
     .long 0
