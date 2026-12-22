@@ -26,6 +26,234 @@ g_user_shell_blob_size: int = 0
 g_trash_service_pid: int = -1
 g_trash_service_last_tick: int = -100
 g_ota_recovery_service_started: bool = false
+g_syscall_service_io_table: int = 0
+
+const SYSCALL_SERVICE_SLOT_BYTES: int = 48
+
+func syscall_service_io_ensure() -> bool {
+    if (g_syscall_service_io_table != 0) { return true }
+    table: int = kmalloc(32 * SYSCALL_SERVICE_SLOT_BYTES)
+    if (table == 0) { return false }
+    i: int = 0
+    while (i < 32 * SYSCALL_SERVICE_SLOT_BYTES) {
+        __pokeb(table + i, 0)
+        i += 1
+    }
+    g_syscall_service_io_table = table
+    return true
+}
+
+func syscall_service_io_entry(slot: int) -> int {
+    return g_syscall_service_io_table + slot * SYSCALL_SERVICE_SLOT_BYTES
+}
+
+func syscall_service_is_detached() -> bool {
+    if (not syscall_service_io_ensure()) { return false }
+    slot: int = task_current_slot()
+    if (slot < 1 or slot >= 32) { return false }
+    entry: int = syscall_service_io_entry(slot)
+    return __peek(entry) == task_current_pid() and __peek(entry + 4) != 0
+}
+
+# Returns -2 when the current process uses the ordinary console, otherwise the
+# redirected byte count or a write error. Log offsets are private to each task.
+func syscall_service_write(buffer: int, length: int) -> int {
+    if (length < 0 or length > 4096 or not syscall_service_io_ensure()) { return -2 }
+    slot: int = task_current_slot()
+    if (slot < 1 or slot >= 32) { return -2 }
+    entry: int = syscall_service_io_entry(slot)
+    if (__peek(entry) != task_current_pid() or __peek(entry + 4) == 0) { return -2 }
+    mode: int = __peek(entry + 4)
+    if (mode == 2) { return length }
+    if (mode != 1) { return -1 }
+    if (length == 0) { return 0 }
+    written: int = fs_write_range(entry + 12, buffer, __peek(entry + 8), length)
+    if (written == length) {
+        __poke(entry + 8, __peek(entry + 8) + written)
+        return written
+    }
+    return -1
+}
+
+func syscall_service_copy_c_string(user_ptr: int, length: int, max_length: int) -> int {
+    if (user_ptr == 0 or length < 1 or length > max_length or
+        not syscall_user_range_valid(user_ptr, length + 1, false)) { return 0 }
+    copy: int = kmalloc(length + 1)
+    if (copy == 0) { return 0 }
+    i: int = 0
+    while (i < length) {
+        value: int = __peekb(user_ptr + i)
+        if (value <= 0 or value > 127) {
+            kfree(copy)
+            return 0
+        }
+        __pokeb(copy + i, value)
+        i += 1
+    }
+    if (__peekb(user_ptr + length) != 0) {
+        kfree(copy)
+        return 0
+    }
+    __pokeb(copy + length, 0)
+    return copy
+}
+
+func syscall_service_log_path_valid(path: int) -> bool {
+    if (fs_string_equals(path, "/dev/null")) { return true }
+    if (kstrlen(path) <= 10) { return false }
+    return __peekb(path) == 47 and __peekb(path + 1) == 116 and
+        __peekb(path + 2) == 109 and __peekb(path + 3) == 112 and
+        __peekb(path + 4) == 47 and __peekb(path + 5) == 108 and
+        __peekb(path + 6) == 111 and __peekb(path + 7) == 103 and
+        __peekb(path + 8) == 115 and __peekb(path + 9) == 47
+}
+
+func syscall_service_prepare_log(path: int) -> int {
+    if (fs_string_equals(path, "/dev/null")) { return 2 }
+    resolved: int = fs_resolve_path(path)
+    if (resolved == 0) { return 0 }
+    g_fs_io_error = false
+    found: bool = fs_find(resolved)
+    if (g_fs_io_error) {
+        kfree(resolved)
+        return 0
+    }
+    if (found and g_fs_found_is_dir) {
+        kfree(resolved)
+        return 0
+    }
+    if (not found) {
+        if (not fs_create(resolved, 0)) {
+            kfree(resolved)
+            return 0
+        }
+    } elif (not fs_write(resolved, 0, 0)) {
+        kfree(resolved)
+        return 0
+    }
+    kfree(resolved)
+    return 1
+}
+
+func syscall_service_spawn_named(program: int, log_path: int) -> int {
+    if (program == 0 or log_path == 0 or not syscall_service_io_ensure()) {
+        if (program != 0) { kfree(program) }
+        if (log_path != 0) { kfree(log_path) }
+        return -1
+    }
+    program_length: int = kstrlen(program)
+    log_length: int = kstrlen(log_path)
+    if (program_length < 1 or program_length > 31 or log_length < 1 or
+        log_length > 31) {
+        kfree(program)
+        kfree(log_path)
+        return -1
+    }
+    if (not syscall_service_log_path_valid(log_path)) {
+        kfree(program)
+        kfree(log_path)
+        return -1
+    }
+    mode: int = 0
+    if (fs_string_equals(log_path, "/dev/null")) {
+        mode = 2
+    } else {
+        resolved_log: int = fs_resolve_path(log_path)
+        if (resolved_log == 0 or not syscall_service_log_path_valid(resolved_log)) {
+            if (resolved_log != 0) { kfree(resolved_log) }
+            kfree(program)
+            kfree(log_path)
+            return -1
+        }
+        kfree(log_path)
+        log_path = resolved_log
+        mode = syscall_service_prepare_log(log_path)
+    }
+    if (mode == 0) {
+        kfree(program)
+        kfree(log_path)
+        return -1
+    }
+    pid: int = syscall_spawn_program_mode(program, 0, task_current_pid(), false)
+    kfree(program)
+    if (pid <= 0) {
+        kfree(log_path)
+        return pid
+    }
+    slot: int = task_pid_slot(pid)
+    if (slot <= 0 or slot >= 32) {
+        kfree(log_path)
+        return -1
+    }
+    entry: int = syscall_service_io_entry(slot)
+    __poke(entry, pid)
+    __poke(entry + 4, mode)
+    __poke(entry + 8, 0)
+    i: int = 0
+    while (i < 32) {
+        if (i < log_length) {
+            __pokeb(entry + 12 + i, __peekb(log_path + i))
+        } else {
+            __pokeb(entry + 12 + i, 0)
+        }
+        i += 1
+    }
+    kfree(log_path)
+    return pid
+}
+
+func syscall_service_spawn(user_program: int, program_length: int,
+    user_log_path: int, log_length: int) -> int {
+    if (program_length < 1 or program_length > 31 or log_length < 1 or
+        log_length > 31) { return -1 }
+    program: int = syscall_service_copy_c_string(user_program, program_length, 31)
+    log_path: int = syscall_service_copy_c_string(user_log_path, log_length, 31)
+    if (program == 0 or log_path == 0) {
+        if (program != 0) { kfree(program) }
+        if (log_path != 0) { kfree(log_path) }
+        return -1
+    }
+    return syscall_service_spawn_named(program, log_path)
+}
+
+func syscall_service_copy_falcon_string(user_array: int, length: int) -> int {
+    if (user_array == 0 or length < 1 or length > 31 or
+        not syscall_user_range_valid(user_array, 8 + (length + 1) * 4, false)) {
+        return 0
+    }
+    copy: int = kmalloc(length + 1)
+    if (copy == 0) { return 0 }
+    i: int = 0
+    while (i < length) {
+        value: int = __peek(user_array + 8 + i * 4)
+        if (value <= 0 or value > 127) {
+            kfree(copy)
+            return 0
+        }
+        __pokeb(copy + i, value)
+        i += 1
+    }
+    if (__peek(user_array + 8 + length * 4) != 0) {
+        kfree(copy)
+        return 0
+    }
+    __pokeb(copy + length, 0)
+    return copy
+}
+
+func syscall_service_spawn_falcon(user_program: int, program_length: int,
+    user_log_path: int, log_length: int) -> int {
+    if (program_length < 1 or program_length > 31 or log_length < 1 or
+        log_length > 31) { return -1 }
+    program: int = syscall_service_copy_falcon_string(user_program, program_length)
+    log_path: int = syscall_service_copy_falcon_string(user_log_path, log_length)
+    if (program == 0 or log_path == 0) {
+        if (program != 0) { kfree(program) }
+        if (log_path != 0) { kfree(log_path) }
+        return -1
+    }
+    return syscall_service_spawn_named(program, log_path)
+}
 func syscall_user_range_valid(ptr: int, len: int, write_access: bool) -> bool {
     if (task_current_pd() <= 0) { return false }
     return vmm_user_range_valid(task_current_pd(), ptr, len, write_access)
@@ -1789,6 +2017,10 @@ func syscall_dispatch(num: int, arg1: int, arg2: int, arg3: int, arg4: int, fram
     # Text console attribute is additive; syscall IDs 1..53 stay stable.
     const SYS_CONSOLE_COLOR: int = 54
     const SYS_CONSOLE_CURSOR: int = 55
+    # Detached startup-service spawn and stdout/stderr routing are additive.
+    const SYS_SERVICE_SPAWN: int = 56
+    # Falcon shell array ABI for the same detached-service operation.
+    const SYS_SERVICE_SPAWN_FALCON: int = 57
 
     if (num == SYS_EXIT) {
         net_tcp_stream_abort_owner(task_current_pid())
@@ -1800,14 +2032,24 @@ func syscall_dispatch(num: int, arg1: int, arg2: int, arg3: int, arg4: int, fram
         num == SYS_DLOPEN or num == SYS_SPAWN or num == SYS_FS_STATS or
         num == SYS_FS_DU or num == SYS_FS_TYPE or num == SYS_FS_ENUM or
         (num >= SYS_FD_OPEN and num <= SYS_FD_STAT) or
-        num == SYS_FD_OPEN_CSTR) {
+        num == SYS_FD_OPEN_CSTR or num == SYS_SERVICE_SPAWN or
+        num == SYS_SERVICE_SPAWN_FALCON) {
         syscall_fs_enter()
     }
 
     result: int = -1
     if (num == SYS_WRITE_CHAR) {
-        vga_putc(arg1)
-        result = 0
+        if (syscall_service_is_detached()) {
+            char_buffer: int = kmalloc(1)
+            if (char_buffer != 0) {
+                __pokeb(char_buffer, arg1 & 255)
+                result = syscall_service_write(char_buffer, 1)
+                kfree(char_buffer)
+            }
+        } else {
+            vga_putc(arg1)
+            result = 0
+        }
     } elif (num == SYS_WRITE) {
         if (arg2 >= 0 and arg2 <= 4096 and syscall_user_range_valid(arg1, arg2, false)) {
             if (arg2 == 0) {
@@ -1816,19 +2058,28 @@ func syscall_dispatch(num: int, arg1: int, arg2: int, arg3: int, arg4: int, fram
                 buffer: int = kmalloc(arg2)
                 if (buffer != 0) {
                     if (syscall_copy_from_user(buffer, arg1, arg2)) {
-                        i: int = 0
-                        while (i < arg2) {
-                            vga_putc(__peekb(buffer + i))
-                            i += 1
+                        redirected: int = syscall_service_write(buffer, arg2)
+                        if (redirected != -2) {
+                            result = redirected
+                        } else {
+                            i: int = 0
+                            while (i < arg2) {
+                                vga_putc(__peekb(buffer + i))
+                                i += 1
+                            }
+                            result = arg2
                         }
-                        result = arg2
                     }
                     kfree(buffer)
                 }
             }
         }
     } elif (num == SYS_READ_LINE) {
-        result = syscall_read_line(arg1, arg2)
+        if (syscall_service_is_detached()) {
+            result = 0
+        } else {
+            result = syscall_read_line(arg1, arg2)
+        }
     } elif (num == SYS_CLEAR) {
         vga_clear()
         result = 0
@@ -1898,6 +2149,10 @@ func syscall_dispatch(num: int, arg1: int, arg2: int, arg3: int, arg4: int, fram
         if (arg4 == 2 and result > 0) {
             task_mark_auto_reap(task_pid_slot(result))
         }
+    } elif (num == SYS_SERVICE_SPAWN) {
+        result = syscall_service_spawn(arg1, arg2, arg3, arg4)
+    } elif (num == SYS_SERVICE_SPAWN_FALCON) {
+        result = syscall_service_spawn_falcon(arg1, arg2, arg3, arg4)
     } elif (num == SYS_WAITPID) {
         if (arg2 == 0 or syscall_user_range_valid(arg2, 4, true)) {
             if (arg2 == 0) {

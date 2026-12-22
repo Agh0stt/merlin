@@ -14,6 +14,8 @@ extern func user_sys_mem() -> int
 extern func user_sys_pci() -> int
 extern func user_sys_reboot() -> int
 extern func user_sys_spawn(argv: [int], words: int, argc: int, foreground: int) -> int
+extern func user_sys_service_spawn(program: [int], program_len: int,
+    log_path: [int], log_len: int) -> int
 extern func user_sys_waitpid(pid: int, status: [int]) -> int
 extern func user_sys_getpid() -> int
 extern func user_sys_getppid() -> int
@@ -152,6 +154,40 @@ func user_print_ipv4(info: [int], first: int) -> void {
         user_print_dec(info[first + i])
         i += 1
     }
+}
+
+func user_make_service_log(program: [int], program_len: int,
+    output: [int]) -> int {
+    base_start: int = 0
+    base_end: int = program_len
+    i: int = 0
+    while (i < program_len) {
+        if (program[i] == 47) { base_start = i + 1 }
+        i += 1
+    }
+    if (base_end - base_start >= 3 and program[base_end - 3] == 46 and
+        program[base_end - 2] == 120 and program[base_end - 1] == 102) {
+        base_end -= 3
+    }
+    name_len: int = base_end - base_start
+    if (name_len < 1 or name_len > 17) { return -1 }
+    prefix: [int] = [47,116,109,112,47,108,111,103,115,47]
+    i = 0
+    while (i < 10) {
+        output[i] = prefix[i]
+        i += 1
+    }
+    i = 0
+    while (i < name_len) {
+        output[10 + i] = program[base_start + i]
+        i += 1
+    }
+    output[10 + name_len] = 46
+    output[11 + name_len] = 108
+    output[12 + name_len] = 111
+    output[13 + name_len] = 103
+    output[14 + name_len] = 0
+    return 14 + name_len
 }
 
 func user_parse_int(line: [int], line_len: int, pos: int) -> int {
@@ -732,6 +768,73 @@ func main() -> void {
         if (user_equals(line, cmd_start, cmd_len, "exit")) {
             user_sys_exit(0)
             while (true) { }
+        }
+
+        if (user_equals(line, cmd_start, cmd_len, "RUN_IN_BG_AS_PROC=1")) {
+            service_program: [int] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+            service_log: [int] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+            service_pos: int = user_skip_spaces(line, line_len, cmd_end)
+            program_start: int = service_pos
+            while (service_pos < line_len and line[service_pos] != 32) {
+                service_pos += 1
+            }
+            program_len: int = service_pos - program_start
+            if (program_len < 1 or program_len > 31) {
+                user_puts("usage: RUN_IN_BG_AS_PROC=1 <program.xf> [LOG=/tmp/logs/name.log|LOG=/dev/null]\n")
+                continue
+            }
+            service_i: int = 0
+            while (service_i < program_len) {
+                service_program[service_i] = line[program_start + service_i]
+                service_i += 1
+            }
+            service_program[program_len] = 0
+            service_pos = user_skip_spaces(line, line_len, service_pos)
+            log_len: int = 0
+            if (service_pos < line_len) {
+                log_start: int = service_pos
+                while (service_pos < line_len and line[service_pos] != 32) {
+                    service_pos += 1
+                }
+                log_token_len: int = service_pos - log_start
+                if (log_token_len <= 4 or log_token_len > 35 or
+                    not user_equals(line, log_start, 4, "LOG=")) {
+                    user_puts("invalid service log option\n")
+                    continue
+                }
+                log_len = log_token_len - 4
+                service_pos = user_skip_spaces(line, line_len, service_pos)
+                if (service_pos < line_len or log_len > 31) {
+                    user_puts("invalid service log path\n")
+                    continue
+                }
+                service_i = 0
+                while (service_i < log_len) {
+                    service_log[service_i] = line[log_start + 4 + service_i]
+                    service_i += 1
+                }
+                service_log[log_len] = 0
+            } else {
+                log_len = user_make_service_log(service_program, program_len, service_log)
+                if (log_len < 0) {
+                    user_puts("service name is too long for a default log; specify LOG=...\n")
+                    continue
+                }
+            }
+            spawn_result: int = user_sys_service_spawn(service_program, program_len,
+                service_log, log_len)
+            if (spawn_result < 0) {
+                user_puts("could not start detached service (error ")
+                user_print_dec(spawn_result)
+                user_puts(")\n")
+            } else {
+                user_puts("started detached service pid ")
+                user_print_dec(spawn_result)
+                user_puts("; output redirected to ")
+                user_put_slice(service_log, log_len)
+                user_putc(10)
+            }
+            continue
         }
 
         command_end: int = line_len

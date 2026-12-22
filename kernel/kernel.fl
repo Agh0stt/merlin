@@ -310,6 +310,16 @@ func kernel_boot(mb_magic: int, mb_info: int, recovery_mode: bool) -> void {
     vga_print("[ok] creating the ring-3 shell process\n")
     shell_init()
 
+    # Keep startup policy in userspace: MZygote reads /etc/startup_programs.conf
+    # after all kernel services and the initial shell task are ready.
+    vga_set_color(0x0A)
+    vga_print("[ok] Kernel is starting processes using MZygote\n")
+    if (syscall_background_spawn("mzygote.xf", 0, 1) < 0) {
+        vga_set_color(0x0C)
+        vga_print("[!!] MZygote startup failed; configured services were not started\n")
+        vga_set_color(0x0F)
+    }
+
     vga_set_color(0x08)
     vga_print("\n")
     vga_set_color(0x0F)

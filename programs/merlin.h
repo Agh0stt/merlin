@@ -511,6 +511,9 @@ enum {
 int merlin_clock_get(merlin_clock_time *time);
 /* Spawn returns the child's PID; optional argument becomes argv[1]. */
 int merlin_spawn(const char *program, const char *argument);
+/* Launch a detached service. Its stdin is closed and writes to stdout/stderr
+ * are redirected to log_path, or discarded when log_path is /dev/null. */
+int merlin_spawn_service(const char *program, const char *log_path);
 /* Foreground/waitable process helpers. The child is not auto-reaped. */
 int merlin_spawn_waitable(const char *program, const char *argument);
 int merlin_waitpid(int pid, int *exit_status);

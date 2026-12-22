@@ -1603,6 +1603,19 @@ int merlin_spawn(const char *program, const char *argument)
     return merlin_syscall4(26, (int)&argv, (int)words, argc, 2);
 }
 
+int merlin_spawn_service(const char *program, const char *log_path)
+{
+    unsigned int program_length;
+    unsigned int log_length;
+    if (program == 0 || log_path == 0) { return -1; }
+    program_length = strlen(program);
+    log_length = strlen(log_path);
+    if (program_length == 0 || program_length > 31u ||
+        log_length == 0 || log_length > 31u) { return -1; }
+    return merlin_syscall4(56, (int)program, (int)program_length,
+        (int)log_path, (int)log_length);
+}
+
 int merlin_spawn_waitable(const char *program, const char *argument)
 {
     struct merlin_argv_cells {

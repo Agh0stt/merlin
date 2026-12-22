@@ -4,6 +4,7 @@
 print:
     pushl %ebp
     movl %esp,%ebp
+    subl $16,%esp
     pushl %esi
     pushl %edi
     pushl %ebx
@@ -21,6 +22,7 @@ print:
 print_int:
     pushl %ebp
     movl %esp,%ebp
+    subl $16,%esp
     pushl %esi
     pushl %edi
     pushl %ebx
@@ -40,6 +42,7 @@ print_int:
 main:
     pushl %ebp
     movl %esp,%ebp
+    subl $16,%esp
     pushl %esi
     pushl %edi
     pushl %ebx
@@ -52,6 +55,10 @@ main:
     call print_int
     addl $4,%esp
     movl $7,%eax
+    movl %eax,-4(%ebp)
+    movl %edx,-8(%ebp)
+    movl -4(%ebp),%eax
+    movl -8(%ebp),%edx
     popl %ebx
     popl %edi
     popl %esi

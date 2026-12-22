@@ -243,6 +243,20 @@ user_sys_spawn:
     popl  %ebx
     ret
 
+    .globl user_sys_service_spawn
+user_sys_service_spawn:
+    pushl %ebx
+    pushl %esi
+    movl  12(%esp), %ebx
+    movl  16(%esp), %ecx
+    movl  20(%esp), %edx
+    movl  24(%esp), %esi
+    movl  $57, %eax
+    int   $0x80
+    popl  %esi
+    popl  %ebx
+    ret
+
     .globl user_sys_waitpid
 user_sys_waitpid:
     pushl %ebx
