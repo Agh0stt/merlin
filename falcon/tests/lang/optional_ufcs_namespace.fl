@@ -1,0 +1,54 @@
+# EXPECT: NULL|Meku|World|Custom|localhost|7|99|6|8|5|3|8|10|12|14|UFCS|again
+import "std"
+import lang.math as m
+using namespace lang.math
+using namespace util
+using namespace util as shortutil
+
+struct SemicolonLayout { first: int; second: str; }
+enum SemicolonMode { ready; busy; }
+
+namespace util {
+    func twice(value: int) -> int {
+        return value * 2
+    }
+}
+
+func greet(name: str?) -> void {
+    if (name == null) { print("NULL") } else { print(name) }
+}
+
+func label(name: str = "World") -> void {
+    print(name)
+}
+
+func endpoint(host: str? = "localhost") -> void {
+    print(host)
+}
+
+func early_return() -> void {
+    return;
+}
+
+func main() -> void {
+    greet()
+    greet("Meku")
+    label()
+    label("Custom")
+    endpoint()
+    early_return()
+    print(m.add(2))
+    print(m.main())
+    print(lang.math.add(2, 4))
+    print(add(3))
+    print(2:add(3))
+    sum: int = 0;
+    for (i: int = 0; i < 3; i += 1) { sum += i; }
+    print(sum)
+    print(util.twice(4))
+    print(util::twice(5))
+    print(twice(6))
+    print(shortutil.twice(7))
+    "UFCS":print
+    "again":print()
+}

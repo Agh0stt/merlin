@@ -1,0 +1,6 @@
+# ERROR: case type str does not match switch type int
+func main() -> void {
+    switch (1) {
+        case "one":
+    }
+}

@@ -1,0 +1,6 @@
+# ERROR: function 'greet' expects 0..1 args, got 2
+func greet(name: str = "World") -> void {
+}
+func main() -> void {
+    greet("one", "two")
+}

@@ -1,0 +1,6 @@
+# ERROR: implicit enum value exceeds a 32-bit int
+enum Overflow {
+    max = 2147483647,
+    too_far
+}
+func main() -> void {}

@@ -1,0 +1,10 @@
+package lang
+module math
+
+func add(a: int, b: int = 5) -> int {
+    return a + b
+}
+
+func main() -> int {
+    return 99
+}

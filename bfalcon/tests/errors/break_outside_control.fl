@@ -1,0 +1,4 @@
+# ERROR: break outside loop or switch
+func main() -> void {
+    break
+}

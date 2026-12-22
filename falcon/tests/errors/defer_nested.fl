@@ -1,0 +1,7 @@
+# ERROR: defer is only allowed directly in a function body
+func cleanup() -> void {}
+func main() -> void {
+    if (true) {
+        defer cleanup()
+    }
+}

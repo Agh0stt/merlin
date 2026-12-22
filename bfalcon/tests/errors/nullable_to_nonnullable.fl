@@ -1,0 +1,7 @@
+# ERROR: arg 1 of 'need': expected str, got str
+func need(s: str) -> void {
+}
+func main() -> void {
+    value: str? = null
+    need(value)
+}

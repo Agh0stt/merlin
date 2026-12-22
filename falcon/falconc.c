@@ -1,5 +1,9 @@
 /*
- * falconc — Falcon language compiler  (v4)
+ * falconc — Falcon language compiler  (v6)
+ *
+ * New in v6:
+ *   switch/case/default, explicit fallthrough, break from switches
+ *   32-bit enums, defer, sizeof, and assert
  *
  * New in v4:
  *   -arch x86-32-linux  — original 32-bit target (default, unchanged)
@@ -46,6 +50,41 @@
 #include <string.h>
 #include <stdarg.h>
 #include <ctype.h>
+#include <limits.h>
+
+static char *xstrdup(const char *s);
+
+typedef struct{char *name;long long value;}EnumMember;
+typedef struct{char *name;EnumMember *members;int n,cap;}EnumInfo;
+static EnumInfo enum_infos[256];
+static int nenum_infos=0;
+static char *known_struct_names[512];
+static int nknown_struct_names=0;
+
+static EnumInfo *find_enum(const char *name){
+    for(int i=0;i<nenum_infos;i++)
+        if(strcmp(enum_infos[i].name,name)==0)return &enum_infos[i];
+    return NULL;
+}
+static long long enum_value(EnumInfo *e,const char *member,int *found){
+    if(found)*found=0;
+    if(!e)return 0;
+    for(int i=0;i<e->n;i++)if(strcmp(e->members[i].name,member)==0){
+        if(found)*found=1;
+        return e->members[i].value;
+    }
+    return 0;
+}
+static void remember_struct_name(const char *name){
+    for(int i=0;i<nknown_struct_names;i++)
+        if(strcmp(known_struct_names[i],name)==0)return;
+    if(nknown_struct_names<512)known_struct_names[nknown_struct_names++]=xstrdup(name);
+}
+static int is_known_struct_name(const char *name){
+    for(int i=0;i<nknown_struct_names;i++)
+        if(strcmp(known_struct_names[i],name)==0)return 1;
+    return 0;
+}
 
 /* ═══════════════════════════════════════════════════════════════════════
    UTILS
@@ -132,6 +171,8 @@ typedef enum{
     TT_FUNC,TT_RETURN,
     TT_IF,TT_ELIF,TT_ELSE,
     TT_WHILE,TT_FOR,
+    TT_SWITCH,TT_CASE,TT_DEFAULT,TT_FALLTHROUGH,
+    TT_ENUM,TT_DEFER,TT_SIZEOF,TT_ASSERT,
     TT_AND,TT_OR,TT_NOT,
     TT_TRUE,TT_FALSE,
     TT_BREAK,TT_CONTINUE,
@@ -139,7 +180,7 @@ typedef enum{
     TT_LBRACE,TT_RBRACE,
     TT_LPAREN,TT_RPAREN,
     TT_LBRACKET,TT_RBRACKET,
-    TT_COLON,TT_COMMA,TT_ARROW,TT_DOT,
+    TT_COLON,TT_SCOPE,TT_QUESTION,TT_COMMA,TT_ARROW,TT_DOT,
     TT_ASSIGN,
     TT_PLUS_ASSIGN,TT_MINUS_ASSIGN,TT_STAR_ASSIGN,TT_SLASH_ASSIGN,TT_MOD_ASSIGN,
     TT_SHL_ASSIGN,TT_SHR_ASSIGN,
@@ -148,8 +189,9 @@ typedef enum{
     TT_PLUS,TT_MINUS,TT_STAR,TT_SLASH,TT_MOD,
     TT_AMPERSAND,TT_PIPE,TT_CARET,TT_TILDE,
     TT_SHL,TT_SHR,
-    TT_IDENT,TT_NEWLINE,TT_EOF,
-    TT_STATIC,TT_EXTERN,TT_ANY,TT_AUTO,TT_GENERIC
+    TT_IDENT,TT_NEWLINE,TT_SEMICOLON,TT_EOF,
+    TT_STATIC,TT_EXTERN,TT_ANY,TT_AUTO,TT_GENERIC,TT_NULL,
+    TT_NAMESPACE,TT_USING,TT_PACKAGE,TT_MODULE,TT_AS
 }TT;
 
 typedef struct{TT type;char *val;int line;const char *file;}Token;
@@ -159,6 +201,77 @@ static Token  gtoks[MAX_TOKS];
 static int    gntoks=0;
 static int    gpos=0;
 
+typedef struct{const char *file;char *package_name,*module_name,*inferred_name;}UnitInfo;
+static UnitInfo units[512];static int nunits=0;
+typedef struct{const char *file,*target_file;char *alias,*prefix;}ImportAlias;
+static ImportAlias import_aliases[512];static int nimport_aliases=0;
+typedef struct{const char *file;char *prefix;}UsingNamespace;
+static UsingNamespace using_namespaces[512];static int nusing_namespaces=0;
+static char *active_namespace=NULL;
+static int parsing_switch_case_value=0;
+
+static UnitInfo *unit_for_file(const char *file,int create){
+    for(int i=0;i<nunits;i++)if(strcmp(units[i].file,file)==0)return &units[i];
+    if(!create||nunits>=512)return NULL;
+    UnitInfo *u=&units[nunits++];memset(u,0,sizeof *u);u->file=file;return u;
+}
+static char *join_qualified(const char *a,const char *b){
+    if(!a||!*a)return xstrdup(b?b:"");
+    if(!b||!*b)return xstrdup(a);
+    size_t z=strlen(a)+strlen(b)+3;char *r=malloc(z);
+    snprintf(r,z,"%s::%s",a,b);return r;
+}
+static char *unit_prefix(const char *file){
+    UnitInfo *u=unit_for_file(file,0);if(!u)return xstrdup("");
+    const char *p=(u->package_name&&*u->package_name)?u->package_name:NULL;
+    const char *m=(u->module_name&&*u->module_name)?u->module_name:NULL;
+    const char *inferred=u->inferred_name;
+    if(p&&!m&&inferred){
+        size_t z=strlen(p);
+        if(strncmp(inferred,p,z)==0&&inferred[z]==':'&&inferred[z+1]==':')m=inferred+z+2;
+    }else if(m&&!p&&inferred){
+        size_t z=strlen(m),n=strlen(inferred);
+        if(n>z+2&&inferred[n-z-1]==':'&&inferred[n-z-2]==':'&&strcmp(inferred+n-z,m)==0)return xstrdup(inferred);
+    }
+    if(!p&&!m)return xstrdup(inferred?inferred:"");
+    return join_qualified(p,m);
+}
+static char *function_qualified_name(const char *file,const char *raw){
+    char *unit=unit_prefix(file);
+    if(strcmp(raw,"main")==0&&!*unit&&(!active_namespace||!*active_namespace)){
+        free(unit);return xstrdup("main");
+    }
+    char *scope=join_qualified(unit,active_namespace);char *out=join_qualified(scope,raw);
+    free(unit);free(scope);return out;
+}
+static char *asm_function_name(const char *name){
+    if(!strstr(name,"::"))return xstrdup(name);
+    size_t cap=strlen(name)*3+32;char *out=malloc(cap);size_t o=0;
+    memcpy(out,"__flq",5);o=5;
+    const char *p=name;
+    while(*p){
+        const char *sep=strstr(p,"::");size_t n=sep?(size_t)(sep-p):strlen(p);
+        int wrote=snprintf(out+o,cap-o,"_%zu_",n);if(wrote<0||(size_t)wrote>=cap-o){free(out);die("qualified function name is too long");}o+=(size_t)wrote;
+        if(n>=cap-o){free(out);die("qualified function name is too long");}
+        memcpy(out+o,p,n);o+=n;
+        if(!sep)break;
+        p=sep+2;
+    }
+    out[o]=0;return out;
+}
+
+static void remember_import_alias(const char *file,const char *alias,const char *prefix,
+                                  const char *target_file,int line){
+    for(int i=0;i<nimport_aliases;i++)
+        if(strcmp(import_aliases[i].file,file)==0&&strcmp(import_aliases[i].alias,alias)==0)
+            die("%s:%d: alias '%s' is already declared",file,line,alias);
+    if(nimport_aliases>=512)die("too many import or namespace aliases");
+    import_aliases[nimport_aliases].file=file;
+    import_aliases[nimport_aliases].target_file=target_file?xstrdup(target_file):NULL;
+    import_aliases[nimport_aliases].alias=xstrdup(alias);
+    import_aliases[nimport_aliases++].prefix=xstrdup(prefix?prefix:"");
+}
+
 typedef struct{const char *w;TT t;}KW;
 static const KW kws[]={
     {"void",TT_VOID},{"int",TT_INT},{"str",TT_STR},{"bool",TT_BOOL},{"long",TT_LONG},
@@ -166,10 +279,14 @@ static const KW kws[]={
     {"func",TT_FUNC},{"return",TT_RETURN},
     {"if",TT_IF},{"elif",TT_ELIF},{"else",TT_ELSE},
     {"while",TT_WHILE},{"for",TT_FOR},
+    {"switch",TT_SWITCH},{"case",TT_CASE},{"default",TT_DEFAULT},{"fallthrough",TT_FALLTHROUGH},
+    {"enum",TT_ENUM},{"defer",TT_DEFER},{"sizeof",TT_SIZEOF},{"assert",TT_ASSERT},
     {"and",TT_AND},{"or",TT_OR},{"not",TT_NOT},
     {"true",TT_TRUE},{"false",TT_FALSE},
     {"break",TT_BREAK},{"continue",TT_CONTINUE},
     {"struct",TT_STRUCT},{"import",TT_IMPORT},{"typedef",TT_TYPEDEF},
+    {"null",TT_NULL},{"namespace",TT_NAMESPACE},{"using",TT_USING},
+    {"package",TT_PACKAGE},{"module",TT_MODULE},{"as",TT_AS},
     {"static",TT_STATIC},{"extern",TT_EXTERN},{"generic",TT_GENERIC},{"any",TT_ANY},{"auto",TT_AUTO},
     {NULL,0}
 };
@@ -322,7 +439,12 @@ static void tokenize(const char *src,const char *filename){
             case ')':emit_tok(TT_RPAREN,")",line,file);break;
             case '[':emit_tok(TT_LBRACKET,"[",line,file);break;
             case ']':emit_tok(TT_RBRACKET,"]",line,file);break;
-            case ':':emit_tok(TT_COLON,":",line,file);break;
+            case ':':
+                if(i+1<n&&src[i+1]==':'){emit_tok(TT_SCOPE,"::",line,file);i++;}
+                else emit_tok(TT_COLON,":",line,file);
+                break;
+            case ';':emit_tok(TT_SEMICOLON,";",line,file);break;
+            case '?':emit_tok(TT_QUESTION,"?",line,file);break;
             case ',':emit_tok(TT_COMMA,",",line,file);break;
             case '.':emit_tok(TT_DOT,".",line,file);break;
             case '=':emit_tok(TT_ASSIGN,"=",line,file);break;
@@ -369,17 +491,43 @@ static void tokenize_file(const char *path){
 
 static void expand_imports(int start,const char *from_file){
     for(int i=start;i<gntoks-1;i++){
-        if(gtoks[i].type==TT_IMPORT&&gtoks[i+1].type==TT_STR_LIT){
-            const char *name=gtoks[i+1].val;
-            char *resolved=resolve_import(name,from_file);
+        if(gtoks[i].type==TT_IMPORT){
+            int end=i+1;char *name=NULL,*requested_prefix=NULL,*alias=NULL;
+            if(gtoks[end].type==TT_STR_LIT){name=xstrdup(gtoks[end++].val);}
+            else if(gtoks[end].type==TT_IDENT){
+                char *path=xstrdup(gtoks[end++].val);
+                while(gtoks[end].type==TT_DOT||gtoks[end].type==TT_SCOPE){
+                    end++;if(gtoks[end].type!=TT_IDENT)
+                        die("%s:%d: expected module path segment after separator",gtoks[end-1].file,gtoks[end-1].line);
+                    char *next=join_qualified(path,gtoks[end++].val);free(path);path=next;
+                }
+                requested_prefix=xstrdup(path);name=xstrdup(path);
+                for(char *p=name;*p;p++)if(p[0]==':'&&p[1]==':'){*p='/';memmove(p+1,p+2,strlen(p+2)+1);}
+                free(path);
+                if(gtoks[end].type==TT_AS){
+                    end++;
+                    if(gtoks[end].type!=TT_IDENT)
+                        die("%s:%d: expected import alias after 'as'",gtoks[end-1].file,gtoks[end-1].line);
+                    alias=xstrdup(gtoks[end++].val);
+                }
+                if(gtoks[end].type!=TT_NEWLINE&&gtoks[end].type!=TT_SEMICOLON&&gtoks[end].type!=TT_EOF&&gtoks[end].type!=TT_RBRACE)
+                    die("%s:%d: unexpected token '%s' after import",gtoks[end].file,gtoks[end].line,gtoks[end].val);
+            }else continue;
+            char *resolved=resolve_import(name,gtoks[i].file?gtoks[i].file:from_file);
             if(!resolved){
                 /* No real std.fl was found: use Falcon's virtual std runtime. */
-                if(strcmp(name,"std")==0){has_std=1;continue;}
+                if(strcmp(name,"std")==0){has_std=1;free(name);continue;}
                 die("%s:%d: cannot find import '%s'",gtoks[i].file,gtoks[i].line,name);
             }
+            if(alias)remember_import_alias(gtoks[i].file,alias,requested_prefix,resolved,gtoks[i].line);
+            if(requested_prefix){
+                UnitInfo *u=unit_for_file(resolved,1);
+                if(!u)die("too many source modules (limit %d)",512);
+                if(!u->inferred_name)u->inferred_name=xstrdup(requested_prefix);
+            }
             if(already_imported(resolved)){
-                memmove(&gtoks[i],&gtoks[i+2],(gntoks-(i+2))*sizeof(Token));
-                gntoks-=2;free(resolved);i--;continue;
+                memmove(&gtoks[i],&gtoks[end],(gntoks-end)*sizeof(Token));
+                gntoks-=end-i;free(resolved);free(name);i--;continue;
             }
             /*
              * A real file named std.fl is just a normal source import.
@@ -389,19 +537,20 @@ static void expand_imports(int start,const char *from_file){
             int splice_start=gntoks;
             tokenize_file(resolved);
             int splice_count=gntoks-splice_start;
-            free(resolved);
+            free(resolved);free(name);
             if(splice_count>0){
                 Token *tmp=malloc(splice_count*sizeof(Token));
                 memcpy(tmp,&gtoks[splice_start],splice_count*sizeof(Token));
-                int tail=splice_start-(i+2);
-                memmove(&gtoks[i+splice_count],&gtoks[i+2],tail*sizeof(Token));
+                int tail=splice_start-end;
+                memmove(&gtoks[i+splice_count],&gtoks[end],tail*sizeof(Token));
                 memcpy(&gtoks[i],tmp,splice_count*sizeof(Token));
                 free(tmp);
                 gntoks=i+splice_count+tail;
             }else{
-                memmove(&gtoks[i],&gtoks[i+2],(gntoks-(i+2))*sizeof(Token));
-                gntoks-=2;i--;
+                memmove(&gtoks[i],&gtoks[end],(gntoks-end)*sizeof(Token));
+                gntoks-=end-i;i--;
             }
+            free(requested_prefix);
         }
     }
 }
@@ -414,6 +563,7 @@ static Token *peek(void)    {return &gtoks[gpos];}
 static Token *advance(void) {Token *t=&gtoks[gpos];if(gpos<gntoks-1)gpos++;return t;}
 static int    check(TT t)   {return peek()->type==t;}
 static void   skip_nl(void) {while(check(TT_NEWLINE))advance();}
+static void   skip_sep(void){while(check(TT_NEWLINE)||check(TT_SEMICOLON))advance();}
 
 static Token *expect(TT t,const char *what){
     skip_nl();
@@ -426,9 +576,9 @@ static int match(TT t){skip_nl();if(check(t)){advance();return 1;}return 0;}
    TYPE SYSTEM
    ═══════════════════════════════════════════════════════════════════════ */
 
-typedef enum{TY_VOID,TY_INT,TY_LONG,TY_FLOAT,TY_DOUBLE,TY_STR,TY_BOOL,TY_ARRAY,TY_STRUCT,TY_PTR,TY_AUTO,TY_ANY}TypeKind;
+typedef enum{TY_VOID,TY_INT,TY_LONG,TY_FLOAT,TY_DOUBLE,TY_STR,TY_BOOL,TY_ARRAY,TY_STRUCT,TY_ENUM,TY_PTR,TY_AUTO,TY_ANY,TY_NULL}TypeKind;
 typedef struct TypeRef TypeRef;
-struct TypeRef{TypeKind kind;char *name;TypeRef *elem;};
+struct TypeRef{TypeKind kind;char *name;TypeRef *elem;int optional;};
 
 static TypeRef *mktype(TypeKind k,const char *name,TypeRef *elem){
     TypeRef *t=calloc(1,sizeof*t);t->kind=k;
@@ -447,9 +597,11 @@ static const char *type_name(TypeRef *t){
         case TY_BOOL:  return "bool";
         case TY_ARRAY: return "array";
         case TY_STRUCT:return t->name?t->name:"struct";
+        case TY_ENUM: return t->name?t->name:"enum";
         case TY_PTR:   return "ptr";
         case TY_AUTO:  return "auto";
         case TY_ANY:   return "generic";
+        case TY_NULL:  return "null";
     }
     return "unknown";
 }
@@ -457,8 +609,11 @@ static const char *type_name(TypeRef *t){
 /* two types are compatible for assignment / comparison */
 static int types_compat(TypeRef *a,TypeRef *b){
     if(!a||!b)return 1;
+    if(a->kind==TY_NULL&&b->kind==TY_NULL)return 1;
+    if(a->kind==TY_NULL)return b->optional;
+    if(b->kind==TY_NULL)return a->optional;
     if(a->kind==b->kind){
-        if(a->kind==TY_STRUCT)
+        if(a->kind==TY_STRUCT||a->kind==TY_ENUM)
             return a->name&&b->name&&strcmp(a->name,b->name)==0;
         return 1;
     }
@@ -469,6 +624,7 @@ static int types_compat(TypeRef *a,TypeRef *b){
     if((a->kind==TY_FLOAT||a->kind==TY_DOUBLE)&&(b->kind==TY_INT||b->kind==TY_LONG))return 1;
     /* bool <-> int allowed */
     if((a->kind==TY_INT||a->kind==TY_BOOL)&&(b->kind==TY_INT||b->kind==TY_BOOL))return 1;
+    if((a->kind==TY_ENUM&&b->kind==TY_INT)||(a->kind==TY_INT&&b->kind==TY_ENUM))return 1;
     /* struct vars are heap pointers: allow int/long/ptr on rhs (e.g. _flr_alloc
        return, which is TY_LONG on x86-64 so it isn't truncated — see
        builtin_rettype) */
@@ -481,8 +637,21 @@ static int types_compat(TypeRef *a,TypeRef *b){
     return 0;
 }
 
+/* Assignment is directional: a nullable value cannot silently flow into a
+   non-null destination. The older types_compat() remains symmetric for
+   numeric operators and preserves its established widening rules. */
+static int type_assignable(TypeRef *dst,TypeRef *src){
+    if(!dst||!src)return 1;
+    if(src->kind==TY_NULL)return dst->optional;
+    if(src->optional&&!dst->optional)return 0;
+    return types_compat(dst,src);
+}
+
 static int type_is_numeric(TypeRef *t){
     return t&&(t->kind==TY_INT||t->kind==TY_LONG||t->kind==TY_BOOL||t->kind==TY_FLOAT||t->kind==TY_DOUBLE);
+}
+static int type_is_switchable(TypeRef *t){
+    return t&&(t->kind==TY_INT||t->kind==TY_BOOL||t->kind==TY_ENUM);
 }
 
 /* ═══════════════════════════════════════════════════════════════════════
@@ -490,11 +659,11 @@ static int type_is_numeric(TypeRef *t){
    ═══════════════════════════════════════════════════════════════════════ */
 
 typedef enum{
-    N_PROGRAM,N_FUNC,N_STRUCT,N_IMPORT,
+    N_PROGRAM,N_FUNC,N_STRUCT,N_ENUM,N_IMPORT,
     N_VARDECL,N_LETDECL,N_CONSTDECL,N_ASSIGN,N_RETURN,
-    N_IF,N_ELIF,N_WHILE,N_FOR,N_BREAK,N_CONTINUE,N_EXPRSTMT,
-    N_INTLIT,N_LONGLIT,N_FLOATLIT,N_DOUBLELIT,N_STRLIT,N_BOOLLIT,N_IDENT,N_BINOP,N_UNOP,
-    N_CALL,N_INDEX,N_FIELD,N_ARRAYLIT
+    N_IF,N_ELIF,N_WHILE,N_FOR,N_SWITCH,N_BREAK,N_CONTINUE,N_FALLTHROUGH,N_DEFER,N_ASSERT,N_EXPRSTMT,
+    N_INTLIT,N_LONGLIT,N_FLOATLIT,N_DOUBLELIT,N_STRLIT,N_BOOLLIT,N_NULLLIT,N_IDENT,N_BINOP,N_UNOP,
+    N_CALL,N_INDEX,N_FIELD,N_ARRAYLIT,N_SIZEOF
 }NK;
 
 typedef struct Node Node;
@@ -503,7 +672,7 @@ static void nl_push(NList *l,Node *n){
     if(l->n>=l->cap){l->cap=l->cap?l->cap*2:8;l->d=realloc(l->d,l->cap*sizeof*l->d);}
     l->d[l->n++]=n;
 }
-typedef struct{char *name;TypeRef *type;}Param;
+typedef struct{char *name;TypeRef *type;Node *default_value;int has_default;}Param;
 typedef struct{Param *d;int n,cap;}PList;
 static void pl_push(PList *l,Param p){
     if(l->n>=l->cap){l->cap=l->cap?l->cap*2:4;l->d=realloc(l->d,l->cap*sizeof*l->d);}
@@ -521,6 +690,12 @@ static void el_push(ElifList *l,ElifClause e){
     if(l->n>=l->cap){l->cap=l->cap?l->cap*2:4;l->d=realloc(l->d,l->cap*sizeof*l->d);}
     l->d[l->n++]=e;
 }
+typedef struct{Node *value;NList body;int is_default;long long value_const;int entry_label,body_label;}SwitchCase;
+typedef struct{SwitchCase *d;int n,cap;}SwitchList;
+static void sw_push(SwitchList *l,SwitchCase c){
+    if(l->n>=l->cap){l->cap=l->cap?l->cap*2:4;l->d=realloc(l->d,l->cap*sizeof*l->d);}
+    l->d[l->n++]=c;
+}
 
 struct Node{
     NK kind;int line;const char *file;
@@ -535,16 +710,21 @@ struct Node{
     char *fname;PList params;TypeRef *rettype;NList body;
     char *structname;FList fields;
     ElifList elifs;NList else_body;
+    SwitchList cases;
     Node *for_init,*for_post;
     char *callee;NList args;
     NList elems;
     char *import_path;char *name;
+    char *namespace_prefix;
     int tc_done;    /* N_FUNC already type-checked (instances whose return type is inferred) */
     int is_generic; /* N_FUNC with `generic` parameters: a template, instantiated per call-site argument types */
+    int defer_id,defer_flag_off;
 };
 
 static Node *mknode(NK k,int line){
-    Node *n=calloc(1,sizeof*n);n->kind=k;n->line=line;n->file=peek()->file;return n;
+    Node *n=calloc(1,sizeof*n);n->kind=k;n->line=line;n->file=peek()->file;
+    if(active_namespace)n->namespace_prefix=xstrdup(active_namespace);
+    return n;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════
@@ -553,45 +733,55 @@ static Node *mknode(NK k,int line){
 
 static Node *parse_expr(void);
 static NList parse_block(void);
+static Node *parse_sizeof(void);
 /* forward declarations for typedef registry (defined after struct registry) */
 static void register_typedef(const char *alias,TypeRef *t);
 static TypeRef *resolve_typedef(const char *name);
 
 static TypeRef *parse_type(void){
-    skip_nl();Token *t=peek();
-    if(t->type==TT_STAR){advance();return mktype(TY_PTR,NULL,parse_type());}
+    skip_nl();Token *t=peek();TypeRef *result=NULL;
+    if(t->type==TT_STAR){advance();result=mktype(TY_PTR,NULL,parse_type());goto optional_suffix;}
     if(t->type==TT_LBRACKET){
         advance();TypeRef *elem=parse_type();expect(TT_RBRACKET,"]");
-        return mktype(TY_ARRAY,NULL,elem);
+        result=mktype(TY_ARRAY,NULL,elem);goto optional_suffix;
     }
     advance();
     switch(t->type){
-        case TT_INT:  return mktype(TY_INT,NULL,NULL);
-        case TT_LONG:  return mktype(TY_LONG,NULL,NULL);
-        case TT_FLOAT: return mktype(TY_FLOAT,NULL,NULL);
-        case TT_DOUBLE:return mktype(TY_DOUBLE,NULL,NULL);
-        case TT_STR:   return mktype(TY_STR,NULL,NULL);
-        case TT_BOOL: return mktype(TY_BOOL,NULL,NULL);
-        case TT_VOID: return mktype(TY_VOID,NULL,NULL);
-        case TT_AUTO: return mktype(TY_AUTO,NULL,NULL);
+        case TT_INT:  result=mktype(TY_INT,NULL,NULL);break;
+        case TT_LONG:  result=mktype(TY_LONG,NULL,NULL);break;
+        case TT_FLOAT: result=mktype(TY_FLOAT,NULL,NULL);break;
+        case TT_DOUBLE:result=mktype(TY_DOUBLE,NULL,NULL);break;
+        case TT_STR:   result=mktype(TY_STR,NULL,NULL);break;
+        case TT_BOOL: result=mktype(TY_BOOL,NULL,NULL);break;
+        case TT_VOID: result=mktype(TY_VOID,NULL,NULL);break;
+        case TT_AUTO: result=mktype(TY_AUTO,NULL,NULL);break;
         case TT_ANY:
-        case TT_GENERIC: return mktype(TY_ANY,NULL,NULL);   /* `generic` is the old spelling of `generic` */
+        case TT_GENERIC: result=mktype(TY_ANY,NULL,NULL);break;   /* `generic` is the old spelling of `generic` */
         case TT_IDENT:{
             /* check typedef registry first, then fall back to struct name */
             TypeRef *aliased=resolve_typedef(t->val);
-            if(aliased)return aliased;
-            return mktype(TY_STRUCT,t->val,NULL);
+            if(aliased)result=aliased;
+            else if(find_enum(t->val))result=mktype(TY_ENUM,t->val,NULL);
+            else result=mktype(TY_STRUCT,t->val,NULL);
+            break;
         }
         default:die("%s:%d: expected type, got '%s'",t->file,t->line,t->val);
     }
-    return NULL;
+optional_suffix:
+    if(match(TT_QUESTION)){
+        if(result->kind==TY_VOID||result->kind==TY_AUTO||result->kind==TY_ANY)
+            die("%s:%d: type '%s' cannot be optional",t->file,t->line,type_name(result));
+        TypeRef *copy=malloc(sizeof *copy);*copy=*result;result=copy;result->optional=1;
+        if(match(TT_QUESTION))die("%s:%d: repeated '?' in optional type",peek()->file,peek()->line);
+    }
+    return result;
 }
 
 static int is_intrinsic(const char *name){
     static const char *ii[]={
         "__syscall","__inb","__outb","__cli","__sti","__hlt",
-        "__rdtsc","__peek","__poke","__peekb","__pokeb",
-        "__memset","__memcpy","__arch",NULL
+        "__rdtsc","__peek","__poke","__peekb","__pokeb","__peekd","__poked","__peekl","__pokel",
+        "__i2f","__f2i","__i2d","__d2i","__f2d","__d2f","__memset","__memcpy","__arch",NULL
     };
     for(int i=0;ii[i];i++)if(strcmp(name,ii[i])==0)return 1;
     return 0;
@@ -639,6 +829,7 @@ static Node *parse_primary(void){
     if(t->type==TT_TRUE||t->type==TT_FALSE){
         advance();Node *n=mknode(N_BOOLLIT,t->line);n->bval=(t->type==TT_TRUE);return n;
     }
+    if(t->type==TT_NULL){advance();return mknode(N_NULLLIT,t->line);}
     if(t->type==TT_LBRACKET){
         advance();Node *n=mknode(N_ARRAYLIT,t->line);
         skip_nl();
@@ -651,7 +842,7 @@ static Node *parse_primary(void){
     if(t->type==TT_LPAREN){
         advance();skip_nl();Node *n=parse_expr();skip_nl();expect(TT_RPAREN,")");return n;
     }
-    if(t->type==TT_IDENT){
+    if(t->type==TT_IDENT||t->type==TT_ASSERT){
         advance();skip_nl();
         if(check(TT_LPAREN)){
             advance();skip_nl();
@@ -668,6 +859,26 @@ static Node *parse_primary(void){
     return NULL;
 }
 
+static char *expr_qualname(Node *n){
+    if(!n)return NULL;
+    if(n->kind==N_IDENT)return xstrdup(n->name);
+    if(n->kind==N_FIELD){
+        char *left=expr_qualname(n->left);if(!left)return NULL;
+        size_t z=strlen(left)+strlen(n->sval)+3;char *r=malloc(z);
+        snprintf(r,z,"%s::%s",left,n->sval);free(left);return r;
+    }
+    return NULL;
+}
+
+static void parse_call_args(Node *call){
+    expect(TT_LPAREN,"(");skip_nl();
+    if(!check(TT_RPAREN)){
+        nl_push(&call->args,parse_expr());skip_nl();
+        while(match(TT_COMMA)){skip_nl();if(check(TT_RPAREN))break;nl_push(&call->args,parse_expr());skip_nl();}
+    }
+    expect(TT_RPAREN,")");
+}
+
 static Node *parse_postfix(void){
     Node *n=parse_primary();
     for(;;){
@@ -676,10 +887,28 @@ static Node *parse_postfix(void){
             int line=peek()->line;advance();skip_nl();
             Node *idx=mknode(N_INDEX,line);idx->left=n;idx->right=parse_expr();
             skip_nl();expect(TT_RBRACKET,"]");n=idx;
-        }else if(check(TT_DOT)){
+        }else if(check(TT_COLON)){
+            if(parsing_switch_case_value||gtoks[gpos+1].type!=TT_IDENT)break; /* switch/case label delimiter */
             int line=peek()->line;advance();skip_nl();
-            Token *f=expect(TT_IDENT,"field name");
-            Node *fe=mknode(N_FIELD,line);fe->left=n;fe->sval=xstrdup(f->val);n=fe;
+            Token *method=expect(TT_IDENT,"UFCS method name");
+            Node *call=mknode(N_CALL,line);call->callee=xstrdup(method->val);
+            nl_push(&call->args,n);
+            if(check(TT_LPAREN))parse_call_args(call);
+            n=call;
+        }else if(check(TT_DOT)||check(TT_SCOPE)){
+            int line=peek()->line;int is_scope=check(TT_SCOPE);advance();skip_nl();
+            Token *f=expect(TT_IDENT,"field or namespace member name");
+            char *base=expr_qualname(n);
+            int qualified_call=(base!=NULL&&check(TT_LPAREN));
+            if(qualified_call){
+                size_t z=strlen(base)+strlen(f->val)+3;char *q=malloc(z);
+                snprintf(q,z,"%s::%s",base,f->val);free(base);
+                Node *call=mknode(N_CALL,line);call->callee=q;parse_call_args(call);n=call;
+            }else{
+                if(is_scope)
+                    die("%s:%d: '::' namespace qualification must name a function call",f->file,f->line);
+                Node *fe=mknode(N_FIELD,line);fe->left=n;fe->sval=xstrdup(f->val);n=fe;
+            }
         }else break;
     }
     return n;
@@ -687,6 +916,7 @@ static Node *parse_postfix(void){
 
 static Node *parse_unary(void){
     skip_nl();
+    if(check(TT_SIZEOF))return parse_sizeof();
     if(check(TT_MINUS)||check(TT_NOT)||check(TT_TILDE)){
         Token *t=advance();Node *n=mknode(N_UNOP,t->line);
         n->op=xstrdup(t->val);n->left=parse_unary();return n;
@@ -723,6 +953,25 @@ static Node *parse_binop(int min_prec){
 static Node *parse_expr(void){return parse_binop(1);}
 static int is_lvalue(Node *n){return n->kind==N_IDENT||n->kind==N_INDEX||n->kind==N_FIELD;}
 
+static int token_starts_type(Token *t){
+    switch(t->type){
+        case TT_VOID:case TT_INT:case TT_STR:case TT_BOOL:case TT_LONG:
+        case TT_FLOAT:case TT_DOUBLE:case TT_STAR:case TT_LBRACKET:return 1;
+        case TT_IDENT:return resolve_typedef(t->val)!=NULL||find_enum(t->val)||is_known_struct_name(t->val);
+        default:return 0;
+    }
+}
+
+static Node *parse_sizeof(void){
+    Token *kw=expect(TT_SIZEOF,"sizeof");
+    expect(TT_LPAREN,"(");skip_nl();
+    Node *n=mknode(N_SIZEOF,kw->line);
+    if(token_starts_type(peek()))n->typeref=parse_type();
+    else n->left=parse_expr();
+    skip_nl();expect(TT_RPAREN,")");
+    return n;
+}
+
 static int is_compound_assign(TT t){
     return t==TT_ASSIGN||t==TT_PLUS_ASSIGN||t==TT_MINUS_ASSIGN||
            t==TT_STAR_ASSIGN||t==TT_SLASH_ASSIGN||t==TT_MOD_ASSIGN||
@@ -730,19 +979,47 @@ static int is_compound_assign(TT t){
            t==TT_AND_ASSIGN||t==TT_OR_ASSIGN||t==TT_XOR_ASSIGN;
 }
 
+static Node *parse_stmt(void);
+static Node *parse_switch(void){
+    Token *st=expect(TT_SWITCH,"switch");Node *n=mknode(N_SWITCH,st->line);
+    expect(TT_LPAREN,"(");skip_nl();n->cond=parse_expr();skip_nl();expect(TT_RPAREN,")");
+    skip_nl();expect(TT_LBRACE,"{");skip_nl();
+    while(!check(TT_RBRACE)&&!check(TT_EOF)){
+        SwitchCase c={0};
+        if(match(TT_CASE)){
+            parsing_switch_case_value=1;c.value=parse_expr();parsing_switch_case_value=0;
+        }
+        else if(match(TT_DEFAULT))c.is_default=1;
+        else die("%s:%d: expected case, default, or '}' in switch",peek()->file,peek()->line);
+        skip_nl();expect(TT_COLON,":");skip_nl();
+        for(;;){
+            skip_sep();
+            if(check(TT_CASE)||check(TT_DEFAULT)||check(TT_RBRACE)||check(TT_EOF))break;
+            nl_push(&c.body,parse_stmt());
+        }
+        sw_push(&n->cases,c);skip_nl();
+    }
+    expect(TT_RBRACE,"}");return n;
+}
+
 static Node *parse_stmt(void){
-    skip_nl();Token *t=peek();
+    skip_sep();Token *t=peek();
     if(t->type==TT_IMPORT){
         advance();Token *path=expect(TT_STR_LIT,"import path");
         Node *n=mknode(N_IMPORT,t->line);n->import_path=xstrdup(path->val);return n;
     }
     if(t->type==TT_RETURN){
         advance();Node *n=mknode(N_RETURN,t->line);skip_nl();
-        if(!check(TT_NEWLINE)&&!check(TT_RBRACE)&&!check(TT_EOF))n->left=parse_expr();
+        if(!check(TT_NEWLINE)&&!check(TT_SEMICOLON)&&!check(TT_RBRACE)&&!check(TT_EOF))n->left=parse_expr();
         return n;
     }
     if(t->type==TT_BREAK)   {advance();return mknode(N_BREAK,t->line);}
     if(t->type==TT_CONTINUE){advance();return mknode(N_CONTINUE,t->line);}
+    if(t->type==TT_FALLTHROUGH){advance();return mknode(N_FALLTHROUGH,t->line);}
+    if(t->type==TT_DEFER){
+        advance();Node *n=mknode(N_DEFER,t->line);skip_nl();n->left=parse_expr();return n;
+    }
+    if(t->type==TT_SWITCH)return parse_switch();
     if(t->type==TT_IF){
         advance();Node *n=mknode(N_IF,t->line);
         expect(TT_LPAREN,"(");skip_nl();n->cond=parse_expr();skip_nl();expect(TT_RPAREN,")");
@@ -768,8 +1045,8 @@ static Node *parse_stmt(void){
     if(t->type==TT_FOR){
         advance();Node *n=mknode(N_FOR,t->line);
         expect(TT_LPAREN,"(");skip_nl();
-        n->for_init=parse_stmt();skip_nl();expect(TT_COMMA,",");skip_nl();
-        n->cond=parse_expr();skip_nl();expect(TT_COMMA,",");skip_nl();
+        n->for_init=parse_stmt();skip_nl();if(!match(TT_SEMICOLON))expect(TT_COMMA,",");skip_nl();
+        n->cond=parse_expr();skip_nl();if(!match(TT_SEMICOLON))expect(TT_COMMA,",");skip_nl();
         n->for_post=parse_stmt();skip_nl();expect(TT_RPAREN,")");
         skip_nl();expect(TT_LBRACE,"{");n->body=parse_block();expect(TT_RBRACE,"}");return n;
     }
@@ -816,6 +1093,12 @@ static Node *parse_stmt(void){
         gpos=saved;
     }
     Node *expr=parse_expr();skip_nl();
+    /* `assert(condition)` is the language assertion form, while
+       `assert(condition, message)` remains a normal call to the std helper.
+       Keeping `assert` callable preserves std.fl and user-defined helpers. */
+    if(expr->kind==N_CALL&&strcmp(expr->callee,"assert")==0&&expr->args.n==1){
+        Node *n=mknode(N_ASSERT,expr->line);n->left=expr->args.d[0];return n;
+    }
     TT at=peek()->type;
     if(is_compound_assign(at)){
         if(!is_lvalue(expr))die("%s:%d: left side not assignable",peek()->file,peek()->line);
@@ -827,20 +1110,36 @@ static Node *parse_stmt(void){
 
 static NList parse_block(void){
     NList list={0};
-    for(;;){skip_nl();TT t=peek()->type;if(t==TT_RBRACE||t==TT_EOF)break;nl_push(&list,parse_stmt());}
+    for(;;){skip_sep();TT t=peek()->type;if(t==TT_RBRACE||t==TT_EOF)break;nl_push(&list,parse_stmt());}
     return list;
 }
 
 static Node *parse_func(int is_static,int is_extern){
     Token *ft=expect(TT_FUNC,"func");Node *n=mknode(N_FUNC,ft->line);
     n->is_static=is_static;n->is_extern=is_extern;
-    skip_nl();Token *nm=expect(TT_IDENT,"function name");n->fname=xstrdup(nm->val);
+    skip_nl();Token *nm=peek();
+    if(nm->type!=TT_IDENT&&nm->type!=TT_ASSERT)
+        die("%s:%d: expected function name, got '%s'",nm->file,nm->line,nm->val);
+    advance();n->fname=function_qualified_name(nm->file,nm->val);
     skip_nl();expect(TT_LPAREN,"(");skip_nl();
+    int saw_default=0;
     if(!check(TT_RPAREN)){
         do{
             skip_nl();if(check(TT_RPAREN))break;
             Token *pn=expect(TT_IDENT,"param name");skip_nl();expect(TT_COLON,":");skip_nl();
-            Param p;p.name=xstrdup(pn->val);p.type=parse_type();pl_push(&n->params,p);skip_nl();
+            Param p={0};p.name=xstrdup(pn->val);p.type=parse_type();
+            for(int pi=0;pi<n->params.n;pi++)
+                if(strcmp(n->params.d[pi].name,p.name)==0)
+                    die("%s:%d: parameter '%s' is already declared",pn->file,pn->line,p.name);
+            if(match(TT_ASSIGN)){
+                p.has_default=1;p.default_value=parse_expr();saw_default=1;
+            }else if(p.type->optional){
+                p.has_default=1;p.default_value=mknode(N_NULLLIT,pn->line);
+                p.default_value->file=pn->file;saw_default=1;
+            }else if(saw_default){
+                die("%s:%d: required parameter '%s' cannot follow a parameter with a default",pn->file,pn->line,p.name);
+            }
+            pl_push(&n->params,p);skip_nl();
         }while(match(TT_COMMA));
     }
     skip_nl();expect(TT_RPAREN,")");skip_nl();
@@ -858,15 +1157,69 @@ static Node *parse_func(int is_static,int is_extern){
 static Node *parse_struct(void){
     Token *st=expect(TT_STRUCT,"struct");Node *n=mknode(N_STRUCT,st->line);
     skip_nl();Token *nm=expect(TT_IDENT,"struct name");n->structname=xstrdup(nm->val);
-    skip_nl();expect(TT_LBRACE,"{");skip_nl();
+    remember_struct_name(n->structname);
+    skip_nl();expect(TT_LBRACE,"{");skip_sep();
     while(!check(TT_RBRACE)&&!check(TT_EOF)){
-        skip_nl();if(check(TT_RBRACE))break;
+        skip_sep();if(check(TT_RBRACE))break;
         Token *fn2=expect(TT_IDENT,"field name");skip_nl();expect(TT_COLON,":");skip_nl();
         TypeRef *ftype=parse_type();
         Field f;f.name=xstrdup(fn2->val);f.type=ftype;fl_push(&n->fields,f);
-        skip_nl();match(TT_COMMA);skip_nl();
+        skip_sep();if(!match(TT_COMMA))match(TT_SEMICOLON);skip_sep();
     }
     expect(TT_RBRACE,"}");return n;
+}
+
+static long long parse_enum_integer(void){
+    int negative=match(TT_MINUS);
+    Token *t=peek();
+    if(t->type!=TT_INT_LIT&&t->type!=TT_LONG_LIT)
+        die("%s:%d: enum value must be an integer literal",t->file,t->line);
+    advance();
+    long long magnitude=(t->val[0]=='0'&&(t->val[1]=='x'||t->val[1]=='X'))?
+        strtoll(t->val,NULL,16):strtoll(t->val,NULL,10);
+    long long limit=negative?(long long)INT_MAX+1:INT_MAX;
+    if(magnitude<0||magnitude>limit)
+        die("%s:%d: enum values must fit in a 32-bit int",t->file,t->line);
+    return negative?-magnitude:magnitude;
+}
+
+static Node *parse_enum(void){
+    Token *et=expect(TT_ENUM,"enum");skip_nl();
+    Token *nm=expect(TT_IDENT,"enum name");
+    if(find_enum(nm->val))die("%s:%d: enum '%s' already defined",nm->file,nm->line,nm->val);
+    Node *n=mknode(N_ENUM,et->line);n->name=xstrdup(nm->val);
+    skip_nl();expect(TT_LBRACE,"{");skip_sep();
+    long long next_value=0;
+    while(!check(TT_RBRACE)&&!check(TT_EOF)){
+        Token *member=expect(TT_IDENT,"enum member");
+        int has_explicit_value=match(TT_ASSIGN);
+        if(!has_explicit_value&&next_value>INT_MAX)
+            die("%s:%d: implicit enum value exceeds a 32-bit int",member->file,member->line);
+        long long value=has_explicit_value?parse_enum_integer():next_value;
+        Node *item=mknode(N_INTLIT,member->line);
+        item->name=xstrdup(member->val);item->ival=value;nl_push(&n->elems,item);
+        if(value==INT_MAX)next_value=(long long)INT_MAX+1;
+        else next_value=value+1;
+        skip_nl();
+        if(match(TT_SEMICOLON)){skip_sep();continue;}
+        if(match(TT_COMMA)){skip_sep();continue;}
+        break;
+    }
+    expect(TT_RBRACE,"}");
+    if(n->elems.n==0)die("%s:%d: enum '%s' must have at least one member",et->file,et->line,n->name);
+    if(nenum_infos>=256)die("too many enums");
+    EnumInfo *info=&enum_infos[nenum_infos++];
+    info->name=xstrdup(n->name);
+    for(int i=0;i<n->elems.n;i++){
+        Node *item=n->elems.d[i];
+        for(int j=0;j<info->n;j++)
+            if(strcmp(info->members[j].name,item->name)==0)
+                die("%s:%d: duplicate enum member '%s'",item->file,item->line,item->name);
+        if(info->n>=info->cap){info->cap=info->cap?info->cap*2:4;info->members=realloc(info->members,info->cap*sizeof*info->members);}
+        info->members[info->n].name=xstrdup(item->name);
+        info->members[info->n].value=item->ival;info->n++;
+    }
+    return n;
 }
 
 /* ── parse_typedef ──────────────────────────────────────────────────────
@@ -900,17 +1253,17 @@ static Node *parse_typedef(void){
             }
         }
 
-        expect(TT_LBRACE,"{");skip_nl();
+        expect(TT_LBRACE,"{");skip_sep();
 
         /* Parse field list */
         Node *sn=mknode(N_STRUCT,ln);
         while(!check(TT_RBRACE)&&!check(TT_EOF)){
-            skip_nl();if(check(TT_RBRACE))break;
+            skip_sep();if(check(TT_RBRACE))break;
             Token *fn2=expect(TT_IDENT,"field name");skip_nl();
             expect(TT_COLON,":");skip_nl();
             TypeRef *ftype=parse_type();
             Field f;f.name=xstrdup(fn2->val);f.type=ftype;fl_push(&sn->fields,f);
-            skip_nl();match(TT_COMMA);skip_nl();
+            skip_sep();if(!match(TT_COMMA))match(TT_SEMICOLON);skip_sep();
         }
         expect(TT_RBRACE,"}");skip_nl();
 
@@ -920,6 +1273,7 @@ static Node *parse_typedef(void){
 
         /* Name the struct with the alias; store tag in sval for typecheck */
         sn->structname=xstrdup(alias);
+        remember_struct_name(alias);
         if(tag) sn->sval=xstrdup(tag);
 
         /* Register the typedef alias -> TY_STRUCT(alias) at parse time
@@ -947,10 +1301,56 @@ static Node *parse_typedef(void){
     return dummy;
 }
 
+static char *parse_qualified_path(const char *what){
+    Token *first=expect(TT_IDENT,what);char *path=xstrdup(first->val);
+    while(check(TT_DOT)||check(TT_SCOPE)){
+        advance();Token *part=expect(TT_IDENT,what);char *next=join_qualified(path,part->val);free(path);path=next;
+    }
+    return path;
+}
+
+static void remember_using_namespace(const char *file,const char *prefix){
+    for(int i=0;i<nusing_namespaces;i++)
+        if(strcmp(using_namespaces[i].file,file)==0&&strcmp(using_namespaces[i].prefix,prefix)==0)return;
+    if(nusing_namespaces>=512)die("too many using namespace directives");
+    using_namespaces[nusing_namespaces].file=file;
+    using_namespaces[nusing_namespaces++].prefix=xstrdup(prefix);
+}
+
+static void parse_namespace_body(Node *prog,const char *scope){
+    char *saved=active_namespace;active_namespace=xstrdup(scope);
+    for(;;){
+        skip_sep();
+        if(match(TT_RBRACE)){free(active_namespace);active_namespace=saved;return;}
+        if(check(TT_EOF))die("%s:%d: unterminated namespace '%s'",peek()->file,peek()->line,scope);
+        if(match(TT_NAMESPACE)){
+            char *nested=parse_qualified_path("namespace name");skip_nl();expect(TT_LBRACE,"{");
+            char *full=join_qualified(active_namespace,nested);free(nested);
+            parse_namespace_body(prog,full);free(full);continue;
+        }
+        if(match(TT_USING)){
+            Token *kw=&gtoks[gpos-1];expect(TT_NAMESPACE,"namespace");
+            char *path=parse_qualified_path("namespace name");
+            if(match(TT_AS)){
+                Token *alias=expect(TT_IDENT,"namespace alias");
+                remember_import_alias(kw->file,alias->val,path,NULL,alias->line);
+            }else remember_using_namespace(kw->file,path);
+            free(path);skip_nl();continue;
+        }
+        int is_static=match(TT_STATIC),is_extern=0;
+        if(!is_static)is_extern=match(TT_EXTERN);
+        if(check(TT_FUNC)){nl_push(&prog->body,parse_func(is_static,is_extern));continue;}
+        if(is_static||is_extern)
+            die("%s:%d: namespace modifiers must precede a function",peek()->file,peek()->line);
+        die("%s:%d: namespace blocks currently accept functions and using namespace directives, got '%s'",
+            peek()->file,peek()->line,peek()->val);
+    }
+}
+
 static Node *parse_program(void){
     Node *prog=mknode(N_PROGRAM,1);
     for(;;){
-        skip_nl();TT t=peek()->type;if(t==TT_EOF)break;
+        skip_sep();TT t=peek()->type;if(t==TT_EOF)break;
         /* optional 'static' / 'extern' modifier ahead of func or a global var.
            At most one of the two may be given; order is fixed (modifier first). */
         int mod_static=0,mod_extern=0;
@@ -985,6 +1385,28 @@ static Node *parse_program(void){
         }
         else if(t==TT_STRUCT)   nl_push(&prog->body,parse_struct());
         else if(t==TT_TYPEDEF)  nl_push(&prog->body,parse_typedef());
+        else if(t==TT_ENUM)     nl_push(&prog->body,parse_enum());
+        else if(t==TT_NAMESPACE){
+            advance();char *scope=parse_qualified_path("namespace name");skip_nl();expect(TT_LBRACE,"{");
+            parse_namespace_body(prog,scope);free(scope);
+        }
+        else if(t==TT_USING){
+            Token *kw=advance();expect(TT_NAMESPACE,"namespace");
+            char *path=parse_qualified_path("namespace name");
+            if(match(TT_AS)){
+                Token *alias=expect(TT_IDENT,"namespace alias");
+                remember_import_alias(kw->file,alias->val,path,NULL,alias->line);
+            }else remember_using_namespace(kw->file,path);
+            free(path);
+        }
+        else if(t==TT_PACKAGE||t==TT_MODULE){
+            Token *kw=advance();char *path=parse_qualified_path(kw->type==TT_PACKAGE?"package name":"module name");
+            UnitInfo *u=unit_for_file(kw->file,1);
+            if(!u)die("too many source modules (limit %d)",512);
+            char **slot=kw->type==TT_PACKAGE?&u->package_name:&u->module_name;
+            if(*slot)die("%s:%d: duplicate %s declaration",kw->file,kw->line,kw->type==TT_PACKAGE?"package":"module");
+            *slot=xstrdup(path);free(path);
+        }
         else if(t==TT_IMPORT){
             advance();Token *path=expect(TT_STR_LIT,"import path");
             Node *im=mknode(N_IMPORT,path->line);im->import_path=xstrdup(path->val);
@@ -1023,6 +1445,45 @@ static int     nfsigs=0;
 
 static FuncSig *find_func(const char *name){
     for(int i=0;i<nfsigs;i++)if(strcmp(fsigs[i].name,name)==0)return &fsigs[i];
+    return NULL;
+}
+
+static FuncSig *resolve_call_func(Node *call){
+    FuncSig *sig=find_func(call->callee);if(sig)return sig;
+    /* Imports and `using namespace X as short_name` qualify their short
+       spelling before the regular namespace lookup. */
+    for(int i=0;i<nimport_aliases;i++){
+        ImportAlias *a=&import_aliases[i];size_t z=strlen(a->alias);
+        if(strcmp(a->file,call->file)==0&&strncmp(call->callee,a->alias,z)==0&&
+           call->callee[z]==':'&&call->callee[z+1]==':'){
+            char *prefix=a->target_file?unit_prefix(a->target_file):xstrdup(a->prefix);
+            if(!*prefix){free(prefix);prefix=xstrdup(a->prefix);}
+            char *suffix=call->callee+z+2;char *full=join_qualified(prefix,suffix);free(prefix);
+            sig=find_func(full);if(sig)call->callee=full;
+            else free(full);
+            if(sig)return sig;
+        }
+    }
+    if(strstr(call->callee,"::"))return NULL;
+    char *unit=unit_prefix(call->file);
+    char *scope=join_qualified(unit,call->namespace_prefix);
+    char *candidate=join_qualified(scope,call->callee);
+    sig=find_func(candidate);
+    if(sig)call->callee=candidate;else free(candidate);
+    free(unit);free(scope);
+    if(sig)return sig;
+    for(int i=0;i<nusing_namespaces;i++)if(strcmp(using_namespaces[i].file,call->file)==0){
+        candidate=join_qualified(using_namespaces[i].prefix,call->callee);
+        sig=find_func(candidate);
+        if(sig){call->callee=candidate;return sig;}
+        free(candidate);
+        char *up=unit_prefix(call->file);
+        if(*up){
+            char *p=join_qualified(up,using_namespaces[i].prefix);
+            candidate=join_qualified(p,call->callee);free(up);free(p);
+            sig=find_func(candidate);if(sig){call->callee=candidate;return sig;}free(candidate);
+        }else free(up);
+    }
     return NULL;
 }
 
@@ -1278,8 +1739,16 @@ static TypeRef *builtin_rettype(const char *name){
     if(strcmp(name,"__peek")==0||
        strcmp(name,"__peekb")==0||
        strcmp(name,"__inb")==0)              return mktype(TY_INT,NULL,NULL);
+    if(strcmp(name,"__peekd")==0)            return mktype(TY_DOUBLE,NULL,NULL);
+    if(strcmp(name,"__peekl")==0)            return mktype(TY_LONG,NULL,NULL);
+    if(strcmp(name,"__i2f")==0)              return mktype(TY_FLOAT,NULL,NULL);
+    if(strcmp(name,"__f2i")==0||strcmp(name,"__d2i")==0) return mktype(TY_INT,NULL,NULL);
+    if(strcmp(name,"__i2d")==0||strcmp(name,"__f2d")==0) return mktype(TY_DOUBLE,NULL,NULL);
+    if(strcmp(name,"__d2f")==0)              return mktype(TY_FLOAT,NULL,NULL);
     if(strcmp(name,"__poke")==0||
        strcmp(name,"__pokeb")==0||
+       strcmp(name,"__poked")==0||
+       strcmp(name,"__pokel")==0||
        strcmp(name,"__outb")==0||
        strcmp(name,"__cli")==0||
        strcmp(name,"__sti")==0||
@@ -1613,6 +2082,10 @@ static TypeRef *tc_expr(Node *n,TypeRef *ret){
     case N_DOUBLELIT:n->etype=mktype(TY_DOUBLE,NULL,NULL); break;
     case N_STRLIT:  n->etype=mktype(TY_STR,NULL,NULL); break;
     case N_BOOLLIT: n->etype=mktype(TY_BOOL,NULL,NULL);break;
+    case N_NULLLIT: n->etype=mktype(TY_NULL,NULL,NULL);break;
+    case N_SIZEOF:
+        if(n->left)tc_expr(n->left,ret);
+        n->etype=mktype(TY_INT,NULL,NULL);break;
     case N_IDENT:{
         TypeRef *vt=find_tvar(n->name);
         if(!vt)die("%s:%d: undefined variable '%s'",n->file,n->line,n->name);
@@ -1644,6 +2117,25 @@ static TypeRef *tc_expr(Node *n,TypeRef *ret){
         break;
     }
     case N_CALL:{
+        resolve_call_func(n);
+        /* Materialize trailing optional/default parameters in the call AST.
+           The ordinary ABI then remains unchanged and both backends evaluate
+           the same complete argument list. */
+        FuncSig *declsig=find_func(n->callee);
+        if(declsig){
+            int required=declsig->params.n;
+            while(required>0&&declsig->params.d[required-1].has_default)required--;
+            if(n->args.n<required||n->args.n>declsig->params.n)
+                die("%s:%d: function '%s' expects %d..%d args, got %d",
+                    n->file,n->line,n->callee,required,declsig->params.n,n->args.n);
+            while(n->args.n<declsig->params.n){
+                Param *p=&declsig->params.d[n->args.n];
+                if(!p->has_default||!p->default_value)
+                    die("%s:%d: internal error: missing default for parameter '%s'",
+                        n->file,n->line,p->name);
+                nl_push(&n->args,p->default_value);
+            }
+        }
         /* check each argument */
         for(int i=0;i<n->args.n;i++)tc_expr(n->args.d[i],ret);
         /* virtual std special: print takes any single value */
@@ -1710,7 +2202,7 @@ static TypeRef *tc_expr(Node *n,TypeRef *ret){
         if(brt){n->etype=brt;break;}
         /* user-defined functions */
         if(!find_func(n->callee))load_prelude(n->callee);   /* str_to_double, arg_get, ... on demand */
-        FuncSig *sig=find_func(n->callee);
+        FuncSig *sig=resolve_call_func(n);
         if(sig&&has_any_param(&sig->params)){
             if(n->args.n!=sig->params.n)
                 die("%s:%d: function '%s' expects %d args, got %d",
@@ -1730,7 +2222,7 @@ static TypeRef *tc_expr(Node *n,TypeRef *ret){
             for(int i=0;i<n->args.n;i++){
                 TypeRef *at=n->args.d[i]->etype;
                 TypeRef *pt=sig->params.d[i].type;
-                if(!types_compat(at,pt)&&!types_compat(pt,at))
+                if(!type_assignable(pt,at))
                     die("%s:%d: arg %d of '%s': expected %s, got %s",
                         n->file,n->line,i+1,n->callee,type_name(pt),type_name(at));
                 /* a str literal passed as an `int` parameter is allowed on purpose:
@@ -1767,6 +2259,14 @@ static TypeRef *tc_expr(Node *n,TypeRef *ret){
         break;
     }
     case N_FIELD:{
+        if(n->left->kind==N_IDENT&&!find_tvar(n->left->name)){
+            EnumInfo *ei=find_enum(n->left->name);int found=0;
+            long long value=enum_value(ei,n->sval,&found);
+            if(ei){
+                if(!found)die("%s:%d: enum '%s' has no member '%s'",n->file,n->line,ei->name,n->sval);
+                n->ival=value;n->etype=mktype(TY_ENUM,ei->name,NULL);break;
+            }
+        }
         TypeRef *st=tc_expr(n->left,ret);
         if(st->kind!=TY_STRUCT&&st->kind!=TY_INT&&st->kind!=TY_PTR){
             /* tolerate int/ptr (raw alloc returns int) */
@@ -1793,7 +2293,7 @@ static TypeRef *tc_expr(Node *n,TypeRef *ret){
         for(int i=0;i<n->elems.n;i++){
             TypeRef *et=tc_expr(n->elems.d[i],ret);
             if(!elem)elem=et;
-            else if(!types_compat(elem,et))
+            else if(!type_assignable(elem,et))
                 die("%s:%d: array literal has mixed types (%s vs %s)",
                     n->file,n->line,type_name(elem),type_name(et));
         }
@@ -1897,6 +2397,77 @@ static void fold_global_init(Node *init,TypeRef *vt,long long *iv,double *dv,con
 }
 
 static void tc_stmts(NList *stmts,TypeRef *ret_type,int in_loop);
+static int tc_switch_depth=0;
+static int tc_nested_depth=0;
+static int tc_fallthrough_allowed=0;
+
+static int case_constant_value(Node *n,long long *value){
+    if(!n)return 0;
+    if(n->kind==N_INTLIT||n->kind==N_LONGLIT){*value=n->ival;return 1;}
+    if(n->kind==N_BOOLLIT){*value=n->bval?1:0;return 1;}
+    if(n->kind==N_FIELD&&n->etype&&n->etype->kind==TY_ENUM){*value=n->ival;return 1;}
+    if(n->kind==N_UNOP&&(!strcmp(n->op,"-")||!strcmp(n->op,"+"))){
+        if(!case_constant_value(n->left,value))return 0;
+        if(!strcmp(n->op,"-")){
+            if(*value==LLONG_MIN)return 0;
+            *value=-*value;
+        }
+        return 1;
+    }
+    if(n->kind==N_UNOP&&(!strcmp(n->op,"~")||!strcmp(n->op,"not"))){
+        if(!case_constant_value(n->left,value))return 0;
+        if(!strcmp(n->op,"~"))*value=~*value;
+        else *value=!*value;
+        return 1;
+    }
+    if(n->kind==N_BINOP){
+        long long left=0,right=0,result=0;
+        if(!case_constant_value(n->left,&left))return 0;
+        /* Preserve short-circuit semantics, including for invalid RHS values. */
+        if(!strcmp(n->op,"and")||!strcmp(n->op,"&&")){
+            if(!left){*value=0;return 1;}
+            if(!case_constant_value(n->right,&right))return 0;
+            *value=right!=0;return 1;
+        }
+        if(!strcmp(n->op,"or")||!strcmp(n->op,"||")){
+            if(left){*value=1;return 1;}
+            if(!case_constant_value(n->right,&right))return 0;
+            *value=right!=0;return 1;
+        }
+        if(!case_constant_value(n->right,&right))return 0;
+        if(!strcmp(n->op,"+")){
+            if(__builtin_add_overflow(left,right,&result))return 0;
+        }else if(!strcmp(n->op,"-")){
+            if(__builtin_sub_overflow(left,right,&result))return 0;
+        }else if(!strcmp(n->op,"*")){
+            if(__builtin_mul_overflow(left,right,&result))return 0;
+        }else if(!strcmp(n->op,"/")){
+            if(right==0|| (left==LLONG_MIN&&right==-1))return 0;
+            result=left/right;
+        }else if(!strcmp(n->op,"%")){
+            if(right==0|| (left==LLONG_MIN&&right==-1))return 0;
+            result=left%right;
+        }else if(!strcmp(n->op,"<<")){
+            if(right<0||right>=64||left<0)return 0;
+            if(left>(LLONG_MAX>>right))return 0;
+            result=left<<right;
+        }else if(!strcmp(n->op,">>")){
+            if(right<0||right>=64)return 0;
+            result=left>>right;
+        }else if(!strcmp(n->op,"&"))result=left&right;
+        else if(!strcmp(n->op,"|"))result=left|right;
+        else if(!strcmp(n->op,"^"))result=left^right;
+        else if(!strcmp(n->op,"=="))result=left==right;
+        else if(!strcmp(n->op,"!="))result=left!=right;
+        else if(!strcmp(n->op,"<"))result=left<right;
+        else if(!strcmp(n->op,">"))result=left>right;
+        else if(!strcmp(n->op,"<="))result=left<=right;
+        else if(!strcmp(n->op,">="))result=left>=right;
+        else return 0;
+        *value=result;return 1;
+    }
+    return 0;
+}
 
 static void tc_stmt(Node *n,TypeRef *ret_type,int in_loop){
     if(!n)return;
@@ -1917,7 +2488,7 @@ static void tc_stmt(Node *n,TypeRef *ret_type,int in_loop){
             TypeRef *et=tc_expr(n->left,ret_type);
             if(!decl&&et&&et->kind==TY_VOID)
                 die("%s:%d: cannot infer the type of '%s' from a void expression",n->file,n->line,n->name);
-            if(decl&&!types_compat(decl,et))
+            if(decl&&!type_assignable(decl,et))
                 die("%s:%d: cannot assign %s to variable '%s' of type %s",
                     n->file,n->line,type_name(et),n->name,type_name(decl));
             check_strlit_dest(n->left,decl,"variable",n);
@@ -1963,7 +2534,7 @@ static void tc_stmt(Node *n,TypeRef *ret_type,int in_loop){
         TypeRef *et=tc_expr(n->left,ret_type);
         if(!decl&&et&&et->kind==TY_VOID)
             die("%s:%d: cannot infer the type of '%s' from a void expression",n->file,n->line,n->name);
-        if(decl&&!types_compat(decl,et))
+        if(decl&&!type_assignable(decl,et))
             die("%s:%d: cannot assign %s to const '%s' of type %s",
                 n->file,n->line,type_name(et),n->name,type_name(decl));
         check_strlit_dest(n->left,decl,"const",n);
@@ -1985,7 +2556,7 @@ static void tc_stmt(Node *n,TypeRef *ret_type,int in_loop){
             }
         }
         if(strcmp(n->op,"=")==0){
-            if(!types_compat(lhs,rhs))
+            if(!type_assignable(lhs,rhs))
                 die("%s:%d: cannot assign %s to %s",n->file,n->line,type_name(rhs),type_name(lhs));
             check_strlit_dest(n->right,lhs,"a variable",n);
             if(lhs->kind==TY_ARRAY&&lhs->elem&&n->right->kind==N_ARRAYLIT)
@@ -2014,7 +2585,7 @@ static void tc_stmt(Node *n,TypeRef *ret_type,int in_loop){
     case N_RETURN:{
         TypeRef *et=n->left?tc_expr(n->left,ret_type):mktype(TY_VOID,NULL,NULL);
         if(ret_type&&ret_type->kind==TY_AUTO)*ret_type=*et;   /* `-> auto`: the first return decides the type */
-        if(ret_type&&ret_type->kind!=TY_VOID&&!types_compat(ret_type,et))
+        if(ret_type&&ret_type->kind!=TY_VOID&&!type_assignable(ret_type,et))
             die("%s:%d: return type mismatch: function returns %s, got %s",
                 n->file,n->line,type_name(ret_type),type_name(et));
         if(ret_type&&ret_type->kind==TY_VOID&&n->left&&et->kind!=TY_VOID)
@@ -2024,10 +2595,64 @@ static void tc_stmt(Node *n,TypeRef *ret_type,int in_loop){
         break;
     }
     case N_EXPRSTMT:tc_expr(n->left,ret_type);break;
+    case N_ASSERT:{
+        TypeRef *ct=tc_expr(n->left,ret_type);
+        if(ct->kind!=TY_INT&&ct->kind!=TY_LONG&&ct->kind!=TY_BOOL&&ct->kind!=TY_ENUM&&
+           ct->kind!=TY_PTR&&ct->kind!=TY_STR)
+            die("%s:%d: assert condition must be an integer, enum, pointer, or string",n->file,n->line);
+        break;
+    }
+    case N_DEFER:
+        if(tc_nested_depth||in_loop||tc_switch_depth)
+            die("%s:%d: defer is only allowed directly in a function body",n->file,n->line);
+        if(n->left->kind!=N_CALL)
+            die("%s:%d: defer expects a function call",n->file,n->line);
+        tc_expr(n->left,ret_type);break;
+    case N_SWITCH:{
+        TypeRef *st=tc_expr(n->cond,ret_type);
+        if(!type_is_switchable(st))
+            die("%s:%d: switch requires an int, bool, or enum value",n->file,n->line);
+        int default_seen=0;
+        tc_switch_depth++;tc_nested_depth++;
+        for(int ci=0;ci<n->cases.n;ci++){
+            SwitchCase *c=&n->cases.d[ci];
+            if(c->is_default){
+                if(default_seen)die("%s:%d: duplicate default label",n->file,n->line);
+                default_seen=1;
+            }else{
+                TypeRef *ct=tc_expr(c->value,ret_type);
+                if(!type_is_switchable(ct)||!types_compat(st,ct))
+                    die("%s:%d: case type %s does not match switch type %s",c->value->file,c->value->line,type_name(ct),type_name(st));
+                if(!case_constant_value(c->value,&c->value_const))
+                    die("%s:%d: case label must be an integer or enum constant",c->value->file,c->value->line);
+                if(c->value_const<INT_MIN||c->value_const>INT_MAX)
+                    die("%s:%d: case values must fit in a 32-bit int",c->value->file,c->value->line);
+                for(int vi=0;vi<ci;vi++)
+                    if(!n->cases.d[vi].is_default&&n->cases.d[vi].value_const==c->value_const)
+                        die("%s:%d: duplicate case value %lld",c->value->file,c->value->line,c->value_const);
+            }
+            for(int si=0;si<c->body.n;si++){
+                Node *stmt=c->body.d[si];
+                if(stmt->kind==N_FALLTHROUGH){
+                    if(si!=c->body.n-1||ci==n->cases.n-1)
+                        die("%s:%d: fallthrough must be the last statement of a non-final switch case",stmt->file,stmt->line);
+                    tc_fallthrough_allowed=1;
+                    tc_stmt(stmt,ret_type,in_loop);
+                    tc_fallthrough_allowed=0;
+                }else tc_stmt(stmt,ret_type,in_loop);
+            }
+        }
+        tc_nested_depth--;tc_switch_depth--;break;
+    }
+    case N_FALLTHROUGH:
+        if(!tc_fallthrough_allowed)
+            die("%s:%d: fallthrough must end a switch case",n->file,n->line);
+        break;
     case N_IF:{
         TypeRef *ct=tc_expr(n->cond,ret_type);
         (void)ct;/* any type allowed in condition */
         n->cond=fp_to_bool(n->cond);
+        tc_nested_depth++;
         tc_stmts(&n->body,ret_type,in_loop);
         for(int i=0;i<n->elifs.n;i++){
             tc_expr(n->elifs.d[i].cond,ret_type);
@@ -2035,26 +2660,34 @@ static void tc_stmt(Node *n,TypeRef *ret_type,int in_loop){
             tc_stmts(&n->elifs.d[i].body,ret_type,in_loop);
         }
         tc_stmts(&n->else_body,ret_type,in_loop);
+        tc_nested_depth--;
         break;
     }
     case N_WHILE:{
         tc_expr(n->cond,ret_type);
         n->cond=fp_to_bool(n->cond);
+        tc_nested_depth++;
         tc_stmts(&n->body,ret_type,1);
+        tc_nested_depth--;
         break;
     }
     case N_FOR:{
         int sv=ntvars,sb=scope_base;scope_base=ntvars;   /* init var lives only in the loop */
+        tc_nested_depth++;
         tc_stmt(n->for_init,ret_type,0);
         tc_expr(n->cond,ret_type);
         n->cond=fp_to_bool(n->cond);
         tc_stmt(n->for_post,ret_type,0);
         tc_stmts(&n->body,ret_type,1);
         ntvars=sv;scope_base=sb;
+        tc_nested_depth--;
         break;
     }
-    case N_BREAK:case N_CONTINUE:
-        if(!in_loop)die("%s:%d: break/continue outside loop",n->file,n->line);
+    case N_BREAK:
+        if(!in_loop&&!tc_switch_depth)die("%s:%d: break outside loop or switch",n->file,n->line);
+        break;
+    case N_CONTINUE:
+        if(!in_loop)die("%s:%d: continue outside loop",n->file,n->line);
         break;
     default:break;
     }
@@ -2121,10 +2754,27 @@ static int block_returns(NList *b){
 /* strict structural type equality, used to check that redeclarations agree */
 static int decl_type_eq(TypeRef *a,TypeRef *b){
     if(!a||!b)return 1;
-    if(a->kind!=b->kind)return 0;
+    if(a->kind!=b->kind||a->optional!=b->optional)return 0;
     if(a->kind==TY_STRUCT)return !a->name||!b->name||!strcmp(a->name,b->name);
     if(a->kind==TY_ARRAY||a->kind==TY_PTR)return decl_type_eq(a->elem,b->elem);
     return 1;
+}
+
+static int default_expr_eq(Node *a,Node *b){
+    if(a==b)return 1;
+    if(!a||!b||a->kind!=b->kind)return 0;
+    switch(a->kind){
+        case N_NULLLIT:return 1;
+        case N_INTLIT:case N_LONGLIT:return a->ival==b->ival;
+        case N_FLOATLIT:case N_DOUBLELIT:return a->dval==b->dval;
+        case N_BOOLLIT:return a->bval==b->bval;
+        case N_STRLIT:return a->sval&&b->sval&&strcmp(a->sval,b->sval)==0;
+        case N_IDENT:return a->name&&b->name&&strcmp(a->name,b->name)==0;
+        case N_UNOP:return a->op&&b->op&&strcmp(a->op,b->op)==0&&default_expr_eq(a->left,b->left);
+        case N_BINOP:return a->op&&b->op&&strcmp(a->op,b->op)==0&&
+                           default_expr_eq(a->left,b->left)&&default_expr_eq(a->right,b->right);
+        default:return 0;
+    }
 }
 
 /* two top-level definitions with the same name: an `extern` declaration may
@@ -2143,6 +2793,12 @@ static void check_toplevel_dups(Node *prog){
         for(int j=0;j<i;j++){
             Node *m=prog->body.d[j];
             int mf=(m->kind==N_FUNC),mg=(m->kind==N_VARDECL&&m->is_const==2);
+            if(isf&&mf&&nm&&m->fname&&strcmp(nm,m->fname)!=0){
+                char *a=asm_function_name(nm),*b=asm_function_name(m->fname);
+                int collision=strcmp(a,b)==0;free(a);free(b);
+                if(collision)die("%s:%d: function symbol collision between '%s' and '%s'",
+                    n->file,n->line,nm,m->fname);
+            }
             if(!(isf?mf:mg))continue;
             const char *mn=mf?m->fname:m->name;
             if(!nm||!mn||strcmp(nm,mn))continue;
@@ -2151,7 +2807,10 @@ static void check_toplevel_dups(Node *prog){
                 int same=1;
                 if(isf){
                     same=decl_type_eq(n->rettype,m->rettype)&&n->params.n==m->params.n;
-                    for(int k=0;same&&k<n->params.n;k++)same=decl_type_eq(n->params.d[k].type,m->params.d[k].type);
+                    for(int k=0;same&&k<n->params.n;k++)
+                        same=decl_type_eq(n->params.d[k].type,m->params.d[k].type)&&
+                             n->params.d[k].has_default==m->params.d[k].has_default&&
+                             (!n->params.d[k].has_default||default_expr_eq(n->params.d[k].default_value,m->params.d[k].default_value));
                 } else same=decl_type_eq(n->typeref,m->typeref);
                 if(!same)
                     die("%s:%d: %s '%s' conflicts with its earlier declaration at %s:%d (different type)",
@@ -2276,7 +2935,7 @@ static void typecheck(Node *prog){
                 TypeRef *et=tc_expr(n->left,NULL);
                 if(!vt)vt=et;
                 else{
-                    if(!types_compat(vt,et))
+                    if(!type_assignable(vt,et))
                         die("%s:%d: cannot assign %s to global '%s' of type %s",
                             n->file,n->line,type_name(et),n->name,type_name(vt));
                     check_strlit_dest(n->left,vt,"global",n);
@@ -2306,6 +2965,25 @@ static void typecheck(Node *prog){
         }
     }
     global_tvars_end=ntvars;
+    /* Defaults are checked once, even when a function has no call sites.
+       Keeping defaults constant makes them safe to reuse at every call site. */
+    for(int i=0;i<prog->body.n;i++){
+        Node *f=prog->body.d[i];if(f->kind!=N_FUNC)continue;
+        for(int j=0;j<f->params.n;j++){
+            Param *p=&f->params.d[j];if(!p->has_default)continue;
+            Node *d=p->default_value;
+            int constant=(d&&d->kind==N_STRLIT)||
+                         (d&&d->kind==N_NULLLIT);
+            if(!constant){int fp=0;long long iv=0;double dv=0.0;constant=fold_const(d,&fp,&iv,&dv);}
+            if(!constant)
+                die("%s:%d: default for parameter '%s' of '%s' must be a compile-time constant",
+                    f->file,f->line,p->name,f->fname);
+            TypeRef *dt=tc_expr(d,NULL);
+            if(!type_assignable(p->type,dt))
+                die("%s:%d: default for parameter '%s' of '%s' has type %s, expected %s",
+                    f->file,f->line,p->name,f->fname,type_name(dt),type_name(p->type));
+        }
+    }
     /* second pass: type-check each function body */
     for(int i=0;i<prog->body.n;i++){
         Node *n=prog->body.d[i];
@@ -2351,7 +3029,36 @@ static int  nvars=0,frame_sz=0,lbl_cnt=0;
 
 
 static char break_lbl[64],cont_lbl[64];
+static char fallthrough_lbl[64];
+static Node *deferred_calls[256];
+static int current_defer_count=0;
+/* Reserve private frame slots so deferred calls cannot clobber return values. */
+#define RETURN_FRAME_BYTES 16
+#define RETURN32_EAX_OFFSET (-4)
+#define RETURN32_EDX_OFFSET (-8)
+#define RETURN64_RAX_OFFSET (-8)
+#define RETURN64_XMM0_OFFSET (-16)
 static int  has_std=0,freestanding=0;
+
+static int sizeof_type(TypeRef *t){
+    if(!t)return 0;
+    switch(t->kind){
+        case TY_VOID:return 0;
+        case TY_BOOL:return 1;
+        case TY_INT:case TY_ENUM:case TY_FLOAT:return 4;
+        case TY_LONG:case TY_DOUBLE:return 8;
+        case TY_STR:case TY_PTR:case TY_ARRAY:case TY_NULL:return arch==ARCH_X86_64?8:4;
+        case TY_STRUCT:{
+            StructInfo *si=t->name?find_struct(t->name):NULL;
+            if(!si)return arch==ARCH_X86_64?8:4;
+            return si->nfields*(arch==ARCH_X86_64?8:4);
+        }
+        case TY_AUTO:case TY_ANY:
+            die("sizeof requires a concrete type");
+    }
+    die("sizeof encountered an unsupported type");
+    return 0;
+}
 
 /* x86-64 System V AMD64 ABI integer argument registers (in order) */
 static const char *argregs64[6]={"rdi","rsi","rdx","rcx","r8","r9"};
@@ -2386,11 +3093,14 @@ static int alloc_var(const char *name,TypeRef *type){
 
 static void gen_expr(Node *n);
 static void gen_stmt(Node *n);
+static TypeRef *current_return_type32;
 
 /* ── long (64-bit) helpers emitted once into the output ──────────── */
 static int long_helpers_emitted=0;
-static void need_long_helpers(void){
-    if(long_helpers_emitted)return;
+static int long_helpers_needed=0;
+static void need_long_helpers(void){long_helpers_needed=1;}
+static void emit_long_helpers(void){
+    if(!long_helpers_needed||long_helpers_emitted)return;
     long_helpers_emitted=1;
     /* These helpers may be emitted mid-function (wherever the first long
        operation is first compiled), so jump over their bodies — otherwise
@@ -2580,6 +3290,7 @@ static void gen_intrinsic(Node *n){
     if(strcmp(nm,"__syscall")==0){
         int argc=n->args.n;
         if(argc<1)die("__syscall: need at least syscall number");
+        if(argc>6)die("__syscall supports a syscall number and at most 5 arguments on x86-32");
         out("    pushl %%esi\n    pushl %%edi\n    pushl %%ebx\n");
         for(int i=argc-1;i>=0;i--){gen_expr(n->args.d[i]);out("    pushl %%eax\n");}
         out("    popl %%eax\n");
@@ -2619,6 +3330,50 @@ static void gen_intrinsic(Node *n){
         gen_expr(n->args.d[1]);out("    pushl %%eax\n");
         gen_expr(n->args.d[0]);out("    popl %%ecx\n    movl %%ecx,(%%eax)\n    xorl %%eax,%%eax\n");return;
     }
+    if(strcmp(nm,"__peekd")==0){
+        if(n->args.n!=1)die("__peekd takes 1 argument");
+        gen_expr(n->args.d[0]);
+        out("    movl (%%eax),%%edx\n    movl 4(%%eax),%%eax\n    xchgl %%eax,%%edx\n");return;
+    }
+    if(strcmp(nm,"__poked")==0){
+        if(n->args.n!=2)die("__poked takes an address and a double");
+        gen_expr(n->args.d[1]);out("    pushl %%edx\n    pushl %%eax\n");
+        gen_expr(n->args.d[0]);out("    popl %%ecx\n    popl %%edx\n    movl %%ecx,(%%eax)\n    movl %%edx,4(%%eax)\n    xorl %%eax,%%eax\n");return;
+    }
+    if(strcmp(nm,"__peekl")==0){
+        if(n->args.n!=1)die("__peekl takes 1 argument");
+        gen_expr(n->args.d[0]);
+        out("    movl (%%eax),%%edx\n    movl 4(%%eax),%%eax\n    xchgl %%eax,%%edx\n");return;
+    }
+    if(strcmp(nm,"__pokel")==0){
+        if(n->args.n!=2)die("__pokel takes an address and a long");
+        gen_expr(n->args.d[1]);out("    pushl %%edx\n    pushl %%eax\n");
+        gen_expr(n->args.d[0]);out("    popl %%ecx\n    popl %%edx\n    movl %%ecx,(%%eax)\n    movl %%edx,4(%%eax)\n    xorl %%eax,%%eax\n");return;
+    }
+    if(strcmp(nm,"__i2f")==0){
+        if(n->args.n!=1)die("__i2f takes 1 argument");
+        gen_expr(n->args.d[0]);out("    pushl %%eax\n    fildl (%%esp)\n    fstps (%%esp)\n    popl %%eax\n");return;
+    }
+    if(strcmp(nm,"__f2i")==0){
+        if(n->args.n!=1)die("__f2i takes 1 argument");
+        gen_expr(n->args.d[0]);out("    pushl %%eax\n    flds (%%esp)\n    fistpl (%%esp)\n    popl %%eax\n");return;
+    }
+    if(strcmp(nm,"__i2d")==0){
+        if(n->args.n!=1)die("__i2d takes 1 argument");
+        gen_expr(n->args.d[0]);out("    pushl %%eax\n    fildl (%%esp)\n    subl $8,%%esp\n    fstpl (%%esp)\n    popl %%eax\n    popl %%edx\n    addl $4,%%esp\n");return;
+    }
+    if(strcmp(nm,"__d2i")==0){
+        if(n->args.n!=1)die("__d2i takes 1 argument");
+        gen_expr(n->args.d[0]);out("    pushl %%edx\n    pushl %%eax\n    fldl (%%esp)\n    fistpl (%%esp)\n    popl %%eax\n    addl $4,%%esp\n");return;
+    }
+    if(strcmp(nm,"__f2d")==0){
+        if(n->args.n!=1)die("__f2d takes 1 argument");
+        gen_expr(n->args.d[0]);out("    pushl %%eax\n    flds (%%esp)\n    subl $8,%%esp\n    fstpl (%%esp)\n    popl %%eax\n    popl %%edx\n    addl $4,%%esp\n");return;
+    }
+    if(strcmp(nm,"__d2f")==0){
+        if(n->args.n!=1)die("__d2f takes 1 argument");
+        gen_expr(n->args.d[0]);out("    pushl %%edx\n    pushl %%eax\n    fldl (%%esp)\n    fstps (%%esp)\n    popl %%eax\n    addl $4,%%esp\n");return;
+    }
     if(strcmp(nm,"__peekb")==0){
         if(n->args.n!=1)die("__peekb takes 1 argument");
         gen_expr(n->args.d[0]);out("    movzbl (%%eax),%%eax\n");return;
@@ -2649,6 +3404,10 @@ static void gen_intrinsic(Node *n){
 static void gen_expr(Node *n){
     if(!n){out("    xorl %%eax,%%eax\n");return;}
     switch(n->kind){
+    case N_SIZEOF:{
+        TypeRef *sized=n->typeref?n->typeref:n->left->etype;
+        out("    movl $%d,%%eax\n",sizeof_type(sized));break;
+    }
     case N_INTLIT:
         out("    movl $%lld,%%eax\n",n->ival);break;
     case N_LONGLIT:
@@ -2658,6 +3417,8 @@ static void gen_expr(Node *n){
         break;
     case N_BOOLLIT:
         out("    movl $%d,%%eax\n",n->bval?1:0);break;
+    case N_NULLLIT:
+        out("    xorl %%eax,%%eax\n    xorl %%edx,%%edx\n");break;
     case N_FLOATLIT:{
         /* the IEEE-754 bit pattern is just an immediate in eax */
         union{float f;unsigned u;}cv;cv.f=(float)n->dval;
@@ -2969,7 +3730,7 @@ static void gen_expr(Node *n){
                 gen_convert32(a->etype,pt);
                 spill32(pt);total+=slot32(pt);
             }
-            out("    call %s\n",n->callee);
+            char *target=asm_function_name(n->callee);out("    call %s\n",target);free(target);
             if(total>0)out("    addl $%d,%%esp\n",total);
         }
         break;
@@ -2983,6 +3744,9 @@ static void gen_expr(Node *n){
         out("    movl (%%ecx),%%eax\n");break;
     }
     case N_FIELD:{
+        if(n->etype&&n->etype->kind==TY_ENUM&&n->left->kind==N_IDENT&&find_enum(n->left->name)){
+            out("    movl $%lld,%%eax\n",n->ival);break;
+        }
         gen_expr(n->left);
         int found_off=field_offset(n->left,n->sval,4);
         if(slot32(n->etype)==8)out("    movl %d(%%eax),%%edx\n",found_off+4);
@@ -3052,6 +3816,40 @@ static void gen_store(Node *lv){
     }
 }
 
+static void gen_switch32(Node *n){
+    int end=new_label(),default_index=-1;
+    if(n->cases.n==0){gen_expr(n->cond);return;}
+    char old_break[64],old_fallthrough[64];
+    strcpy(old_break,break_lbl);strcpy(old_fallthrough,fallthrough_lbl);
+    snprintf(break_lbl,sizeof break_lbl,".Lsw%d",end);
+    for(int i=0;i<n->cases.n;i++){
+        SwitchCase *c=&n->cases.d[i];
+        c->entry_label=new_label();c->body_label=new_label();
+        if(c->is_default)default_index=i;
+    }
+    gen_expr(n->cond);out("    pushl %%eax\n");
+    for(int i=0;i<n->cases.n;i++){
+        SwitchCase *c=&n->cases.d[i];
+        if(!c->is_default)
+            out("    cmpl $%lld,(%%esp)\n    je .Lsw%d\n",c->value_const,c->entry_label);
+    }
+    if(default_index>=0)out("    jmp .Lsw%d\n",n->cases.d[default_index].entry_label);
+    else out("    addl $4,%%esp\n    jmp .Lsw%d\n",end);
+    for(int i=0;i<n->cases.n;i++)
+        out(".Lsw%d:\n    addl $4,%%esp\n    jmp .Lsw%d\n",n->cases.d[i].entry_label,n->cases.d[i].body_label);
+    for(int i=0;i<n->cases.n;i++){
+        SwitchCase *c=&n->cases.d[i];
+        out(".Lsw%d:\n",c->body_label);
+        if(i+1<n->cases.n)snprintf(fallthrough_lbl,sizeof fallthrough_lbl,".Lsw%d",n->cases.d[i+1].body_label);
+        else fallthrough_lbl[0]=0;
+        for(int j=0;j<c->body.n;j++)gen_stmt(c->body.d[j]);
+        if(c->body.n==0||c->body.d[c->body.n-1]->kind!=N_FALLTHROUGH)
+            out("    jmp .Lsw%d\n",end);
+    }
+    out(".Lsw%d:\n",end);
+    strcpy(break_lbl,old_break);strcpy(fallthrough_lbl,old_fallthrough);
+}
+
 static void gen_stmt(Node *n){
     if(!n)return;
     switch(n->kind){
@@ -3098,6 +3896,11 @@ static void gen_stmt(Node *n){
     case N_RETURN:
         if(n->left){gen_expr(n->left);gen_convert32(n->left->etype,cur_ret_type);}
         else out("    xorl %%eax,%%eax\n");
+        out("    movl %%eax,%d(%%ebp)\n    movl %%edx,%d(%%ebp)\n",
+            RETURN32_EAX_OFFSET,RETURN32_EDX_OFFSET);
+        for(int di=current_defer_count-1;di>=0;di--)gen_expr(deferred_calls[di]);
+        out("    movl %d(%%ebp),%%eax\n    movl %d(%%ebp),%%edx\n",
+            RETURN32_EAX_OFFSET,RETURN32_EDX_OFFSET);
         out("    popl %%ebx\n    popl %%edi\n    popl %%esi\n");
         out("    leave\n    ret\n");break;
     case N_EXPRSTMT:{
@@ -3139,6 +3942,22 @@ static void gen_stmt(Node *n){
         }
         gen_expr(e);break;
     }
+    case N_ASSERT:{
+        int lok=new_label(),lhlt=new_label();
+        gen_expr(n->left);out("    testl %%eax,%%eax\n    jne .Lassert%d\n",lok);
+        if(freestanding)
+            out("    cli\n.Lasserthlt%d:\n    hlt\n    jmp .Lasserthlt%d\n",lhlt,lhlt);
+        else
+            out("    movl $1,%%ebx\n    movl $1,%%eax\n    int $0x80\n");
+        out(".Lassert%d:\n",lok);break;
+    }
+    case N_DEFER:
+        if(current_defer_count>=256)die("too many deferred calls in a function");
+        deferred_calls[current_defer_count++]=n->left;break;
+    case N_SWITCH:gen_switch32(n);break;
+    case N_FALLTHROUGH:
+        if(!fallthrough_lbl[0])die("fallthrough without a following switch case");
+        out("    jmp %s\n",fallthrough_lbl);break;
     case N_IF:{
         int lend=new_label(),lnext=new_label();
         gen_expr(n->cond);out("    testl %%eax,%%eax\n    je .Lif%d\n",lnext);
@@ -3174,7 +3993,7 @@ static void gen_stmt(Node *n){
         strcpy(break_lbl,ob);strcpy(cont_lbl,oc);break;
     }
     case N_BREAK:
-        if(!break_lbl[0])die("%s:%d: break outside loop",n->file,n->line);
+        if(!break_lbl[0])die("%s:%d: break outside loop or switch",n->file,n->line);
         out("    jmp %s\n",break_lbl);break;
     case N_CONTINUE:
         if(!cont_lbl[0])die("%s:%d: continue outside loop",n->file,n->line);
@@ -3184,7 +4003,9 @@ static void gen_stmt(Node *n){
 }
 
 static void gen_func(Node *fn){
-    nvars=0;frame_sz=0;/* lbl_cnt is global, not reset per function */
+    nvars=0;frame_sz=RETURN_FRAME_BYTES;/* lbl_cnt is global, not reset per function */
+    current_return_type32=fn->rettype;
+    current_defer_count=0;fallthrough_lbl[0]=0;
     memset(break_lbl,0,sizeof break_lbl);memset(cont_lbl,0,sizeof cont_lbl);
     cur_ret_type=fn->rettype;
     {
@@ -3199,13 +4020,17 @@ static void gen_func(Node *fn){
     }
     size_t body_start=out_len;
     for(int i=0;i<fn->body.n;i++)gen_stmt(fn->body.d[i]);
+    for(int di=current_defer_count-1;di>=0;di--)gen_expr(deferred_calls[di]);
+    current_return_type32=NULL;
+    current_defer_count=0;
     size_t body_len=out_len-body_start;
     char *body_asm=malloc(body_len+1);
     memcpy(body_asm,out_buf+body_start,body_len);body_asm[body_len]=0;
     out_len=body_start;out_buf[out_len]=0;
 
     int fsz=(frame_sz+15)&~15;
-    out("%s %s\n%s:\n",fn->is_static?".local":".globl",fn->fname,fn->fname);
+    char *symbol=asm_function_name(fn->fname);
+    out("%s %s\n%s:\n",fn->is_static?".local":".globl",symbol,symbol);free(symbol);
     out("    pushl %%ebp\n    movl %%esp,%%ebp\n");
     if(fsz>0)out("    subl $%d,%%esp\n",fsz);
     out("    pushl %%esi\n    pushl %%edi\n    pushl %%ebx\n");
@@ -3718,6 +4543,7 @@ static void emit_runtime(void){
 
 static void gen_expr64(Node *n);
 static void gen_stmt64(Node *n);
+static TypeRef *current_return_type64;
 
 /* ── x86-64 value representation ─────────────────────────────────────
    every int/long/bool/ptr/str/struct value : rax
@@ -3795,11 +4621,46 @@ static void gen_store64(Node *lv){
     }
 }
 
+static void gen_switch64(Node *n){
+    int end=new_label(),default_index=-1;
+    if(n->cases.n==0){gen_expr64(n->cond);return;}
+    char old_break[64],old_fallthrough[64];
+    strcpy(old_break,break_lbl);strcpy(old_fallthrough,fallthrough_lbl);
+    snprintf(break_lbl,sizeof break_lbl,".Lsw%d",end);
+    for(int i=0;i<n->cases.n;i++){
+        SwitchCase *c=&n->cases.d[i];
+        c->entry_label=new_label();c->body_label=new_label();
+        if(c->is_default)default_index=i;
+    }
+    gen_expr64(n->cond);out("    pushq %%rax\n");
+    for(int i=0;i<n->cases.n;i++){
+        SwitchCase *c=&n->cases.d[i];
+        if(!c->is_default)
+            out("    cmpq $%lld,(%%rsp)\n    je .Lsw%d\n",c->value_const,c->entry_label);
+    }
+    if(default_index>=0)out("    jmp .Lsw%d\n",n->cases.d[default_index].entry_label);
+    else out("    addq $8,%%rsp\n    jmp .Lsw%d\n",end);
+    for(int i=0;i<n->cases.n;i++)
+        out(".Lsw%d:\n    addq $8,%%rsp\n    jmp .Lsw%d\n",n->cases.d[i].entry_label,n->cases.d[i].body_label);
+    for(int i=0;i<n->cases.n;i++){
+        SwitchCase *c=&n->cases.d[i];
+        out(".Lsw%d:\n",c->body_label);
+        if(i+1<n->cases.n)snprintf(fallthrough_lbl,sizeof fallthrough_lbl,".Lsw%d",n->cases.d[i+1].body_label);
+        else fallthrough_lbl[0]=0;
+        for(int j=0;j<c->body.n;j++)gen_stmt64(c->body.d[j]);
+        if(c->body.n==0||c->body.d[c->body.n-1]->kind!=N_FALLTHROUGH)
+            out("    jmp .Lsw%d\n",end);
+    }
+    out(".Lsw%d:\n",end);
+    strcpy(break_lbl,old_break);strcpy(fallthrough_lbl,old_fallthrough);
+}
+
 static void gen_intrinsic64(Node *n){
     const char *nm=n->callee;
     if(strcmp(nm,"__syscall")==0){
         int argc=n->args.n;
         if(argc<1)die("__syscall: need at least syscall number");
+        if(argc>7)die("__syscall supports a syscall number and at most 6 arguments on x86-64");
         /* evaluate args right-to-left, push, then load registers */
         for(int i=argc-1;i>=0;i--){gen_expr64(n->args.d[i]);out("    pushq %%rax\n");}
         out("    popq %%rax\n"); /* syscall number */
@@ -3809,11 +4670,13 @@ static void gen_intrinsic64(Node *n){
         return;
     }
     if(strcmp(nm,"__inb")==0){
+        if(n->args.n!=1)die("__inb takes 1 argument");
         gen_expr64(n->args.d[0]);
         out("    movw %%ax,%%dx\n    xorl %%eax,%%eax\n    inb %%dx,%%al\n    movzbl %%al,%%eax\n");
         return;
     }
     if(strcmp(nm,"__outb")==0){
+        if(n->args.n!=2)die("__outb takes 2 arguments");
         gen_expr64(n->args.d[1]);out("    pushq %%rax\n");
         gen_expr64(n->args.d[0]);out("    movw %%ax,%%dx\n");
         out("    popq %%rax\n    outb %%al,%%dx\n    xorl %%eax,%%eax\n");
@@ -3833,17 +4696,73 @@ static void gen_intrinsic64(Node *n){
         gen_expr64(n->args.d[0]);out("    movslq (%%rax),%%rax\n");return;
     }
     if(strcmp(nm,"__poke")==0){
+        if(n->args.n!=2)die("__poke takes 2 arguments");
         gen_expr64(n->args.d[1]);out("    pushq %%rax\n");
         gen_expr64(n->args.d[0]);out("    popq %%rcx\n    movl %%ecx,(%%rax)\n    xorl %%eax,%%eax\n");return;
     }
     if(strcmp(nm,"__peekb")==0){
+        if(n->args.n!=1)die("__peekb takes 1 argument");
         gen_expr64(n->args.d[0]);out("    movzbl (%%rax),%%eax\n");return;
     }
     if(strcmp(nm,"__pokeb")==0){
+        if(n->args.n!=2)die("__pokeb takes 2 arguments");
         gen_expr64(n->args.d[1]);out("    pushq %%rax\n");
         gen_expr64(n->args.d[0]);out("    popq %%rcx\n    movb %%cl,(%%rax)\n    xorl %%eax,%%eax\n");return;
     }
+    if(strcmp(nm,"__peekd")==0){
+        if(n->args.n!=1)die("__peekd takes 1 argument");
+        gen_expr64(n->args.d[0]);out("    movsd (%%rax),%%xmm0\n");return;
+    }
+    if(strcmp(nm,"__poked")==0){
+        if(n->args.n!=2)die("__poked takes an address and a double");
+        gen_expr64(n->args.d[1]);out("    subq $8,%%rsp\n    movsd %%xmm0,(%%rsp)\n");
+        gen_expr64(n->args.d[0]);
+        out("    movsd (%%rsp),%%xmm0\n    addq $8,%%rsp\n    movsd %%xmm0,(%%rax)\n    xorl %%eax,%%eax\n");return;
+    }
+    if(strcmp(nm,"__peekl")==0){
+        if(n->args.n!=1)die("__peekl takes 1 argument");
+        gen_expr64(n->args.d[0]);out("    movq (%%rax),%%rax\n");return;
+    }
+    if(strcmp(nm,"__pokel")==0){
+        if(n->args.n!=2)die("__pokel takes an address and a long");
+        gen_expr64(n->args.d[1]);out("    pushq %%rax\n");
+        gen_expr64(n->args.d[0]);out("    popq %%rcx\n    movq %%rcx,(%%rax)\n    xorl %%eax,%%eax\n");return;
+    }
+    if(strcmp(nm,"__i2f")==0){
+        if(n->args.n!=1)die("__i2f takes 1 argument");
+        gen_expr64(n->args.d[0]);
+        if(n->args.d[0]->etype&&n->args.d[0]->etype->kind==TY_LONG)
+            out("    cvtsi2ssq %%rax,%%xmm0\n");
+        else
+            out("    cvtsi2ssl %%eax,%%xmm0\n");
+        return;
+    }
+    if(strcmp(nm,"__f2i")==0||strcmp(nm,"__d2i")==0){
+        if(n->args.n!=1)die("%s takes 1 argument",nm);
+        gen_expr64(n->args.d[0]);
+        if(strcmp(nm,"__f2i")==0)out("    cvttss2si %%xmm0,%%eax\n");
+        else                     out("    cvttsd2si %%xmm0,%%eax\n");
+        out("    movslq %%eax,%%rax\n");return;
+    }
+    if(strcmp(nm,"__i2d")==0){
+        if(n->args.n!=1)die("__i2d takes 1 argument");
+        gen_expr64(n->args.d[0]);
+        if(n->args.d[0]->etype&&n->args.d[0]->etype->kind==TY_LONG)
+            out("    cvtsi2sdq %%rax,%%xmm0\n");
+        else
+            out("    cvtsi2sdl %%eax,%%xmm0\n");
+        return;
+    }
+    if(strcmp(nm,"__f2d")==0){
+        if(n->args.n!=1)die("__f2d takes 1 argument");
+        gen_expr64(n->args.d[0]);out("    cvtss2sd %%xmm0,%%xmm0\n");return;
+    }
+    if(strcmp(nm,"__d2f")==0){
+        if(n->args.n!=1)die("__d2f takes 1 argument");
+        gen_expr64(n->args.d[0]);out("    cvtsd2ss %%xmm0,%%xmm0\n");return;
+    }
     if(strcmp(nm,"__memset")==0){
+        if(n->args.n!=3)die("__memset takes 3 arguments");
         /* rdi=ptr, rsi=val, rdx=n */
         gen_expr64(n->args.d[2]);out("    pushq %%rax\n");
         gen_expr64(n->args.d[1]);out("    pushq %%rax\n");
@@ -3854,6 +4773,7 @@ static void gen_intrinsic64(Node *n){
         return;
     }
     if(strcmp(nm,"__memcpy")==0){
+        if(n->args.n!=3)die("__memcpy takes 3 arguments");
         gen_expr64(n->args.d[2]);out("    pushq %%rax\n");
         gen_expr64(n->args.d[1]);out("    pushq %%rax\n");
         gen_expr64(n->args.d[0]);
@@ -3868,12 +4788,18 @@ static void gen_intrinsic64(Node *n){
 static void gen_expr64(Node *n){
     if(!n){out("    xorl %%eax,%%eax\n");return;}
     switch(n->kind){
+    case N_SIZEOF:{
+        TypeRef *sized=n->typeref?n->typeref:n->left->etype;
+        out("    movq $%d,%%rax\n",sizeof_type(sized));break;
+    }
     case N_INTLIT:
         out("    movq $%lld,%%rax\n",n->ival); break;
     case N_LONGLIT:
         out("    movq $%lld,%%rax\n",n->ival); break;
     case N_BOOLLIT:
         out("    movq $%d,%%rax\n",n->bval?1:0); break;
+    case N_NULLLIT:
+        out("    xorl %%eax,%%eax\n");break;
     case N_FLOATLIT:{
         int idx=add_flit(n->dval,0);
         out("    movss .Lfl%d(%%rip),%%xmm0\n",idx); break;
@@ -4083,9 +5009,15 @@ static void gen_expr64(Node *n){
             gen_expr64(n->args.d[0]); out("    pushq %%rax\n");
             /* load first 2 into rdi/rsi */
             out("    popq %%rdi\n    popq %%rsi\n");
-            /* remaining on stack — _flr_str_format reads from rsp+16 */
-            out("    call _flr_str_format\n");
-            if(nargs>1) out("    addq $%d,%%rsp\n",(nargs-1)*8);
+            /* Align the call and leave only overflow format values on the stack. */
+            int extra=nargs-1,stack_bytes=extra*8;
+            int stack_pad=(16-(stack_bytes&15))&15;
+            out("    movq %%rsp,%%r13\n    andq $-16,%%rsp\n");
+            if(stack_bytes+stack_pad)out("    subq $%d,%%rsp\n",stack_bytes+stack_pad);
+            for(int i=0;i<extra;i++)
+                out("    movq %d(%%r13),%%r11\n    movq %%r11,%d(%%rsp)\n",i*8,i*8);
+            out("    xorl %%eax,%%eax\n    call _flr_str_format\n    movq %%r13,%%rsp\n");
+            if(extra)out("    addq $%d,%%rsp\n",stack_bytes);
             break;
         }
 
@@ -4127,7 +5059,7 @@ static void gen_expr64(Node *n){
                 }
             }
             out("    movl $%d,%%eax\n",nf);        /* al = number of vector registers used */
-            out("    call %s\n",n->callee);
+            char *target=asm_function_name(n->callee);out("    call %s\n",target);free(target);
             if(nargs+ns>0)out("    addq $%d,%%rsp\n",8*(nargs+ns));
             free(where);free(pts);
         }
@@ -4139,6 +5071,9 @@ static void gen_expr64(Node *n){
         out("    leaq 16(%%rax,%%rcx,8),%%rax\n");
         load64(n->etype,"(%rax)"); break;
     case N_FIELD:{
+        if(n->etype&&n->etype->kind==TY_ENUM&&n->left->kind==N_IDENT&&find_enum(n->left->name)){
+            out("    movq $%lld,%%rax\n",n->ival);break;
+        }
         gen_expr64(n->left);
         int found_off=field_offset(n->left,n->sval,8);
         char mem[48];snprintf(mem,sizeof mem,"%d(%%rax)",found_off);
@@ -4208,6 +5143,11 @@ static void gen_stmt64(Node *n){
     case N_RETURN:
         if(n->left){gen_expr64(n->left);gen_convert64(n->left->etype,cur_ret_type);}
         else out("    xorl %%eax,%%eax\n");
+        out("    movq %%rax,%d(%%rbp)\n    movsd %%xmm0,%d(%%rbp)\n",
+            RETURN64_RAX_OFFSET,RETURN64_XMM0_OFFSET);
+        for(int di=current_defer_count-1;di>=0;di--)gen_expr64(deferred_calls[di]);
+        out("    movq %d(%%rbp),%%rax\n    movsd %d(%%rbp),%%xmm0\n",
+            RETURN64_RAX_OFFSET,RETURN64_XMM0_OFFSET);
         /* The callee-saved registers were pushed AFTER the locals were
            allocated, so they are popped straight off rsp. The old code added
            the frame size back first, which made these pops read local-variable
@@ -4238,6 +5178,21 @@ static void gen_stmt64(Node *n){
         }
         gen_expr64(e); break;
     }
+    case N_ASSERT:{
+        int lok=new_label(),lhlt=new_label();
+        gen_expr64(n->left);out("    testq %%rax,%%rax\n    jne .Lassert%d\n",lok);
+        if(freestanding)
+            out("    cli\n.Lasserthlt%d:\n    hlt\n    jmp .Lasserthlt%d\n",lhlt,lhlt);
+        else out("    movl $1,%%edi\n    movl $60,%%eax\n    syscall\n");
+        out(".Lassert%d:\n",lok);break;
+    }
+    case N_DEFER:
+        if(current_defer_count>=256)die("too many deferred calls in a function");
+        deferred_calls[current_defer_count++]=n->left;break;
+    case N_SWITCH:gen_switch64(n);break;
+    case N_FALLTHROUGH:
+        if(!fallthrough_lbl[0])die("fallthrough without a following switch case");
+        out("    jmp %s\n",fallthrough_lbl);break;
     case N_IF:{
         int lend=new_label(),lnext=new_label();
         gen_expr64(n->cond);out("    testq %%rax,%%rax\n    je .Lif%d\n",lnext);
@@ -4275,7 +5230,7 @@ static void gen_stmt64(Node *n){
         strcpy(break_lbl,ob);strcpy(cont_lbl,oc); break;
     }
     case N_BREAK:
-        if(!break_lbl[0])die("%s:%d: break outside loop",n->file,n->line);
+        if(!break_lbl[0])die("%s:%d: break outside loop or switch",n->file,n->line);
         out("    jmp %s\n",break_lbl); break;
     case N_CONTINUE:
         if(!cont_lbl[0])die("%s:%d: continue outside loop",n->file,n->line);
@@ -4285,8 +5240,10 @@ static void gen_stmt64(Node *n){
 }
 
 static void gen_func64(Node *fn){
-    nvars=0;frame_sz=0;
+    nvars=0;frame_sz=RETURN_FRAME_BYTES;
     memset(break_lbl,0,sizeof break_lbl);memset(cont_lbl,0,sizeof cont_lbl);
+    current_return_type64=fn->rettype;
+    current_defer_count=0;fallthrough_lbl[0]=0;
 
     /* parameters (System V AMD64): integer-class args arrive in
        rdi,rsi,rdx,rcx,r8,r9 and float/double args in xmm0..xmm7 — each class
@@ -4320,6 +5277,9 @@ static void gen_func64(Node *fn){
         }
     }
     for(int i=0;i<fn->body.n;i++)gen_stmt64(fn->body.d[i]);
+    for(int di=current_defer_count-1;di>=0;di--)gen_expr64(deferred_calls[di]);
+    current_return_type64=NULL;
+    current_defer_count=0;
 
     size_t body_len=out_len-body_start;
     char *body_asm=malloc(body_len+1);
@@ -4328,7 +5288,8 @@ static void gen_func64(Node *fn){
 
     int fsz=(frame_sz+15)&~15;
 
-    out("%s %s\n%s:\n",fn->is_static?".local":".globl",fn->fname,fn->fname);
+    char *symbol=asm_function_name(fn->fname);
+    out("%s %s\n%s:\n",fn->is_static?".local":".globl",symbol,symbol);free(symbol);
     out("    pushq %%rbp\n    movq %%rsp,%%rbp\n");
     if(fsz>0) out("    subq $%d,%%rsp\n",fsz);
     /* save callee-saved registers */
@@ -4666,7 +5627,9 @@ static void emit_runtime64(void){
        wrapper was actively wrong: it silently discarded every substituted
        value and the arg pointer never advanced past arg 0. */
     out("    movq (%%r14),%%rdi\n    addq $8,%%r14\n    decq %%r13\n");
+    out("    subq $8,%%rsp\n"); /* keep call-site stack alignment */
     out("    call _flr_int_to_str\n    movq %%rax,%%rsi\n");
+    out("    addq $8,%%rsp\n");
     out(".Lsfmt64_dc:\n    movzbl (%%rsi),%%eax\n    testl %%eax,%%eax\n    je .Lsfmt64_dr\n");
     out("    cmpq .Lflr_sfend(%%rip),%%rbx\n    jae 1f\n    movb %%al,(%%rbx)\n    incq %%rbx\n1:\n    incq %%rsi\n    jmp .Lsfmt64_dc\n");
     out(".Lsfmt64_dr:\n");
@@ -4878,6 +5841,7 @@ static void codegen(Node *prog){
         for(int i=0;i<prog->body.n;i++){
             Node *n=prog->body.d[i];if(n->kind==N_FUNC&&!n->is_extern&&!n->is_generic)gen_func(n);
         }
+        emit_long_helpers();
         emit_runtime();
     }
     emit_data();

@@ -1,0 +1,15 @@
+import "std"
+
+# __peek / __poke — raw 32-bit memory read/write.
+# __peekb / __pokeb — raw byte read/write.
+func main() -> void {
+    buf: int = _flr_alloc(8)
+
+    __poke(buf, 0xDEADBEEF)
+    if (__peek(buf) != -559038737) { _flr_exit(1) }
+    print(__peek(buf))          # -559038737  (signed 0xDEADBEEF)
+
+    __pokeb(buf, 0x41)          # 'A'
+    if (__peekb(buf) != 0x41) { _flr_exit(2) }
+    print(__peekb(buf))         # 65
+}

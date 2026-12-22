@@ -8,6 +8,9 @@ func main() -> void {
     __poke(ptr,     100)
     __poke(ptr + 4, 200)
 
+    if (__peek(ptr) != 100) { _flr_exit(1) }
+    if (__peek(ptr + 4) != 200) { _flr_exit(2) }
+
     print(__peek(ptr))       # 100
     print(__peek(ptr + 4))   # 200
 }

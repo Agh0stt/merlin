@@ -1,0 +1,7 @@
+# ERROR: required parameter 'b' cannot follow
+func bad(a: str?, b: int) -> int {
+    return b
+}
+func main() -> int {
+    return 0
+}

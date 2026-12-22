@@ -1,0 +1,7 @@
+# ERROR: function 'combine' expects 1..2 args, got 0
+func combine(required: int, extra: int = 1) -> int {
+    return required + extra
+}
+func main() -> void {
+    combine()
+}

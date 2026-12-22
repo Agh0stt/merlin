@@ -1,0 +1,3 @@
+# ERROR: must have at least one member
+enum Empty {}
+func main() -> void {}

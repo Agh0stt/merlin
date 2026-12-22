@@ -1,0 +1,6 @@
+# ERROR: case values must fit in a 32-bit int
+func main() -> void {
+    switch (0) {
+        case 2147483647 + 1:
+    }
+}

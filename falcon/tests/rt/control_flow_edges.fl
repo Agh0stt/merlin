@@ -1,0 +1,144 @@
+# STDOUT: ready|fell|1|bool|inner|outer|after loop|continue|default|after loop|matched|const case|short-circuit|91|90|42|92|5000000000|93|3.250000|2|8|94|exit expression|95|12|96|1.500000
+import "std"
+
+enum State {
+    low = -2147483648,
+    next,
+    ready = 7,
+    next_ready,
+    high = 2147483647
+}
+
+calls: int = 0
+
+func choose() -> State {
+    calls += 1
+    return State.ready
+}
+
+func announce(value: int) -> void {
+    print(value)
+}
+
+func int_result() -> int {
+    defer announce(90)
+    defer announce(91)
+    return 42
+}
+
+func long_result() -> long {
+    defer announce(92)
+    return 5000000000L
+}
+
+func double_result() -> double {
+    defer announce(93)
+    return 3.25d
+}
+
+func float_result() -> float {
+    defer announce(96)
+    return 1.5
+}
+
+func late_argument() -> int {
+    value: int = 1
+    defer announce(value)
+    value = 2
+    return 8
+}
+
+func void_result() -> void {
+    defer announce(94)
+    return
+}
+
+func return_expression() -> int {
+    print("exit expression")
+    return 12
+}
+
+func deferred_return_expression() -> int {
+    defer announce(95)
+    return return_expression()
+}
+
+func main() -> void {
+    assert(sizeof(State) == 4)
+    switch (choose()) {
+        case State.low:
+            print("wrong low")
+        case State.ready:
+            print("ready")
+            fallthrough
+        case State.next_ready:
+            print("fell")
+        default:
+            print("wrong default")
+    }
+    print(calls)
+
+    switch (true) {
+        case false:
+            print("wrong bool")
+        case true:
+            print("bool")
+    }
+
+    # break exits the inner switch; continue still targets the surrounding loop.
+    for (i: int = 0, i < 3, i += 1) {
+        switch (i) {
+            case 0:
+                switch (1) {
+                    case 1:
+                        print("inner")
+                        break
+                    default:
+                        print("wrong nested default")
+                }
+                print("outer")
+                break
+            case 1:
+                print("continue")
+                continue
+            default:
+                print("default")
+        }
+        print("after loop")
+    }
+
+    # An empty case exits automatically; no implicit fallthrough to case 1.
+    switch (0) {
+        case 0:
+        case 1:
+            print("wrong empty case")
+    }
+
+    # A default label can appear anywhere; dispatch still checks all cases.
+    switch (99) {
+        case 0:
+            print("wrong zero")
+        default:
+            print("wrong default")
+        case 99:
+            print("matched")
+    }
+
+    switch (3) {
+        case 1 + 2:
+            print("const case")
+    }
+
+    switch (false and (1 / 0 == 0)) {
+        case false:
+            print("short-circuit")
+    }
+
+    print(int_result())
+    print(long_result())
+    print(double_result())
+    print(late_argument())
+    void_result()
+    print(deferred_return_expression())
+    print(float_result())
+}

@@ -1,0 +1,10 @@
+# REALSTD: 64
+# STDOUT: std assert|single-argument assert
+import "std"
+
+func main() -> void {
+    assert(1, "the std helper remains callable")
+    print("std assert")
+    assert(1)
+    print("single-argument assert")
+}

@@ -1,0 +1,30 @@
+import "std"
+
+enum Color {
+    red,
+    green = 4,
+    blue
+}
+
+func finish() -> void {
+    print("deferred cleanup")
+}
+
+func main() -> void {
+    defer finish()
+    color: Color = Color.green
+
+    assert(sizeof(Color) == 4)
+    switch (color) {
+        case Color.red:
+            print("red")
+            break
+        case Color.green:
+            print("green")
+            fallthrough
+        case Color.blue:
+            print("blue")
+        default:
+            assert(false)
+    }
+}

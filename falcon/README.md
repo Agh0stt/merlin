@@ -1,19 +1,50 @@
 # Falcon
 
-Falcon is a small compiled language targeting x86 Linux. It has a C-like feel but cleaner syntax — no semicolons, significant newlines, and Python-style `and`/`or`/`not`. The whole toolchain is a single C file (`falconc.c`) plus a pure-assembly runtime (`flr.s`). No libc, no LLVM, no external dependencies.
+Falcon is a small compiled language targeting x86 Linux. It has a C-like feel with significant newlines, optional semicolons, and Python-style `and`/`or`/`not`. The whole toolchain is a single C file (`falconc.c`) plus a pure-assembly runtime (`flr.s`). No libc, no LLVM, no external dependencies.
 
 ---
 
 ## What's new
+
+### Current additions
+- Optional semicolons (`statement;`) work alongside newline-separated statements. The existing comma-separated `for` syntax remains accepted, and C-style `for (init; condition; step)` is supported too.
+- Optional and default parameters: `func greet(name: str?)` uses `null` when omitted; `func greet(name: str = "World")` uses the explicit default. Defaults must be trailing compile-time constants, and explicit arguments still undergo normal type checking.
+- `null` is represented by zero: strings, pointers, arrays, and struct references use a null pointer; scalar optional values use numeric zero (so `int?` cannot distinguish null from an explicitly supplied `0`). Assigning a nullable value to a non-optional parameter or variable is rejected.
+- UFCS uses a colon: `"hello":print` and `"hello":print()` pass the receiver as the first argument. Extra arguments use parentheses, for example `value:add(3)`.
+- Functions can be grouped with `namespace math { ... }`, called as `math.add()` or `math::add()`, and made visible by `using namespace math` (or aliased with `using namespace math as m`). Dot remains available for struct fields.
+- Source files may declare `package lang` and `module lexer`. Their functions are qualified as `lang::lexer::name`; modules can be imported from matching directories with `import lang.lexer as lex`, or called with `lang.lexer.name()`.
+
+```falcon
+import "std"
+import lang.math as math
+using namespace lang.math
+
+func greet(name: str = "World") -> void {
+    print("Hello, " + name)
+}
+
+func main() -> void {
+    greet()
+    print(math.add(2))
+    "done":print
+}
+```
+
+Module imports resolve `lang.math` to `lang/math.fl` (or another supported Falcon source extension) relative to the importing file or an `-I` directory. Package/module names are optional; files without them preserve the original global function names.
 
 ### v6.1
 - **Top-level `const`** — `const A: int = 10`, `const B = A * 2 + 1`, `static const`. Immutable; initializer must be a compile-time constant (literals, operators, other consts).
 - Global initializers are type-checked (`g: int = 1.5` is now an error instead of silently truncating).
 
 ### v6
-- **`static`** — file-local linkage for top-level functions and globals. A `static func` or `static x: type` is emitted with `.local` instead of `.globl`, so it isn't visible to other object files linked into the same program.
-- **`static` locals** — `static n: int = 0` inside a function body keeps its value across calls, backed by a hidden file-local global instead of the stack. The initializer must be a compile-time literal (same rule as top-level globals); anything else starts at 0.
-- **`extern`** — forward-declares a function or global that's defined in another object file. `extern func foo(...) -> T` takes no body; `extern x: type` takes no initializer. Both just register a signature/symbol for the type checker and linker to resolve at link time.
+- **`static`** — file-local linkage for top-level functions and globals. A `static func` or `static x: type` is emitted with `.local` instead of `.globl`, so it is not visible to other object files linked into the same program.
+- **`static` locals** — `static n: int = 0` inside a function body keeps its value across calls, backed by a hidden file-local global instead of the stack. The initializer must be a compile-time literal; anything else starts at 0.
+- **`extern`** — forward-declares a function or global that is defined in another object file.
+- **`switch` / `case` / `default`** — select on an `int`, `bool`, or enum; constant integer expressions are accepted as case labels, duplicate values/defaults are rejected, and cases exit automatically unless they end with `fallthrough`.
+- **`enum`** — named signed 32-bit integer values with optional explicit member values (`Mode.ready`); implicit values increment safely and overflow is diagnosed.
+- **`defer`** — run a direct function-body call in reverse registration order on every function exit, including early returns, while preserving the return value.
+- **`sizeof`** — get a type or expression size at compile time.
+- **`assert`** — stop with exit code 1 on a false condition (or halt in freestanding mode).
 
 ### v5
 - **`typedef`** — C-style type aliases with full support for three forms:
@@ -98,6 +129,7 @@ ld hello.o -o hello
 | `[T]` | Array of T (heap-allocated, 0-indexed) |
 | `*T` | Pointer to T |
 | `Name` | User-defined struct |
+| `EnumName` | User-defined 32-bit enum |
 | `Alias` | Typedef alias (resolves to the underlying type) |
 
 ### Variable declaration
@@ -222,6 +254,47 @@ while (true) {
     if (skip) { continue }
 }
 ```
+
+### Switch, enums, and fallthrough
+
+```falcon
+import "std"
+
+enum Direction {
+    north,
+    east = 4,
+    south,
+    west
+}
+
+func finish() -> void {}
+
+func main() -> void {
+    defer finish()
+    direction: Direction = Direction.east
+
+    switch (direction) {
+        case Direction.north:
+            break
+        case Direction.east:
+            fallthrough
+        case Direction.south:
+            assert(sizeof(Direction) == 4)
+        default:
+            break
+    }
+}
+```
+
+Switch selectors support `int`, `bool`, and enums. Case labels may use integer constant expressions such as `1 + 2`; duplicate values and multiple `default` labels are compile errors. Each case exits at the end unless its final statement is `fallthrough`, which must lead to another case. `break` exits the nearest loop or switch; `continue` still targets the nearest loop, even inside a switch. Empty cases exit automatically.
+
+### Defer, sizeof, and assert
+
+`defer` accepts a function call directly in a function body; placing it inside a conditional, loop, or switch is rejected. Calls run in reverse order on normal fallthrough and every explicit return. The return expression is evaluated first and its value is preserved while cleanup runs; deferred-call arguments are evaluated at exit time.
+
+`sizeof(TypeName)` and `sizeof(expression)` produce a compile-time `int`; the expression form is type-checked but not evaluated. Pointers, strings, and arrays are pointer-sized for the selected target. Enums are 4 bytes; structs use one target word per field under Falcon's current flat field layout.
+
+`assert(condition)` exits with status 1 if the condition is false. In freestanding mode it halts the CPU. The two-argument `assert(condition, message)` helper from the real `std.fl` and `std64.fl` remains callable.
 
 ### Arrays
 
@@ -664,6 +737,13 @@ These are built into the compiler and emit a single instruction or a short inlin
 | `__poke(addr, val)` | Write a 32-bit word to memory |
 | `__peekb(addr)` | Read a byte from memory |
 | `__pokeb(addr, val)` | Write a byte to memory |
+| `__peekd(addr)` | Read a 64-bit double from memory |
+| `__poked(addr, val)` | Write a 64-bit double to memory |
+| `__peekl(addr)` | Read a 64-bit long from memory |
+| `__pokel(addr, val)` | Write a 64-bit long to memory |
+| `__i2f(val)` / `__f2i(val)` | Convert between int and float |
+| `__i2d(val)` / `__d2i(val)` | Convert between int and double |
+| `__f2d(val)` / `__d2f(val)` | Convert between float and double |
 | `__memset(ptr, val, n)` | Fill `n` bytes with `val` |
 | `__memcpy(dst, src, n)` | Copy `n` bytes |
 | `__arch()` | Target word size as a constant: `32` or `64` (lets one library pick per-target syscall numbers) |
@@ -751,14 +831,20 @@ The `examples/` folder has one file per language feature, numbered in order.
 | `29_static_local.fl` | Function-local `static` variable persisting across calls |
 | `30_long_no_std.fl` | `long` arithmetic with no `import "std"`; reports success through its exit code |
 | `31_long_compare_low_word.fl` | `long` comparisons where the high words are equal, so the low words must compare unsigned; reports success through its exit code |
+| `32_control_flow_keywords.fl` | Enum, switch, fallthrough, defer, sizeof, and assert |
 
 Examples 30 and 31 print nothing. They exit with status 0 on success and 1 on failure, so run them with `echo $?` to see the result.
 
 Run all of them at once:
 
 ```bash
-bash test.sh
+make test
+# or: bash test.sh
 ```
+
+The suite checks both 32-bit and 64-bit targets, including runtime control-flow
+edge cases, compile-time rejection cases, real-`std` assertion compatibility,
+freestanding output, and object linking.
 
 Or manually:
 
