@@ -33,6 +33,8 @@ ALL_BUILD_TARGETS += tools/xml2code
 ALL_BUILD_TARGETS += programs/xml2code_demo.xf
 ALL_BUILD_TARGETS += programs/pget.xf programs/curl.xf
 ALL_BUILD_TARGETS += programs/mzygote.xf programs/bg_heartbeat.xf
+ALL_BUILD_TARGETS += tools/bfalcon/falconc programs/flvm.xf build/fbc/hello.fbc
+ALL_BUILD_TARGETS += tools/fbc2abf tools/acabfp programs/fbc2abf.xf programs/abfrt.xf programs/acabfp.xf build/abf/hello.abf build/aot/hello.xf
 ALL_BUILD_TARGETS += programs/sysupdate.xf programs/ota-recovery.xf
 ALL_BUILD_TARGETS += programs/xz_crc32.obj programs/xz_dec_lzma2.obj programs/xz_dec_stream.obj
 
@@ -90,6 +92,75 @@ falconc: $(FALCONC)
 
 $(FALCONC): $(FALCON_SRC)
 	gcc -O2 -w -o $(FALCONC) $(FALCON_SRC)
+
+# Vendored BFalcon FBC compiler and interpreter. The host compiler emits the
+# portable FBC sample; the Merlin target builds the same VM against Merlin's C
+# library so the shell can dispatch .fbc programs to /bin/flvm.xf.
+tools/bfalcon/falconc: tools/bfalcon/falconc.c tools/bfalcon/fbc_emit.inc tools/bfalcon/fbc.h
+	$(HOSTCC) -std=gnu11 -O2 -Wall -Wextra -o $@ tools/bfalcon/falconc.c
+
+tools/bfalcon/flvm: programs/src/flvm/flvm.c programs/src/flvm/fbc.h
+	$(HOSTCC) -std=gnu11 -O2 -Wall -Wextra -Iprograms/src/flvm -o $@ programs/src/flvm/flvm.c -lm
+
+build/fbc/hello.fbc: programs/src/flvm/hello.fl tools/bfalcon/falconc
+	mkdir -p build/fbc
+	./tools/bfalcon/falconc --emit fbc $< -o $@
+
+programs/flvm_app.obj: programs/src/flvm/flvm.c programs/src/flvm/fbc.h programs/merlin.h programs/stdio.h
+	$(CC) $(CFLAGS) -DMERLINOS -Iprograms -Iprograms/src/flvm -c programs/src/flvm/flvm.c -o $@
+
+programs/flvm.elf: programs/argv_crt0.obj programs/crtbegin.obj programs/flvm_app.obj programs/libmerlin.lib programs/crtend.obj programs/hello.ld
+	$(LD) --gc-sections -T programs/hello.ld programs/argv_crt0.obj programs/crtbegin.obj programs/flvm_app.obj programs/libmerlin.lib $(LIBGCC32) programs/crtend.obj -o $@
+
+programs/flvm.xf: programs/flvm.elf tools/mkxf.py
+	python3 tools/mkxf.py programs/flvm.elf programs/flvm.xf
+
+# ABF is emitted from verified FBC with a fixed-width register instruction
+# stream. The Merlin runtime shares Falcon's checked value/object engine, while
+# ACABFP emits an actual MRLN i386 executable for its supported native ops.
+tools/fbc2abf: programs/src/abf/fbc2abf.c programs/src/abf/abf.h programs/src/flvm/flvm.c programs/src/flvm/fbc.h
+	$(HOSTCC) -std=gnu11 -O2 -Wall -Wextra -o $@ programs/src/abf/fbc2abf.c -lm
+
+tools/acabfp: programs/src/abf/acabfp.c programs/src/abf/abfrt.c programs/src/abf/abf.h programs/src/flvm/flvm.c programs/src/flvm/fbc.h
+	$(HOSTCC) -std=gnu11 -O2 -Wall -Wextra -o $@ programs/src/abf/acabfp.c -lm
+
+programs/fbc2abf_app.obj: programs/src/abf/fbc2abf.c programs/src/abf/abf.h programs/src/flvm/flvm.c programs/src/flvm/fbc.h programs/merlin.h programs/stdio.h
+	$(CC) $(CFLAGS) -DMERLINOS -Iprograms -Iprograms/src/abf -Iprograms/src/flvm -c programs/src/abf/fbc2abf.c -o $@
+
+programs/fbc2abf.elf: programs/argv_crt0.obj programs/crtbegin.obj programs/fbc2abf_app.obj programs/libmerlin.lib programs/crtend.obj programs/hello.ld
+	$(LD) --gc-sections -T programs/hello.ld programs/argv_crt0.obj programs/crtbegin.obj programs/fbc2abf_app.obj programs/libmerlin.lib $(LIBGCC32) programs/crtend.obj -o $@
+
+programs/fbc2abf.xf: programs/fbc2abf.elf tools/mkxf.py
+	python3 tools/mkxf.py programs/fbc2abf.elf programs/fbc2abf.xf
+
+programs/abfrt_app.obj: programs/src/abf/abfrt.c programs/src/abf/abf.h programs/src/flvm/flvm.c programs/src/flvm/fbc.h programs/merlin.h programs/stdio.h
+	$(CC) $(CFLAGS) -DMERLINOS -Iprograms -Iprograms/src/abf -Iprograms/src/flvm -c programs/src/abf/abfrt.c -o $@
+
+programs/abfrt.elf: programs/argv_crt0.obj programs/crtbegin.obj programs/abfrt_app.obj programs/libmerlin.lib programs/crtend.obj programs/hello.ld
+	$(LD) --gc-sections -T programs/hello.ld programs/argv_crt0.obj programs/crtbegin.obj programs/abfrt_app.obj programs/libmerlin.lib $(LIBGCC32) programs/crtend.obj -o $@
+
+programs/abfrt.xf: programs/abfrt.elf tools/mkxf.py
+	python3 tools/mkxf.py programs/abfrt.elf programs/abfrt.xf
+
+programs/acabfp_app.obj: programs/src/abf/acabfp.c programs/src/abf/abfrt.c programs/src/abf/abf.h programs/src/flvm/flvm.c programs/src/flvm/fbc.h programs/merlin.h programs/stdio.h
+	$(CC) $(CFLAGS) -DMERLINOS -Iprograms -Iprograms/src/abf -Iprograms/src/flvm -c programs/src/abf/acabfp.c -o $@
+
+programs/acabfp.elf: programs/argv_crt0.obj programs/crtbegin.obj programs/acabfp_app.obj programs/libmerlin.lib programs/crtend.obj programs/hello.ld
+	$(LD) --gc-sections -T programs/hello.ld programs/argv_crt0.obj programs/crtbegin.obj programs/acabfp_app.obj programs/libmerlin.lib $(LIBGCC32) programs/crtend.obj -o $@
+
+programs/acabfp.xf: programs/acabfp.elf tools/mkxf.py
+	python3 tools/mkxf.py programs/acabfp.elf programs/acabfp.xf
+
+build/abf/hello.abf: build/fbc/hello.fbc tools/fbc2abf
+	mkdir -p build/abf
+	./tools/fbc2abf -o $@ $<
+
+build/aot/hello.xf: build/abf/hello.abf tools/acabfp
+	mkdir -p build/aot
+	./tools/acabfp $< -o $@
+
+.PHONY: flvm-host
+flvm-host: tools/bfalcon/flvm
 
 user/shell.s: user/shell.fl $(FALCONC)
 	$(FALCONC) user/shell.fl --freestanding -o user/shell.s
@@ -522,7 +593,8 @@ install-test-programs: programs/hello.xf programs/hello_dl.xf programs/test-prog
 
 INSTALL_XF = hello hello_c ecc ecc_gui fd_demo hello_dl hello_auto hello_falcon spin counter nullderef badop stress execprobe gui_demo fileman notepad processes imageview calculator network sysinfo settings trash appmanager
 INSTALL_XF += xml2code_demo pget curl sysupdate ota-recovery
-INSTALL_XF += mzygote bg_heartbeat
+INSTALL_XF += mzygote bg_heartbeat flvm
+INSTALL_XF += fbc2abf abfrt acabfp
 INSTALL_XINS = installer_demo
 INSTALL_RUNTIME_LIBS = libc libhello
 INSTALL_PUBLIC_HEADERS = merlin.h stdio.h stdlib.h string.h ctype.h errno.h wizard.h trash_api.h lodepng.h
@@ -556,8 +628,12 @@ install-all-apps-mfs: build
 	python3 tools/mfsput-if-missing.py --name /etc/installed.cfg "$(DISK_IMAGE)" programs/src/pget/installed.cfg; \
 	python3 tools/mfsput-if-missing.py --name /etc/version.cfg "$(DISK_IMAGE)" programs/src/ota/version.cfg; \
 	python3 tools/mfsput-if-missing.py --name /etc/ota-pending.conf "$(DISK_IMAGE)" programs/src/ota/ota-pending.conf; \
-	python3 tools/mfsput-if-missing.py --name /etc/startup_programs.conf "$(DISK_IMAGE)" programs/src/mzygote/startup_programs.conf; \
+	python3 tools/mfsmerge_text.py --name /etc/startup_programs.conf "$(DISK_IMAGE)" programs/src/mzygote/startup_programs.conf; \
 	python3 tools/mfsput.py --replace --name /home/hello.c "$(DISK_IMAGE)" programs/src/ecc/hello.c; \
+	python3 tools/mfsput.py --replace --name /home/hello.fbc "$(DISK_IMAGE)" build/fbc/hello.fbc; \
+	python3 tools/mfsput.py --replace --name /bin/hello.fbc "$(DISK_IMAGE)" build/fbc/hello.fbc; \
+	python3 tools/mfsput.py --replace --name /home/hello.abf "$(DISK_IMAGE)" build/abf/hello.abf; \
+	python3 tools/mfsput.py --replace --name /bin/hello.abf "$(DISK_IMAGE)" build/abf/hello.abf; \
 	python3 tools/mfsput.py --replace --name /home/ecc_gui.c "$(DISK_IMAGE)" programs/src/ecc/gui.c; \
 	for support in $(INSTALL_LINK_SUPPORT); do \
 		python3 tools/mfsput.py --replace --name "/ld/$$support" "$(DISK_IMAGE)" "programs/$$support"; \
