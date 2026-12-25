@@ -407,6 +407,55 @@ int merlin_fs_remove(const char *path, int directory);
 int merlin_fs_copy(const char *source, const char *destination);
 int merlin_fs_move(const char *source, const char *destination);
 int merlin_fs_type(const char *path);
+/* Full MerlinFS capacity snapshot (syscall 58). Sector fields are authoritative;
+   divide data-sector counts by two for KiB. Table counts include files and dirs. */
+typedef struct merlin_fs_statfs_info {
+    unsigned int total_sectors;
+    unsigned int data_sectors_total;
+    unsigned int data_sectors_used;
+    unsigned int data_sectors_free;
+    unsigned int table_entries_total;
+    unsigned int table_entries_used;
+    unsigned int table_entries_free;
+    unsigned int regular_files;
+    unsigned int directories;
+    unsigned int sector_size_bytes;
+    unsigned int reserved_sectors;
+    unsigned int data_start_sector;
+    unsigned int bitmap_sectors;
+} merlin_fs_statfs_info;
+int merlin_fs_statfs(merlin_fs_statfs_info *info);
+/* Read-only consistency scan (syscall 59). A zero return means the report was
+   completed; report->issues is zero only when the filesystem is clean. */
+typedef struct merlin_fsck_report {
+    unsigned int entries_used;
+    unsigned int entries_capacity;
+    unsigned int regular_files;
+    unsigned int directories;
+    unsigned int referenced_data_sectors;
+    unsigned int bitmap_used_data_sectors;
+    unsigned int orphan_data_sectors;
+    unsigned int unmarked_data_sectors;
+    unsigned int duplicate_paths;
+    unsigned int invalid_entries;
+    unsigned int missing_parent_directories;
+    unsigned int overlapping_extents;
+    unsigned int extent_bitmap_errors;
+    unsigned int metadata_bitmap_errors;
+    unsigned int issues;
+} merlin_fsck_report;
+int merlin_fsck(merlin_fsck_report *report);
+/* Backup-first bitmap repair (syscall 60). Returns 0 after repair, 1 when the
+   filesystem was already clean, -2 for structural corruption, -3 when a
+   backup path/table slot/contiguous safe extent is unavailable, -6 if
+   post-repair verification reports issues, and -1 for I/O or memory failures.
+   backup_number is 0..99 after the backup is published and 0xFFFFFFFF when no
+   backup was made. The backup is /home/fsck-bitmap-NN.bak. */
+typedef struct merlin_fsck_repair_result {
+    merlin_fsck_report report;
+    unsigned int backup_number;
+} merlin_fsck_repair_result;
+int merlin_fsck_repair(merlin_fsck_repair_result *result);
 
 /* Additive descriptor API (syscall IDs 44-49). Descriptors are per-process,
    limited to 16 open files per process, and currently identify regular files.

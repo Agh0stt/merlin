@@ -1419,6 +1419,25 @@ int merlin_fs_type(const char *path)
     return merlin_syscall4(37, (int)&name, length, 0, 0);
 }
 
+int merlin_fs_statfs(merlin_fs_statfs_info *info)
+{
+    if (info == 0) { return -1; }
+    return merlin_syscall4(58, (int)info, 0, 0, 0);
+}
+
+int merlin_fsck(merlin_fsck_report *report)
+{
+    if (report == 0) { return -1; }
+    return merlin_syscall4(59, (int)report, 0, 0, 0);
+}
+
+int merlin_fsck_repair(merlin_fsck_repair_result *result)
+{
+    if (result == 0) { return -1; }
+    result->backup_number = 0xFFFFFFFFu;
+    return merlin_syscall4(60, (int)result, 0, 0, 0);
+}
+
 int merlin_process_info(int slot, merlin_process_snapshot *snapshot)
 {
     if (snapshot == 0 || slot < 0 || slot >= 32) { return -1; }

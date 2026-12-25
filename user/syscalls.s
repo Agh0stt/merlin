@@ -332,6 +332,33 @@ user_sys_fs_stats:
     popl  %ebx
     ret
 
+    .globl user_sys_fs_statfs
+user_sys_fs_statfs:
+    pushl %ebx
+    movl  8(%esp), %ebx
+    movl  $58, %eax
+    int   $0x80
+    popl  %ebx
+    ret
+
+    .globl user_sys_fs_check
+user_sys_fs_check:
+    pushl %ebx
+    movl  8(%esp), %ebx
+    movl  $59, %eax
+    int   $0x80
+    popl  %ebx
+    ret
+
+    .globl user_sys_fs_repair
+user_sys_fs_repair:
+    pushl %ebx
+    movl  8(%esp), %ebx
+    movl  $60, %eax
+    int   $0x80
+    popl  %ebx
+    ret
+
     .globl user_sys_fs_du
 user_sys_fs_du:
     pushl %ebx

@@ -307,6 +307,100 @@ func fs_bitmap_range_matches(start: int, count: int, expected_used: bool) -> boo
     return true
 }
 
+# Count allocated bits in the usable data range without changing the bitmap.
+# Full bytes use a fixed popcount sequence; only the two boundary bytes need
+# per-bit handling. This keeps fsck practical on larger MerlinFS volumes.
+func fs_bitmap_count_data_used(output: int) -> bool {
+    if (output == 0 or g_fs_bitmap_start <= FS_DATA_START or
+        g_fs_bitmap_sector_count < 1) { return false }
+    used_count: int = 0
+    map_idx: int = FS_DATA_START / 4096
+    last_map: int = (g_fs_bitmap_start - 1) / 4096
+    while (map_idx <= last_map) {
+        fs_disk_read_sector(g_fs_bitmap_start + map_idx, g_fs_sector_buf)
+        if (g_ata_status == 0) {
+            g_fs_io_error = true
+            return false
+        }
+        map_base: int = map_idx * 4096
+        local_start: int = FS_DATA_START - map_base
+        if (local_start < 0) { local_start = 0 }
+        local_end: int = g_fs_bitmap_start - map_base
+        if (local_end > 4096) { local_end = 4096 }
+        if (local_start < local_end) {
+            first_byte: int = local_start / 8
+            last_byte: int = (local_end - 1) / 8
+            byte_idx: int = first_byte
+            while (byte_idx <= last_byte) {
+                bit_start: int = 0
+                if (byte_idx == first_byte) { bit_start = local_start % 8 }
+                bit_end: int = 8
+                if (byte_idx == last_byte) { bit_end = (local_end - 1) % 8 + 1 }
+                value: int = __peekb(g_fs_sector_buf + byte_idx)
+                if (bit_start == 0 and bit_end == 8) {
+                    bits: int = (value & 0x55) + ((value >> 1) & 0x55)
+                    bits = (bits & 0x33) + ((bits >> 2) & 0x33)
+                    bits = (bits & 0x0F) + ((bits >> 4) & 0x0F)
+                    used_count += bits
+                } else {
+                    bit: int = bit_start
+                    while (bit < bit_end) {
+                        if ((value & (1 << bit)) != 0) { used_count += 1 }
+                        bit += 1
+                    }
+                }
+                byte_idx += 1
+            }
+        }
+        map_idx += 1
+    }
+    __poke(output, used_count)
+    return true
+}
+
+func fs_bitmap_local_update(start: int, count: int, used: bool) -> bool {
+    if (start < 0 or count < 0 or start > 4096 or count > 4096 - start) {
+        return false
+    }
+    current: int = start
+    end: int = start + count
+    while (current < end and (current % 8) != 0) {
+        byte_idx: int = current / 8
+        mask: int = 1 << (current % 8)
+        value: int = __peekb(g_fs_sector_buf + byte_idx)
+        if (used) { value = value | mask }
+        else { value = value & (255 ^ mask) }
+        __pokeb(g_fs_sector_buf + byte_idx, value)
+        current += 1
+    }
+    while (current + 8 <= end) {
+        value: int = 0
+        if (used) { value = 255 }
+        __pokeb(g_fs_sector_buf + current / 8, value)
+        current += 8
+    }
+    while (current < end) {
+        byte_idx: int = current / 8
+        mask: int = 1 << (current % 8)
+        value: int = __peekb(g_fs_sector_buf + byte_idx)
+        if (used) { value = value | mask }
+        else { value = value & (255 ^ mask) }
+        __pokeb(g_fs_sector_buf + byte_idx, value)
+        current += 1
+    }
+    return true
+}
+
+func fs_bitmap_global_update(start: int, end: int, map_base: int,
+    used: bool) -> bool {
+    left: int = start
+    right: int = end
+    if (left < map_base) { left = map_base }
+    if (right > map_base + 4096) { right = map_base + 4096 }
+    if (left >= right) { return true }
+    return fs_bitmap_local_update(left - map_base, right - left, used)
+}
+
 func fs_bitmap_find_free_range(start: int, end: int, count: int) -> int {
     if (start < FS_DATA_START or end > g_fs_bitmap_start or start >= end or count < 1) {
         return -1
@@ -1992,6 +2086,787 @@ func fs_disk_stats(stats: int) -> bool {
     __poke(stats + 4, used_sectors)
     __poke(stats + 8, file_count)
     return true
+}
+
+# Snapshot MerlinFS geometry, data allocation, and path-table capacity into
+# a 13-word buffer shared with the ring-3 statfs syscall.
+func fs_statfs(stats: int) -> bool {
+    g_fs_io_error = false
+    if (stats == 0 or not fs_ensure_mounted()) { return false }
+    data_sectors: int = g_fs_bitmap_start - FS_DATA_START
+    if (data_sectors <= 0 or FS_MAX_FILES < 1 or g_fs_file_count < 0 or
+        g_fs_file_count > FS_MAX_FILES) { return false }
+
+    used_sectors: int = 0
+    used_entries: int = 0
+    regular_files: int = 0
+    directories: int = 0
+    slot: int = 0
+    while (slot < FS_MAX_FILES) {
+        table_sector: int = 1 + slot / 8
+        offset: int = (slot % 8) * 64
+        if (offset == 0) {
+            fs_disk_read_sector(table_sector, g_fs_table_buf)
+            if (g_ata_status == 0) {
+                g_fs_io_error = true
+                return false
+            }
+        }
+        entry: int = g_fs_table_buf + offset
+        used: int = __peek(entry + 40)
+        if (used != 0 and used != 1) {
+            g_fs_io_error = true
+            return false
+        }
+        if (used == 1) {
+            used_entries += 1
+            entry_type: int = __peek(entry + 48)
+            start: int = __peek(entry + 32)
+            size: int = __peek(entry + 36)
+            allocated: int = __peek(entry + 44)
+            if (entry_type == 1) {
+                if (start != 0 or size != 0 or allocated != 0) {
+                    g_fs_io_error = true
+                    return false
+                }
+                directories += 1
+            } elif (entry_type == 0) {
+                if (size < 0 or size > 0x7FFFFE00) {
+                    g_fs_io_error = true
+                    return false
+                }
+                required: int = (size + 511) / 512
+                if (required == 0) { required = 1 }
+                if (allocated == 0) { allocated = required }
+                if (allocated < required or allocated > data_sectors - used_sectors or
+                    start < FS_DATA_START or start >= g_fs_bitmap_start or
+                    allocated > g_fs_bitmap_start - start or
+                    not fs_bitmap_range_matches(start, allocated, true)) {
+                    g_fs_io_error = true
+                    return false
+                }
+                used_sectors += allocated
+                regular_files += 1
+            } else {
+                g_fs_io_error = true
+                return false
+            }
+        }
+        slot += 1
+    }
+    if (used_entries != g_fs_file_count or used_sectors > data_sectors) {
+        g_fs_io_error = true
+        return false
+    }
+
+    __poke(stats + 0, g_fs_total_sectors)
+    __poke(stats + 4, data_sectors)
+    __poke(stats + 8, used_sectors)
+    __poke(stats + 12, data_sectors - used_sectors)
+    __poke(stats + 16, FS_MAX_FILES)
+    __poke(stats + 20, used_entries)
+    __poke(stats + 24, FS_MAX_FILES - used_entries)
+    __poke(stats + 28, regular_files)
+    __poke(stats + 32, directories)
+    __poke(stats + 36, 512)
+    __poke(stats + 40, FS_DATA_START + g_fs_bitmap_sector_count)
+    __poke(stats + 44, FS_DATA_START)
+    __poke(stats + 48, g_fs_bitmap_sector_count)
+    return true
+}
+
+# Load only the geometry needed for inspection without invoking normal mount.
+# This keeps fsck read-only and lets it report entry corruption that would make
+# the ordinary mount validator reject the volume.
+func fs_check_mount_readonly() -> bool {
+    if (g_fs_mounted) { return true }
+    g_fs_io_error = false
+    if (g_fs_partition_sectors <= FS_DATA_START) { return false }
+    fs_disk_read_sector(0, g_fs_sector_buf)
+    if (g_ata_status == 0) {
+        g_fs_io_error = true
+        return false
+    }
+    if (__peek(g_fs_sector_buf + 0) != FS_MAGIC or
+        __peek(g_fs_sector_buf + 4) != 1) { return false }
+    table_sectors: int = __peek(g_fs_sector_buf + 12)
+    data_start: int = __peek(g_fs_sector_buf + 16)
+    if (table_sectors < 8 or table_sectors > 32 or
+        data_start != table_sectors + 1) { return false }
+    total: int = __peek(g_fs_sector_buf + 8)
+    next_sector: int = __peek(g_fs_sector_buf + 24)
+    bitmap_start: int = __peek(g_fs_sector_buf + 28)
+    bitmap_count: int = __peek(g_fs_sector_buf + 32)
+    expected_bitmap_count: int = fs_bitmap_sectors_for(total)
+    if (total < data_start + table_sectors or total > g_fs_partition_sectors or
+        bitmap_count < 1 or bitmap_count != expected_bitmap_count or
+        bitmap_start != total - bitmap_count or bitmap_start <= data_start or
+        next_sector < data_start or next_sector > bitmap_start) { return false }
+    FS_TABLE_SECTORS = table_sectors
+    FS_DATA_START = data_start
+    FS_MAX_FILES = table_sectors * 8
+    g_fs_total_sectors = total
+    g_fs_file_count = __peek(g_fs_sector_buf + 20)
+    g_fs_next_data_sector = next_sector
+    g_fs_bitmap_start = bitmap_start
+    g_fs_bitmap_sector_count = bitmap_count
+    return true
+}
+
+# Read-only full integrity scan. Report words: entries, capacity, files,
+# directories, referenced sectors, bitmap sectors used, orphan sectors,
+# unmarked referenced sectors, duplicate paths, invalid entries, missing
+# parents, overlapping extents, extent bitmap errors, metadata bitmap errors,
+# total issue count.
+func fs_check(report: int) -> bool {
+    const REPORT_WORDS: int = 15
+    if (report == 0) { return false }
+    word: int = 0
+    while (word < REPORT_WORDS) {
+        __poke(report + word * 4, 0)
+        word += 1
+    }
+    g_fs_io_error = false
+    if (not fs_check_mount_readonly() or FS_MAX_FILES < 1 or FS_MAX_FILES > 256) {
+        return false
+    }
+
+    paths: int = kmalloc(FS_MAX_FILES * 32)
+    path_lengths: int = kmalloc(FS_MAX_FILES * 4)
+    extents: int = kmalloc(FS_MAX_FILES * 8)
+    entry_types: int = kmalloc(FS_MAX_FILES * 4)
+    if (paths == 0 or path_lengths == 0 or extents == 0 or entry_types == 0) {
+        if (paths != 0) { kfree(paths) }
+        if (path_lengths != 0) { kfree(path_lengths) }
+        if (extents != 0) { kfree(extents) }
+        if (entry_types != 0) { kfree(entry_types) }
+        return false
+    }
+    byte_idx: int = 0
+    while (byte_idx < FS_MAX_FILES * 32) {
+        __pokeb(paths + byte_idx, 0)
+        byte_idx += 1
+    }
+    slot: int = 0
+    while (slot < FS_MAX_FILES) {
+        __poke(path_lengths + slot * 4, 0)
+        __poke(extents + slot * 8, 0)
+        __poke(extents + slot * 8 + 4, 0)
+        __poke(entry_types + slot * 4, 0)
+        slot += 1
+    }
+
+    entries: int = 0
+    files: int = 0
+    directories: int = 0
+    referenced_sectors: int = 0
+    reference_overflow: bool = false
+    duplicate_paths: int = 0
+    invalid_entries: int = 0
+    missing_parents: int = 0
+    overlapping_extents: int = 0
+    extent_bitmap_errors: int = 0
+    cached_table_sector: int = -1
+    slot = 0
+    while (slot < FS_MAX_FILES) {
+        table_sector: int = 1 + slot / 8
+        if (table_sector != cached_table_sector) {
+            fs_disk_read_sector(table_sector, g_fs_table_buf)
+            if (g_ata_status == 0) {
+                g_fs_io_error = true
+                break
+            }
+            cached_table_sector = table_sector
+        }
+        offset: int = (slot % 8) * 64
+        entry: int = g_fs_table_buf + offset
+        used: int = __peek(entry + 40)
+        if (used != 0 and used != 1) {
+            invalid_entries += 1
+            slot += 1
+            continue
+        }
+        if (used == 0) {
+            slot += 1
+            continue
+        }
+        entries += 1
+        entry_type: int = __peek(entry + 48)
+        start: int = __peek(entry + 32)
+        size: int = __peek(entry + 36)
+        allocated: int = __peek(entry + 44)
+        __poke(entry_types + slot * 4, entry_type)
+
+        # Canonicalize legacy root names in memory only. Nothing is written.
+        raw_length: int = 0
+        while (raw_length < 32 and __peekb(entry + raw_length) != 0) {
+            raw_length += 1
+        }
+        valid_name: bool = raw_length > 0 and raw_length < 32
+        path_length: int = raw_length
+        has_leading_slash: bool = valid_name and __peekb(entry) == 47
+        if (valid_name and not has_leading_slash) { path_length += 1 }
+        if (path_length > 31) { valid_name = false }
+        path: int = paths + slot * 32
+        if (valid_name) {
+            if (has_leading_slash) {
+                copy_idx: int = 0
+                while (copy_idx < raw_length) {
+                    ch: int = __peekb(entry + copy_idx)
+                    if (ch <= 0 or ch > 127 or ch == 92) { valid_name = false }
+                    __pokeb(path + copy_idx, ch)
+                    copy_idx += 1
+                }
+            } else {
+                __pokeb(path, 47)
+                copy_idx: int = 0
+                while (copy_idx < raw_length) {
+                    ch: int = __peekb(entry + copy_idx)
+                    if (ch <= 0 or ch > 127 or ch == 92) { valid_name = false }
+                    __pokeb(path + 1 + copy_idx, ch)
+                    copy_idx += 1
+                }
+            }
+            __pokeb(path + path_length, 0)
+            component_start: int = 1
+            scan_idx: int = 1
+            while (scan_idx <= path_length and valid_name) {
+                if (scan_idx == path_length or __peekb(path + scan_idx) == 47) {
+                    component_length: int = scan_idx - component_start
+                    if (component_length < 1 or
+                        (component_length == 1 and __peekb(path + component_start) == 46) or
+                        (component_length == 2 and __peekb(path + component_start) == 46 and
+                            __peekb(path + component_start + 1) == 46)) {
+                        valid_name = false
+                    }
+                    component_start = scan_idx + 1
+                }
+                scan_idx += 1
+            }
+        }
+        if (not valid_name) {
+            invalid_entries += 1
+        } else {
+            __poke(path_lengths + slot * 4, path_length)
+            previous: int = 0
+            while (previous < slot) {
+                previous_length: int = __peek(path_lengths + previous * 4)
+                if (previous_length == path_length and previous_length > 0) {
+                    prior_path: int = paths + previous * 32
+                    same: bool = true
+                    compare_idx: int = 0
+                    while (compare_idx < path_length) {
+                        if (__peekb(prior_path + compare_idx) != __peekb(path + compare_idx)) {
+                            same = false
+                        }
+                        compare_idx += 1
+                    }
+                    if (same) { duplicate_paths += 1 }
+                }
+                previous += 1
+            }
+            if (fs_is_system_directory(path)) { duplicate_paths += 1 }
+        }
+
+        if (entry_type == 1) {
+            directories += 1
+            if (start != 0 or size != 0 or allocated != 0) { invalid_entries += 1 }
+        } elif (entry_type == 0) {
+            files += 1
+            extent_valid: bool = size >= 0 and size <= 0x7FFFFE00
+            required: int = 1
+            if (extent_valid) {
+                required = (size + 511) / 512
+                if (required == 0) { required = 1 }
+                if (allocated == 0) { allocated = required }
+                if (allocated < required or start < FS_DATA_START or
+                    start >= g_fs_bitmap_start or allocated > g_fs_bitmap_start - start) {
+                    extent_valid = false
+                }
+            }
+            if (not extent_valid) {
+                invalid_entries += 1
+            } else {
+                __poke(extents + slot * 8, start)
+                __poke(extents + slot * 8 + 4, allocated)
+                if (not reference_overflow) {
+                    data_capacity: int = g_fs_bitmap_start - FS_DATA_START
+                    if (allocated > data_capacity - referenced_sectors) {
+                        referenced_sectors = data_capacity + 1
+                        reference_overflow = true
+                    } else {
+                        referenced_sectors += allocated
+                    }
+                }
+                extent_prev: int = 0
+                while (extent_prev < slot) {
+                    previous_start: int = __peek(extents + extent_prev * 8)
+                    previous_count: int = __peek(extents + extent_prev * 8 + 4)
+                    if (previous_count > 0 and start < previous_start + previous_count and
+                        previous_start < start + allocated) {
+                        overlapping_extents += 1
+                    }
+                    extent_prev += 1
+                }
+                if (not fs_bitmap_range_matches(start, allocated, true)) {
+                    if (g_fs_io_error) { break }
+                    extent_bitmap_errors += 1
+                }
+            }
+        } else {
+            invalid_entries += 1
+        }
+        slot += 1
+    }
+
+    if (g_fs_io_error) {
+        kfree(paths)
+        kfree(path_lengths)
+        kfree(extents)
+        kfree(entry_types)
+        return false
+    }
+
+    # Validate parent links against the in-memory path snapshot. This avoids
+    # rescanning potentially damaged table entries through ordinary lookup.
+    slot = 0
+    while (slot < FS_MAX_FILES) {
+        path_length: int = __peek(path_lengths + slot * 4)
+        if (path_length > 0) {
+            path: int = paths + slot * 32
+            parent: int = fs_path_parent(path)
+            if (parent == 0) {
+                kfree(paths)
+                kfree(path_lengths)
+                kfree(extents)
+                kfree(entry_types)
+                return false
+            }
+            parent_found: bool = fs_string_equals(parent, "/") or
+                fs_is_system_directory(parent)
+            previous: int = 0
+            while (previous < FS_MAX_FILES and not parent_found) {
+                if (__peek(entry_types + previous * 4) == 1 and
+                    __peek(path_lengths + previous * 4) > 0 and
+                    fs_string_equals(parent, paths + previous * 32)) {
+                    parent_found = true
+                }
+                previous += 1
+            }
+            if (not parent_found) { missing_parents += 1 }
+            kfree(parent)
+        }
+        slot += 1
+    }
+
+    bitmap_used: int = 0
+    metadata_bitmap_errors: int = 0
+    if (not fs_bitmap_range_matches(0, FS_DATA_START, true)) {
+        if (g_fs_io_error) {
+            kfree(paths)
+            kfree(path_lengths)
+            kfree(extents)
+            kfree(entry_types)
+            return false
+        }
+        metadata_bitmap_errors += 1
+    }
+    if (not fs_bitmap_range_matches(g_fs_bitmap_start, g_fs_bitmap_sector_count, true)) {
+        if (g_fs_io_error) {
+            kfree(paths)
+            kfree(path_lengths)
+            kfree(extents)
+            kfree(entry_types)
+            return false
+        }
+        metadata_bitmap_errors += 1
+    }
+    bitmap_output: int = kmalloc(4)
+    if (bitmap_output == 0 or not fs_bitmap_count_data_used(bitmap_output)) {
+        if (bitmap_output != 0) { kfree(bitmap_output) }
+        kfree(paths)
+        kfree(path_lengths)
+        kfree(extents)
+        kfree(entry_types)
+        return false
+    }
+    bitmap_used = __peek(bitmap_output)
+    kfree(bitmap_output)
+
+    table_count_errors: int = 0
+    if (entries != g_fs_file_count) { table_count_errors = 1 }
+    invalid_entries += table_count_errors
+    data_capacity: int = g_fs_bitmap_start - FS_DATA_START
+    orphan_sectors: int = 0
+    unmarked_sectors: int = 0
+    if (reference_overflow) {
+        unmarked_sectors = 1
+    } elif (bitmap_used > referenced_sectors) {
+        orphan_sectors = bitmap_used - referenced_sectors
+    } elif (referenced_sectors > bitmap_used) {
+        unmarked_sectors = referenced_sectors - bitmap_used
+    }
+    issues: int = duplicate_paths + invalid_entries + missing_parents +
+        overlapping_extents + extent_bitmap_errors + metadata_bitmap_errors +
+        orphan_sectors + unmarked_sectors
+    __poke(report + 0, entries)
+    __poke(report + 4, FS_MAX_FILES)
+    __poke(report + 8, files)
+    __poke(report + 12, directories)
+    __poke(report + 16, referenced_sectors)
+    __poke(report + 20, bitmap_used)
+    __poke(report + 24, orphan_sectors)
+    __poke(report + 28, unmarked_sectors)
+    __poke(report + 32, duplicate_paths)
+    __poke(report + 36, invalid_entries)
+    __poke(report + 40, missing_parents)
+    __poke(report + 44, overlapping_extents)
+    __poke(report + 48, extent_bitmap_errors)
+    __poke(report + 52, metadata_bitmap_errors)
+    __poke(report + 56, issues)
+    kfree(paths)
+    kfree(path_lengths)
+    kfree(extents)
+    kfree(entry_types)
+    return true
+}
+
+# Build the persistent backup path used by fsck repair. The two decimal digits
+# keep every possible name within the filesystem's 32-byte entry limit.
+func fs_repair_make_backup_path(number: int, path: int) -> bool {
+    if (number < 0 or number > 99 or path == 0) { return false }
+    template: [int] = [47,104,111,109,101,47,102,115,99,107,45,98,105,116,109,97,112,45,48,48,46,98,97,107,0]
+    index: int = 0
+    while (index < 24) {
+        ch: int = template[index]
+        if (index == 18) { ch = 48 + number / 10 }
+        elif (index == 19) { ch = 48 + number % 10 }
+        __pokeb(path + index, ch)
+        index += 1
+    }
+    __pokeb(path + 25, 0)
+    return true
+}
+
+# This scan deliberately does not call fs_find(), which may invoke the normal
+# mount path and refuse the very bitmap inconsistency this operation repairs.
+func fs_repair_path_exists(path: int) -> bool {
+    cached_table_sector: int = -1
+    slot: int = 0
+    while (slot < FS_MAX_FILES) {
+        table_sector: int = 1 + slot / 8
+        if (table_sector != cached_table_sector) {
+            fs_disk_read_sector(table_sector, g_fs_table_buf)
+            if (g_ata_status == 0) {
+                g_fs_io_error = true
+                return false
+            }
+            cached_table_sector = table_sector
+        }
+        entry: int = g_fs_table_buf + (slot % 8) * 64
+        if (__peek(entry + 40) == 1) {
+            if (__peekb(entry) == 47) {
+                if (fs_string_equals(entry, path)) { return true }
+            } elif (fs_string_equals(entry, path + 1)) {
+                return true
+            }
+        }
+        slot += 1
+    }
+    return false
+}
+
+func fs_repair_find_backup_path(path: int) -> int {
+    number: int = 0
+    while (number < 100) {
+        if (not fs_repair_make_backup_path(number, path)) { return -1 }
+        if (not fs_repair_path_exists(path)) {
+            if (g_fs_io_error) { return -1 }
+            return number
+        }
+        number += 1
+    }
+    return -1
+}
+
+func fs_repair_find_empty_slot() -> int {
+    cached_table_sector: int = -1
+    slot: int = 0
+    while (slot < FS_MAX_FILES) {
+        table_sector: int = 1 + slot / 8
+        if (table_sector != cached_table_sector) {
+            fs_disk_read_sector(table_sector, g_fs_table_buf)
+            if (g_ata_status == 0) {
+                g_fs_io_error = true
+                return -1
+            }
+            cached_table_sector = table_sector
+        }
+        if (__peek(g_fs_table_buf + (slot % 8) * 64 + 40) == 0) {
+            return slot
+        }
+        slot += 1
+    }
+    return -1
+}
+
+# Capture all currently referenced file extents in a slot-indexed array. The
+# caller must first run fs_check and reject structural table errors.
+func fs_repair_collect_extents(extents: int) -> bool {
+    if (extents == 0) { return false }
+    slot: int = 0
+    while (slot < FS_MAX_FILES) {
+        __poke(extents + slot * 8, 0)
+        __poke(extents + slot * 8 + 4, 0)
+        slot += 1
+    }
+    cached_table_sector: int = -1
+    slot = 0
+    while (slot < FS_MAX_FILES) {
+        table_sector: int = 1 + slot / 8
+        if (table_sector != cached_table_sector) {
+            fs_disk_read_sector(table_sector, g_fs_table_buf)
+            if (g_ata_status == 0) {
+                g_fs_io_error = true
+                return false
+            }
+            cached_table_sector = table_sector
+        }
+        entry: int = g_fs_table_buf + (slot % 8) * 64
+        if (__peek(entry + 40) == 1 and __peek(entry + 48) == 0) {
+            size: int = __peek(entry + 36)
+            required: int = (size + 511) / 512
+            if (required < 1) { required = 1 }
+            allocated: int = __peek(entry + 44)
+            if (allocated == 0) { allocated = required }
+            __poke(extents + slot * 8, __peek(entry + 32))
+            __poke(extents + slot * 8 + 4, allocated)
+        }
+        slot += 1
+    }
+    return true
+}
+
+# Find clear bitmap space that is also outside every file extent. This extra
+# overlap check protects files whose bitmap bits are precisely what is broken.
+func fs_repair_find_backup_range(count: int, extents: int) -> int {
+    if (count < 1 or extents == 0) { return -1 }
+    search: int = FS_DATA_START
+    attempts: int = 0
+    while (search < g_fs_bitmap_start and attempts <= FS_MAX_FILES) {
+        candidate: int = fs_bitmap_find_free_range(search, g_fs_bitmap_start, count)
+        if (candidate < 0) { return -1 }
+        candidate_end: int = candidate + count
+        conflict_end: int = candidate
+        slot: int = 0
+        while (slot < FS_MAX_FILES) {
+            extent_start: int = __peek(extents + slot * 8)
+            extent_count: int = __peek(extents + slot * 8 + 4)
+            if (extent_count > 0 and candidate < extent_start + extent_count and
+                extent_start < candidate_end and extent_start + extent_count > conflict_end) {
+                conflict_end = extent_start + extent_count
+            }
+            slot += 1
+        }
+        if (conflict_end == candidate) { return candidate }
+        search = conflict_end
+        attempts += 1
+    }
+    return -1
+}
+
+func fs_repair_publish_backup(start: int, slot: int, size: int,
+    path: int) -> bool {
+    table_sector: int = 1 + slot / 8
+    offset: int = (slot % 8) * 64
+    original: int = kmalloc(512)
+    if (original == 0) { return false }
+    fs_disk_read_sector(table_sector, g_fs_table_buf)
+    if (g_ata_status == 0) {
+        g_fs_io_error = true
+        kfree(original)
+        return false
+    }
+    index: int = 0
+    while (index < 512) {
+        __pokeb(original + index, __peekb(g_fs_table_buf + index))
+        index += 1
+    }
+    entry: int = g_fs_table_buf + offset
+    index = 0
+    while (index < 64) {
+        __pokeb(entry + index, 0)
+        index += 1
+    }
+    index = 0
+    while (__peekb(path + index) != 0 and index < 32) {
+        __pokeb(entry + index, __peekb(path + index))
+        index += 1
+    }
+    __poke(entry + 32, start)
+    __poke(entry + 36, size)
+    __poke(entry + 40, 1)
+    __poke(entry + 44, size / 512)
+    __poke(entry + 48, 0)
+    fs_disk_write_sector(table_sector, g_fs_table_buf)
+    if (g_ata_status == 0) {
+        g_fs_io_error = true
+        fs_disk_write_sector(table_sector, original)
+        fs_bitmap_change_range(start, size / 512, false)
+        kfree(original)
+        return false
+    }
+
+    old_count: int = g_fs_file_count
+    old_next: int = g_fs_next_data_sector
+    g_fs_file_count = old_count + 1
+    g_fs_next_data_sector = start + size / 512
+    if (g_fs_next_data_sector >= g_fs_bitmap_start) {
+        g_fs_next_data_sector = FS_DATA_START
+    }
+    if (not fs_save_superblock()) {
+        g_fs_io_error = true
+        g_fs_file_count = old_count
+        g_fs_next_data_sector = old_next
+        fs_disk_write_sector(table_sector, original)
+        fs_save_superblock()
+        fs_bitmap_change_range(start, size / 512, false)
+        kfree(original)
+        return false
+    }
+    kfree(original)
+    return true
+}
+
+func fs_repair_rebuild_bitmap(extents: int) -> bool {
+    if (extents == 0) { return false }
+    map_idx: int = 0
+    while (map_idx < g_fs_bitmap_sector_count) {
+        index: int = 0
+        while (index < 512) {
+            __pokeb(g_fs_sector_buf + index, 255)
+            index += 1
+        }
+        map_base: int = map_idx * 4096
+        if (not fs_bitmap_global_update(FS_DATA_START, g_fs_bitmap_start,
+            map_base, false)) { return false }
+        slot: int = 0
+        while (slot < FS_MAX_FILES) {
+            extent_start: int = __peek(extents + slot * 8)
+            extent_count: int = __peek(extents + slot * 8 + 4)
+            if (extent_count > 0 and not fs_bitmap_global_update(extent_start,
+                extent_start + extent_count, map_base, true)) { return false }
+            slot += 1
+        }
+        fs_disk_write_sector(g_fs_bitmap_start + map_idx, g_fs_sector_buf)
+        if (g_ata_status == 0) {
+            g_fs_io_error = true
+            return false
+        }
+        map_idx += 1
+    }
+    return true
+}
+
+# Explicit, conservative bitmap repair. Structural table/path/extent damage is
+# never guessed at. Before replacing the map, its exact original sectors are
+# saved as /home/fsck-bitmap-NN.bak and registered as a normal file.
+# Return 0 on repair, 1 if clean, -1 on I/O/allocation failure, -2 if structural
+# corruption makes a safe repair impossible, -3 if no backup slot/space exists,
+# and -6 if the rebuilt bitmap does not pass the post-repair scan.
+func fs_check_repair(report: int) -> int {
+    if (report == 0) { return -1 }
+    __poke(report + 60, -1)
+    if (not fs_check(report)) { return -1 }
+    if (__peek(report + 56) == 0) { return 1 }
+    if (__peek(report + 32) != 0 or __peek(report + 36) != 0 or
+        __peek(report + 40) != 0 or __peek(report + 44) != 0) { return -2 }
+    bitmap_issues: int = __peek(report + 24) + __peek(report + 28) +
+        __peek(report + 48) + __peek(report + 52)
+    if (bitmap_issues <= 0 or bitmap_issues != __peek(report + 56)) { return -2 }
+
+    backup_size: int = g_fs_bitmap_sector_count * 512
+    if (backup_size <= 0 or backup_size > 0x7FFFFE00) { return -3 }
+    path: int = kmalloc(32)
+    extents: int = kmalloc(FS_MAX_FILES * 8)
+    if (path == 0 or extents == 0) {
+        if (path != 0) { kfree(path) }
+        if (extents != 0) { kfree(extents) }
+        return -1
+    }
+    g_fs_io_error = false
+    backup_number: int = fs_repair_find_backup_path(path)
+    backup_slot: int = fs_repair_find_empty_slot()
+    if (backup_number < 0 or backup_slot < 0 or g_fs_io_error) {
+        kfree(path)
+        kfree(extents)
+        if (g_fs_io_error) { return -1 }
+        return -3
+    }
+    if (not fs_repair_collect_extents(extents)) {
+        kfree(path)
+        kfree(extents)
+        return -1
+    }
+    backup_start: int = fs_repair_find_backup_range(g_fs_bitmap_sector_count, extents)
+    if (backup_start < 0 or g_fs_io_error) {
+        kfree(path)
+        kfree(extents)
+        if (g_fs_io_error) { return -1 }
+        return -3
+    }
+
+    # Copy every original bitmap sector before modifying a single bitmap bit.
+    map_idx: int = 0
+    while (map_idx < g_fs_bitmap_sector_count) {
+        fs_disk_read_sector(g_fs_bitmap_start + map_idx, g_fs_sector_buf)
+        if (g_ata_status == 0) {
+            g_fs_io_error = true
+            kfree(path)
+            kfree(extents)
+            return -1
+        }
+        fs_disk_write_sector(backup_start + map_idx, g_fs_sector_buf)
+        if (g_ata_status == 0) {
+            g_fs_io_error = true
+            kfree(path)
+            kfree(extents)
+            return -1
+        }
+        map_idx += 1
+    }
+
+    if (not fs_bitmap_change_range(backup_start, g_fs_bitmap_sector_count, true)) {
+        # The candidate was bitmap-clear during preflight, so clearing the
+        # whole range safely removes any partial reservation write.
+        fs_bitmap_change_range(backup_start, g_fs_bitmap_sector_count, false)
+        g_fs_io_error = true
+        kfree(path)
+        kfree(extents)
+        return -1
+    }
+    if (not fs_repair_publish_backup(backup_start, backup_slot, backup_size, path)) {
+        # Also covers failures before the publisher could perform its own
+        # rollback (for example, its temporary table snapshot allocation).
+        fs_bitmap_change_range(backup_start, g_fs_bitmap_sector_count, false)
+        g_fs_io_error = true
+        kfree(path)
+        kfree(extents)
+        return -1
+    }
+    __poke(report + 60, backup_number)
+    kfree(path)
+
+    if (not fs_repair_collect_extents(extents) or
+        not fs_repair_rebuild_bitmap(extents)) {
+        kfree(extents)
+        return -1
+    }
+    kfree(extents)
+    if (not fs_check(report)) { return -1 }
+    if (__peek(report + 56) != 0) { return -6 }
+    __poke(report + 60, backup_number)
+    return 0
 }
 
 # Return allocated disk bytes below a file or directory path, or -1 when

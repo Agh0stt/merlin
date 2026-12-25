@@ -1778,6 +1778,53 @@ func syscall_filesystem_stats(user_buf: int) -> int {
     return result
 }
 
+func syscall_filesystem_statfs(user_buf: int) -> int {
+    const STATFS_WORDS: int = 13
+    if (not syscall_user_range_valid(user_buf, 8 + STATFS_WORDS * 4, true)) {
+        return -1
+    }
+    values: int = kmalloc(STATFS_WORDS * 4)
+    if (values == 0) { return -1 }
+    result: int = -1
+    if (fs_statfs(values) and
+        syscall_copy_to_user_words(user_buf, values, STATFS_WORDS)) {
+        result = 0
+    }
+    kfree(values)
+    return result
+}
+
+func syscall_filesystem_check(user_buf: int) -> int {
+    const FSCK_REPORT_WORDS: int = 15
+    if (not syscall_user_range_valid(user_buf, 8 + FSCK_REPORT_WORDS * 4, true)) {
+        return -1
+    }
+    values: int = kmalloc(FSCK_REPORT_WORDS * 4)
+    if (values == 0) { return -1 }
+    result: int = -1
+    if (fs_check(values) and
+        syscall_copy_to_user_words(user_buf, values, FSCK_REPORT_WORDS)) {
+        result = 0
+    }
+    kfree(values)
+    return result
+}
+
+func syscall_filesystem_repair(user_buf: int) -> int {
+    const FSCK_REPAIR_WORDS: int = 16
+    if (not syscall_user_range_valid(user_buf, 8 + FSCK_REPAIR_WORDS * 4, true)) {
+        return -1
+    }
+    values: int = kmalloc(FSCK_REPAIR_WORDS * 4)
+    if (values == 0) { return -1 }
+    status: int = fs_check_repair(values)
+    if (not syscall_copy_to_user_words(user_buf, values, FSCK_REPAIR_WORDS)) {
+        status = -1
+    }
+    kfree(values)
+    return status
+}
+
 func syscall_filesystem_usage(path_ptr: int, path_len: int) -> int {
     path: int = syscall_copy_resolved_path(path_ptr, path_len)
     if (path == 0) { return -1 }
@@ -2254,6 +2301,12 @@ func syscall_dispatch(num: int, arg1: int, arg2: int, arg3: int, arg4: int, fram
     const SYS_SERVICE_SPAWN: int = 56
     # Falcon shell array ABI for the same detached-service operation.
     const SYS_SERVICE_SPAWN_FALCON: int = 57
+    # Full MerlinFS capacity and path-table snapshot for C and ring-3 callers.
+    const SYS_FS_STATFS: int = 58
+    # Read-only MerlinFS consistency report; all earlier syscall IDs stay fixed.
+    const SYS_FS_CHECK: int = 59
+    # Explicit backup-first bitmap repair; all earlier syscall IDs stay fixed.
+    const SYS_FS_REPAIR: int = 60
 
     if (num == SYS_EXIT) {
         net_tcp_stream_abort_owner(task_current_pid())
@@ -2266,7 +2319,8 @@ func syscall_dispatch(num: int, arg1: int, arg2: int, arg3: int, arg4: int, fram
         num == SYS_FS_DU or num == SYS_FS_TYPE or num == SYS_FS_ENUM or
         (num >= SYS_FD_OPEN and num <= SYS_FD_STAT) or
         num == SYS_FD_OPEN_CSTR or num == SYS_SERVICE_SPAWN or
-        num == SYS_SERVICE_SPAWN_FALCON) {
+        num == SYS_SERVICE_SPAWN_FALCON or num == SYS_FS_STATFS or
+        num == SYS_FS_CHECK or num == SYS_FS_REPAIR) {
         syscall_fs_enter()
     }
 
@@ -2419,6 +2473,12 @@ func syscall_dispatch(num: int, arg1: int, arg2: int, arg3: int, arg4: int, fram
         result = task_brk(arg1)
     } elif (num == SYS_FS_STATS) {
         result = syscall_filesystem_stats(arg1)
+    } elif (num == SYS_FS_STATFS) {
+        result = syscall_filesystem_statfs(arg1)
+    } elif (num == SYS_FS_CHECK) {
+        result = syscall_filesystem_check(arg1)
+    } elif (num == SYS_FS_REPAIR) {
+        result = syscall_filesystem_repair(arg1)
     } elif (num == SYS_FS_DU) {
         result = syscall_filesystem_usage(arg1, arg2)
     } elif (num == SYS_FS_TYPE) {

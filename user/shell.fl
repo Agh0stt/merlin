@@ -32,6 +32,9 @@ extern func user_sys_touch(path: [int], path_len: int) -> int
 extern func user_sys_cp(source: [int], source_len: int, destination: [int], destination_len: int) -> int
 extern func user_sys_mv(source: [int], source_len: int, destination: [int], destination_len: int) -> int
 extern func user_sys_fs_stats(stats: [int]) -> int
+extern func user_sys_fs_statfs(stats: [int]) -> int
+extern func user_sys_fs_check(report: [int]) -> int
+extern func user_sys_fs_repair(report: [int]) -> int
 extern func user_sys_fs_du(path: [int], path_len: int) -> int
 extern func user_sys_fs_type(path: [int], path_len: int) -> int
 extern func user_sys_net_info(info: [int]) -> int
@@ -138,6 +141,20 @@ func user_print_dec(value: int) -> void {
         value = value % divisor
         divisor = divisor / 10
     }
+}
+
+# One sector is exactly 0.5 KiB; this avoids overflowing byte multiplication
+# while reporting the full range supported by MerlinFS.
+func user_print_sector_kib(sectors: int) -> void {
+    user_print_dec(sectors / 2)
+    if ((sectors & 1) != 0) { user_puts(".5") }
+}
+
+func user_print_fsck_backup(number: int) -> void {
+    user_puts("/home/fsck-bitmap-")
+    if (number >= 0 and number < 10) { user_putc(48) }
+    user_print_dec(number)
+    user_puts(".bak")
 }
 
 func user_print_hex_byte(value: int) -> void {
@@ -253,7 +270,8 @@ func main() -> void {
             continue
         }
         if (user_equals(line, cmd_start, cmd_len, "help")) {
-            user_puts("commands: help, clear, echo, uptime, free, mem, df, du, pci, ps, kill, wait\n")
+            user_puts("commands: help, clear, echo, uptime, free, mem, df, fsck, du, pci, ps, kill, wait\n")
+            user_puts("          fsck [--repair CONFIRM] (repair backs up bitmap first)\n")
             user_puts("          ls [path], pwd, cd, mkdir, rmdir, rm, touch, cp, mv\n")
             user_puts("          write, cat, file, format CONFIRM, program.xf [args] [&]\n")
             user_puts("          net, dhcp, ping <IPv4>, retcode, reboot, exit\n")
@@ -347,26 +365,118 @@ func main() -> void {
             continue
         }
         if (user_equals(line, cmd_start, cmd_len, "df")) {
-            disk_info: [int] = [0,0,0]
-            if (user_sys_fs_stats(disk_info) != 0) {
-                user_puts("df: filesystem unavailable\n")
+            disk_info: [int] = [0,0,0,0,0,0,0,0,0,0,0,0,0]
+            if (user_sys_fs_statfs(disk_info) != 0) {
+                user_puts("df: filesystem unavailable or metadata is inconsistent\n")
             } else {
-                total_bytes: int = disk_info[0] * 512
-                used_bytes: int = disk_info[1] * 512
-                avail_bytes: int = total_bytes - used_bytes
                 use_percent: int = 0
-                if (disk_info[0] > 0) { use_percent = disk_info[1] * 100 / disk_info[0] }
-                user_puts("Filesystem  Size(bytes)  Used(bytes)  Avail(bytes)  Use%  Files\nMerlinFS    ")
-                user_print_dec(total_bytes)
+                if (disk_info[1] > 0) {
+                    # Compute ceil(total*pct/100) without overflowing 32-bit
+                    # arithmetic on large supported disks.
+                    whole: int = disk_info[1] / 100
+                    remainder: int = disk_info[1] % 100
+                    while (use_percent < 100) {
+                        next_percent: int = use_percent + 1
+                        threshold: int = whole * next_percent + (remainder * next_percent + 99) / 100
+                        if (disk_info[2] < threshold) { break }
+                        use_percent = next_percent
+                    }
+                }
+                user_puts("Filesystem  Size(KiB)  Used(KiB)  Free(KiB)  Use%\nMerlinFS    ")
+                user_print_sector_kib(disk_info[1])
                 user_putc(32)
-                user_print_dec(used_bytes)
+                user_print_sector_kib(disk_info[2])
                 user_putc(32)
-                user_print_dec(avail_bytes)
+                user_print_sector_kib(disk_info[3])
                 user_putc(32)
                 user_print_dec(use_percent)
-                user_puts("%  ")
-                user_print_dec(disk_info[2])
+                user_puts("%\nFile table: ")
+                user_print_dec(disk_info[5])
+                user_puts(" used, ")
+                user_print_dec(disk_info[6])
+                user_puts(" free of ")
+                user_print_dec(disk_info[4])
+                user_puts(" entries\nRegular files: ")
+                user_print_dec(disk_info[7])
+                user_puts("  Directories: ")
+                user_print_dec(disk_info[8])
                 user_putc(10)
+            }
+            continue
+        }
+        if (user_equals(line, cmd_start, cmd_len, "fsck")) {
+            if (user_rest_is(line, line_len, args, "--repair CONFIRM")) {
+                repair_report: [int] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+                user_puts("fsck: checking structure and saving the current bitmap before repair...\n")
+                repair_status: int = user_sys_fs_repair(repair_report)
+                if (repair_status == 0) {
+                    user_puts("fsck: bitmap repaired and verified. Original bitmap: ")
+                    user_print_fsck_backup(repair_report[15])
+                    user_puts("\nRemaining issues: ")
+                    user_print_dec(repair_report[14])
+                    user_putc(10)
+                } elif (repair_status == 1) {
+                    user_puts("fsck: MerlinFS is already clean; no backup or changes were made.\n")
+                } elif (repair_status == -2) {
+                    user_puts("fsck: repair refused because file-table, path, parent, or extent structure is damaged. No repair was attempted.\n")
+                } elif (repair_status == -3) {
+                    user_puts("fsck: repair refused; no unused table slot or safe contiguous space for the bitmap backup.\n")
+                } elif (repair_status == -6) {
+                    user_puts("fsck: rebuilt bitmap failed verification. The saved original bitmap remains at ")
+                    user_print_fsck_backup(repair_report[15])
+                    user_putc(10)
+                } else {
+                    user_puts("fsck: repair stopped because memory or disk I/O failed. Inspect the filesystem before retrying.")
+                    if (repair_report[15] >= 0 and repair_report[15] < 100) {
+                        user_puts(" Saved bitmap: ")
+                        user_print_fsck_backup(repair_report[15])
+                    }
+                    user_putc(10)
+                }
+            } elif (user_skip_spaces(line, line_len, args) == line_len) {
+                report: [int] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+                user_puts("Checking MerlinFS (read-only)...\n")
+                if (user_sys_fs_check(report) != 0) {
+                    user_puts("fsck: could not complete the scan; filesystem or disk I/O unavailable\n")
+                } else {
+                    user_puts("Entries: ")
+                    user_print_dec(report[0])
+                    user_putc(47)
+                    user_print_dec(report[1])
+                    user_puts("  Files: ")
+                    user_print_dec(report[2])
+                    user_puts("  Directories: ")
+                    user_print_dec(report[3])
+                    user_puts("\nData sectors: referenced ")
+                    user_print_dec(report[4])
+                    user_puts(", bitmap allocated ")
+                    user_print_dec(report[5])
+                    user_puts(", orphan ")
+                    user_print_dec(report[6])
+                    user_puts(", unmarked ")
+                    user_print_dec(report[7])
+                    user_puts("\nPath issues: duplicates ")
+                    user_print_dec(report[8])
+                    user_puts(", invalid entries ")
+                    user_print_dec(report[9])
+                    user_puts(", missing parents ")
+                    user_print_dec(report[10])
+                    user_puts("\nAllocation issues: overlapping extents ")
+                    user_print_dec(report[11])
+                    user_puts(", file bitmap errors ")
+                    user_print_dec(report[12])
+                    user_puts(", metadata bitmap errors ")
+                    user_print_dec(report[13])
+                    if (report[14] == 0) {
+                        user_puts("\nMerlinFS is clean. No changes made.\n")
+                    } else {
+                        user_puts("\nFound ")
+                        user_print_dec(report[14])
+                        user_puts(" issue(s). This check is read-only; no changes made.\n")
+                    }
+                }
+            } else {
+                user_puts("Usage: fsck [--repair CONFIRM]\n")
             }
             continue
         }
