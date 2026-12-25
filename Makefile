@@ -14,7 +14,8 @@ HOSTCC     ?= gcc
 AR         = ar
 CFLAGS     = -m32 -march=i386 -ffreestanding -fno-pic -fno-pie -fno-stack-protector -fno-builtin -fno-asynchronous-unwind-tables -fno-unwind-tables -mpreferred-stack-boundary=2 -mincoming-stack-boundary=2 -O0 -Wall -Wextra
 DISK_IMAGE ?= merlinos.img
-DISK_SECTORS ?= 131072
+DISK_SECTORS ?= 229376
+OTA_DISK_SECTORS ?= 262144
 OTA_BASE_IMAGE ?= build/merlinos-ota-mfs.img
 OTA_VERSION ?= 0.1.1
 OTA_BUILD ?= local
@@ -53,11 +54,11 @@ build-ota-image: build kestrel-recovery.elf
 	@if [ -f "$(DISK_IMAGE)" ]; then \
 		bytes=$$(wc -c < "$(DISK_IMAGE)"); \
 		if [ "$$bytes" -eq $$(( $(DISK_SECTORS) * 512 )) ]; then \
-			python3 tools/mfsformat.py --sectors "$(DISK_SECTORS)" "$(DISK_IMAGE)"; \
+			python3 tools/mfsformat.py --sectors "$(DISK_SECTORS)" --table-sectors 32 "$(DISK_IMAGE)"; \
 		fi; \
 		python3 tools/ota_image.py clone "$(DISK_IMAGE)" "$(OTA_BASE_IMAGE)"; \
 	else \
-		python3 tools/mfsformat.py --sectors "$(DISK_SECTORS)" "$(OTA_BASE_IMAGE)"; \
+		python3 tools/mfsformat.py --sectors "$(DISK_SECTORS)" --table-sectors 32 "$(OTA_BASE_IMAGE)"; \
 	fi
 	$(MAKE) DISK_IMAGE="$(OTA_BASE_IMAGE)" install-all-apps-mfs
 	python3 tools/ota_image.py build --mfs "$(OTA_BASE_IMAGE)" --kernel kestrel.elf --recovery-kernel kestrel-recovery.elf --output "$(DISK_IMAGE)"
@@ -602,7 +603,7 @@ INSTALL_LINK_SUPPORT = crt0.obj crtbegin.obj crtend.obj import_stubs.obj
 INSTALL_LINK_SCRIPTS = hello.ld dynhello.ld libc.ld
 
 install-all-apps-mfs: build
-	python3 tools/mfsformat.py --sectors "$(DISK_SECTORS)" "$(DISK_IMAGE)"
+	python3 tools/mfsformat.py --sectors "$(DISK_SECTORS)" --table-sectors 32 "$(DISK_IMAGE)"
 	python3 tools/mfsrename.py /bin/pakman.xf /bin/pget.xf "$(DISK_IMAGE)"
 	python3 tools/mfsrename.py /etc/pakman.conf /etc/pget.conf "$(DISK_IMAGE)"
 	python3 tools/mfsrename.py /home/pakman.db /home/pget.db "$(DISK_IMAGE)"
@@ -812,7 +813,7 @@ disk:
 	@if [ -f "$(DISK_IMAGE)" ]; then \
 		bytes=$$(wc -c < "$(DISK_IMAGE)"); \
 		mfs_bytes=$$(( $(DISK_SECTORS) * 512 )); \
-		ota_bytes=$$(( 163840 * 512 )); \
+		ota_bytes=$$(( $(OTA_DISK_SECTORS) * 512 )); \
 		if [ "$$bytes" -ne "$$mfs_bytes" ] && [ "$$bytes" -ne "$$ota_bytes" ]; then \
 			echo "Disk image $(DISK_IMAGE) is $$bytes bytes; expected $$mfs_bytes or $$ota_bytes. Keeping it untouched."; \
 			exit 1; \

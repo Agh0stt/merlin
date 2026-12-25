@@ -13,11 +13,13 @@ from pathlib import Path
 from mfsresize import resize_bytes
 
 SECTOR = 512
-DISK_SECTORS = 163840                 # 80 MiB
+DISK_SECTORS = 262144                 # 128 MiB complete disk image
 BOOT_START = 2048
 BOOT_SECTORS = 30720                  # 15 MiB FAT16
 MFS_START = 32768
-MFS_SECTORS = 131072                  # 64 MiB MerlinFS
+MFS_SECTORS = 229376                  # 112 MiB MerlinFS, after 16 MiB boot area
+LEGACY_DISK_SECTORS = 163840          # earlier 80 MiB OTA image
+LEGACY_MFS_SECTORS = 131072           # earlier 64 MiB MerlinFS partition
 KERNEL_CAPACITY = 4 * 1024 * 1024
 FAT_ROOT_ENTRIES = 512
 
@@ -163,7 +165,11 @@ def clone_base(source: Path, destination: Path) -> None:
     source_size = source.stat().st_size
     if source_size == MFS_SECTORS * SECTOR:
         source_data = source.read_bytes()
-    elif source_size == DISK_SECTORS * SECTOR:
+        source_mfs_sectors = MFS_SECTORS
+    elif source_size == LEGACY_MFS_SECTORS * SECTOR:
+        source_data = source.read_bytes()
+        source_mfs_sectors = LEGACY_MFS_SECTORS
+    elif source_size in (DISK_SECTORS * SECTOR, LEGACY_DISK_SECTORS * SECTOR):
         with source.open("rb") as image:
             mbr = image.read(SECTOR)
             if mbr[510:512] != b"\x55\xAA":
@@ -172,19 +178,21 @@ def clone_base(source: Path, destination: Path) -> None:
             if entry[4] != 0xDA:
                 fail("source OTA image has no MerlinFS partition")
             first, count = struct.unpack_from("<II", entry, 8)
-            if first != MFS_START or count != MFS_SECTORS:
+            expected_count = MFS_SECTORS if source_size == DISK_SECTORS * SECTOR else LEGACY_MFS_SECTORS
+            if first != MFS_START or count != expected_count:
                 fail("source OTA MerlinFS partition has unexpected bounds")
             image.seek(first * SECTOR)
             source_data = image.read(count * SECTOR)
-        if len(source_data) != MFS_SECTORS * SECTOR:
+            source_mfs_sectors = count
+        if len(source_data) != source_mfs_sectors * SECTOR:
             fail("source OTA image has a truncated MerlinFS partition")
     else:
-        fail("source image must be a 64 MiB MerlinFS disk or an 80 MiB OTA disk")
-    expanded = resize_bytes(source_data, MFS_SECTORS, table_sectors=16)
+        fail("source must be a MerlinFS image or a supported 80/128 MiB OTA disk")
+    expanded = resize_bytes(source_data, MFS_SECTORS, table_sectors=32)
     temporary = destination.with_name(destination.name + ".expanded")
     temporary.write_bytes(expanded)
     os.replace(temporary, destination)
-    print(f"Prepared MerlinFS from {source} at {destination} with 128 paths")
+    print(f"Prepared 112 MiB MerlinFS from {source} at {destination} with 256 paths")
 
 
 def main() -> None:

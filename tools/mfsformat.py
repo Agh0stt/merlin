@@ -10,7 +10,8 @@ SECTOR_SIZE = 512
 FS_MAGIC = 0x4D4C4653
 FS_VERSION = 1
 TABLE_SECTORS = 8
-DATA_START = 9
+MIN_TABLE_SECTORS = 8
+MAX_TABLE_SECTORS = 32
 
 
 def fail(message: str) -> None:
@@ -27,8 +28,11 @@ def image_is_zero(path: Path) -> bool:
                 return False
 
 
-def format_image(path: Path, sectors: int) -> None:
-    if sectors <= DATA_START + TABLE_SECTORS:
+def format_image(path: Path, sectors: int, table_sectors: int) -> None:
+    if not MIN_TABLE_SECTORS <= table_sectors <= MAX_TABLE_SECTORS:
+        fail(f"file table must use {MIN_TABLE_SECTORS}..{MAX_TABLE_SECTORS} sectors")
+    data_start = table_sectors + 1
+    if sectors <= data_start + 1:
         fail("image is too small for MerlinFS")
     expected_bytes = sectors * SECTOR_SIZE
     created = not path.exists()
@@ -41,18 +45,18 @@ def format_image(path: Path, sectors: int) -> None:
 
     bitmap_sectors = (sectors + 4095) // 4096
     bitmap_start = sectors - bitmap_sectors
-    if bitmap_start <= DATA_START:
+    if bitmap_start <= data_start:
         fail("image has no safe MerlinFS data area")
 
     with path.open("rb") as image:
         header = image.read(SECTOR_SIZE)
     if len(header) == SECTOR_SIZE:
         values = struct.unpack_from("<9I", header)
-        magic, version, total, table_sectors, data_start = values[:5]
+        magic, version, total, stored_table_sectors, stored_data_start = values[:5]
         stored_bitmap_start, stored_bitmap_sectors = values[7:9]
         if (magic == FS_MAGIC and version == FS_VERSION and total == sectors
-                and TABLE_SECTORS <= table_sectors <= 32
-                and data_start == table_sectors + 1
+                and MIN_TABLE_SECTORS <= stored_table_sectors <= MAX_TABLE_SECTORS
+                and stored_data_start == stored_table_sectors + 1
                 and stored_bitmap_start == bitmap_start
                 and stored_bitmap_sectors == bitmap_sectors):
             print(f"MerlinFS already present in {path}; preserving it")
@@ -62,14 +66,14 @@ def format_image(path: Path, sectors: int) -> None:
         fail(f"{path} is not a blank or compatible MerlinFS image; leaving it untouched")
 
     bitmap = bytearray(bitmap_sectors * SECTOR_SIZE)
-    for reserved in (*range(DATA_START), *range(bitmap_start, sectors)):
+    for reserved in (*range(data_start), *range(bitmap_start, sectors)):
         bitmap[reserved // 8] |= 1 << (reserved % 8)
 
     superblock = bytearray(SECTOR_SIZE)
     struct.pack_into(
         "<9I", superblock, 0,
-        FS_MAGIC, FS_VERSION, sectors, TABLE_SECTORS, DATA_START,
-        0, DATA_START, bitmap_start, bitmap_sectors,
+        FS_MAGIC, FS_VERSION, sectors, table_sectors, data_start,
+        0, data_start, bitmap_start, bitmap_sectors,
     )
 
     with path.open("r+b") as image:
@@ -78,7 +82,7 @@ def format_image(path: Path, sectors: int) -> None:
         image.seek(0)
         image.write(bytes(SECTOR_SIZE))
         image.seek(SECTOR_SIZE)
-        image.write(bytes(TABLE_SECTORS * SECTOR_SIZE))
+        image.write(bytes(table_sectors * SECTOR_SIZE))
         image.seek(bitmap_start * SECTOR_SIZE)
         image.write(bitmap)
         image.flush()
@@ -95,9 +99,11 @@ def format_image(path: Path, sectors: int) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sectors", type=int, default=131072)
+    parser.add_argument("--table-sectors", type=int, default=TABLE_SECTORS,
+        help="file table size in sectors (8..32; default: 8)")
     parser.add_argument("image", type=Path)
     args = parser.parse_args()
-    format_image(args.image, args.sectors)
+    format_image(args.image, args.sectors, args.table_sectors)
 
 
 if __name__ == "__main__":
