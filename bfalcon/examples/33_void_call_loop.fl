@@ -1,0 +1,9 @@
+# Regression: repeated void calls must not grow the VM operand stack.
+func nothing() -> void {
+}
+
+func main() -> void {
+    for (i: int = 0, i < 1000, i += 1) {
+        nothing()
+    }
+}
